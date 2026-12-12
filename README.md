@@ -11,4 +11,4 @@ Phase de conception : pas encore de code. Les décisions d'architecture sont con
 
 ## Licence
 
-À définir avant le premier code publié.
+[BSD-2-Clause](LICENSE).

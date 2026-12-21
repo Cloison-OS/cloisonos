@@ -10,6 +10,7 @@ package main
 
 import (
 	"context"
+	"crypto/fips140"
 	"crypto/tls"
 	"errors"
 	"flag"
@@ -60,6 +61,12 @@ func main() {
 	}
 	log.SetFlags(0)
 	log.SetPrefix("cloison-apid: ")
+
+	// Profil TLS (ADR-0009) : module FIPS 140-3 actif, inscrit dans go.mod. Refus de
+	// démarrer s'il a été désactivé au lancement (GODEBUG).
+	if !fips140.Enabled() {
+		log.Fatal("module FIPS 140-3 inactif (GODEBUG fips140) : refus de démarrer")
+	}
 
 	// Le code exposé au réseau ne tourne jamais en root (ADR-0016).
 	if os.Geteuid() == 0 {
@@ -120,8 +127,10 @@ func main() {
 		TLSConfig: &tls.Config{
 			MinVersion:   tls.VersionTLS13,
 			Certificates: []tls.Certificate{cert},
-			// Échange de clés hybride post-quantique d'abord ; ADR-0009.
-			CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.CurveP384, tls.CurveP256, tls.X25519},
+			// Profil TLS (ADR-0009) : hybride post-quantique d'abord, puis P-384 et
+			// P-256. Suites : AES-256-GCM et AES-128-GCM (fips140=on, non réglable
+			// en TLS 1.3 dans crypto/tls).
+			CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.CurveP384, tls.CurveP256},
 		},
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,

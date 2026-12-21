@@ -258,7 +258,7 @@ func (e *env) client(origin string, minTLS uint16, maxTLS uint16) *http.Client {
 			if err != nil {
 				return nil, err
 			}
-			hdr := proxyproto.Encode(netip.MustParseAddrPort(origin+":40000"), netip.MustParseAddrPort("198.51.100.1:443"))
+			hdr := proxyproto.Encode(netip.AddrPortFrom(netip.MustParseAddr(origin), 40000), netip.MustParseAddrPort("10.0.0.1:443"))
 			if _, err := c.Write(hdr); err != nil {
 				return nil, err
 			}
@@ -319,7 +319,7 @@ func login(user, pass, code string) map[string]string {
 
 func TestEndToEnd(t *testing.T) {
 	e := setup(t)
-	c := e.client("192.0.2.10", tls.VersionTLS13, 0)
+	c := e.client("10.20.30.40", tls.VersionTLS13, 0)
 
 	// Attendre une période TOTP neuve (le code d'enrôlement a servi) et son début.
 	enrolled := time.Now().Unix() / 30
@@ -333,9 +333,16 @@ func TestEndToEnd(t *testing.T) {
 		}
 	})
 	t.Run("TLS 1.2 refusé", func(t *testing.T) {
-		_, err := e.client("192.0.2.10", tls.VersionTLS12, tls.VersionTLS12).Get("https://cloisonos/v0/status")
+		_, err := e.client("10.20.30.40", tls.VersionTLS12, tls.VersionTLS12).Get("https://cloisonos/v0/status")
 		if err == nil {
 			t.Fatal("poignée de main TLS 1.2 acceptée")
+		}
+	})
+	t.Run("origine hors des plages d'administration", func(t *testing.T) {
+		for _, o := range []string{"198.51.100.9", "2001:db8::9"} {
+			if _, err := e.client(o, tls.VersionTLS13, 0).Get("https://cloisonos/v0/status"); err == nil {
+				t.Fatalf("%s : connexion acceptée", o)
+			}
 		}
 	})
 	t.Run("sans en-tête PROXY", func(t *testing.T) {
@@ -415,7 +422,7 @@ func TestEndToEnd(t *testing.T) {
 		}
 	})
 	t.Run("limitation par origine", func(t *testing.T) {
-		other := e.client("203.0.113.77", tls.VersionTLS13, 0)
+		other := e.client("172.16.5.6", tls.VersionTLS13, 0)
 		for i := 0; i < 10; i++ {
 			e.call(t, other, "POST", "/v0/session", "", login("zte2epersonne", "x", "000000"))
 		}
@@ -433,9 +440,9 @@ func TestEndToEnd(t *testing.T) {
 			t.Skip("journal auth.log illisible")
 		}
 		log := string(logb)
-		for _, want := range []string{"event=session.opened user=" + alice + " origin=192.0.2.10 factor=totp",
+		for _, want := range []string{"event=session.opened user=" + alice + " origin=10.20.30.40 factor=totp",
 			"event=recovery_code.used user=" + alice, "event=session.refused user=" + bob,
-			"event=session.limited user=" + alice + " origin=203.0.113.77", "event=session.closed user=" + alice} {
+			"event=session.limited user=" + alice + " origin=172.16.5.6", "event=session.closed user=" + alice} {
 			if !strings.Contains(log, want) {
 				t.Errorf("audit sans %q", want)
 			}
@@ -444,6 +451,14 @@ func TestEndToEnd(t *testing.T) {
 			if secret != "" && strings.Contains(log, secret) {
 				t.Fatal("secret présent dans le journal")
 			}
+		}
+	})
+	t.Run("refus sans module FIPS", func(t *testing.T) {
+		cmd := exec.Command(e.apid, "-socket", filepath.Join(e.dir, "fips.sock"))
+		cmd.Env = append(os.Environ(), "GODEBUG=fips140=off")
+		out, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "FIPS 140-3 inactif") {
+			t.Fatalf("%v %s", err, out)
 		}
 	})
 	t.Run("refus de tourner en root", func(t *testing.T) {

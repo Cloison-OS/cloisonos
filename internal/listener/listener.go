@@ -2,7 +2,8 @@
 
 // Package listener ouvre le socket Unix de l'API dans system (ADR-0025 § 5) et
 // exige l'en-tête PROXY v2 du relais en tête de chaque connexion. Une connexion
-// sans en-tête valide est fermée avant toute lecture TLS.
+// sans en-tête valide, ou dont l'origine sort des plages d'administration
+// compilées (mgmtnet, ADR-0032), est fermée avant toute lecture TLS.
 package listener
 
 import (
@@ -12,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Cloison-OS/cloisonos/internal/mgmtnet"
 	"github.com/Cloison-OS/cloisonos/internal/proxyproto"
 )
 
@@ -92,6 +94,9 @@ func (pl *Listener) handshake(c net.Conn) {
 	h, err := proxyproto.Read(c)
 	if err == nil && (h.Local || !h.Source.IsValid()) {
 		err = errors.New("listener : en-tête PROXY sans adresse client")
+	}
+	if err == nil && !mgmtnet.Allowed(h.Source.Addr()) {
+		err = errors.New("listener : origine " + h.Source.Addr().String() + " hors des plages d'administration")
 	}
 	if err != nil {
 		if pl.Rejected != nil {

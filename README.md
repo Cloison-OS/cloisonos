@@ -10,7 +10,13 @@ Monorepo Go du plan de contrôle : API, CLI `cloison`, agents `cloison-init` et 
 Le démon tourne sans privilège et refuse de démarrer en root. Il n'écoute que sur un socket Unix (`/var/run/cloison/api/api.sock`, dans un répertoire à lui, seul monté dans `mgmt`).
 
 - **En-tête PROXY v2** : chaque connexion doit commencer par l'en-tête que place le relais. L'adresse du client qu'il porte sert à la limitation des essais et à l'audit, jamais d'identité.
-- **TLS** : 1.3 seulement, échange de clés hybride X25519MLKEM768 d'abord. Le certificat ECDSA P-384 est généré au premier démarrage, en attendant la mini-PKI. Son empreinte SHA-256 est journalisée, pour la console et l'épinglage par la CLI.
+- **Sources admises** : seulement les plages d'administration **compilées** (`internal/mgmtnet` : `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`, `fe80::/10` ; ADR-0032). Une autre origine est refusée avant le TLS. Aucune option ne change cette liste.
+- **TLS** : profil de l'ADR-0009.
+  - TLS 1.3 seulement ;
+  - suites AES-256-GCM et AES-128-GCM ;
+  - échange de clés X25519MLKEM768, P-384, P-256.
+
+  Les suites sont imposées par le module **FIPS 140-3** de Go, inscrit dans le binaire (`godebug fips140=on` dans `go.mod`). Le démon refuse de démarrer si on le désactive au lancement. Le certificat ECDSA P-384 est généré au premier démarrage, en attendant la mini-PKI. Son empreinte SHA-256 est journalisée, pour la console et l'épinglage par la CLI.
 - **Identifiants** : vérifiés par `cloison-authd` (dépôt helpers), seul composant privilégié. Seuls les membres de `cloison-admin` sont admis ; le compte initial est refusé (console seulement).
 
 | Route | Rôle |

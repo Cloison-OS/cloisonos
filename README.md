@@ -34,6 +34,16 @@ Le démon tourne sans privilège et refuse de démarrer en root. Il n'écoute qu
 
 **En-têtes** : HSTS, CSP fermée (`default-src 'none'`), `no-store`, `nosniff`, `no-referrer`.
 
+## cloison-relayd : relais L4 de mgmt (#20)
+
+Seule voie réseau vers l'API (ADR-0025 § 5). Il ne déchiffre rien, ne garde aucun état ni secret, et n'authentifie personne.
+
+- **Écoute** : TCP 443 de l'interface d'administration (`-interface`), seulement sur ses adresses des plages compilées (`mgmtnet`, ADR-0032). Jamais sur une adresse publique ni sur l'adresse non spécifiée ; le relais refuse de démarrer s'il ne trouve aucune adresse admise.
+- **Privilèges** : il démarre en root pour ouvrir le port, puis passe définitivement sous l'utilisateur `-user`, avec son seul groupe principal, avant toute connexion. Il refuse de servir en root.
+- **Sources** : une origine hors des plages est coupée immédiatement (RST), avant tout contact avec l'API. Les refus sont comptés par motif et journalisés une fois par minute, pour ne pas inonder le journal.
+- **Limites** : 256 connexions simultanées (4096 au plus), 32 par origine, 2 min d'inactivité mesurée sur les deux sens (10 min au plus), 15 min de durée de vie (1 h au plus).
+- **Transmission** : en-tête PROXY v2 (adresse du client), puis copie des octets dans les deux sens, avec demi-fermeture.
+
 ## Contrôles
 
 - CI (Linux) :
@@ -50,7 +60,7 @@ Le démon tourne sans privilège et refuse de démarrer en root. Il n'écoute qu
 
 ## Reste à faire pour #19
 
-- **Capsicum** une fois les sockets ouverts. Il faut ouvrir à l'avance la liaison vers `cloison-authd` (`connectat`) et la sonde DNS, et servir les fichiers statiques depuis un descripteur (`os.Root`).
+- **Capsicum** une fois les sockets ouverts (`cloison-apid` et `cloison-relayd`). Il faut ouvrir à l'avance la liaison vers `cloison-authd` (`connectat`) et la sonde DNS, et servir les fichiers statiques depuis un descripteur (`os.Root`).
 - **Installation dans l'image** (dépôt build) : utilisateurs, répertoires, scripts rc, pile PAM `cloison-api`.
 
 ## Licence

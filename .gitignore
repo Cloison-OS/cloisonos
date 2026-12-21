@@ -1,4 +1,5 @@
 .env
 # Binaires compilés
 /cloison-apid
+/cloison-relayd
 /e2e.test

@@ -1,1 +1,4 @@
 .env
+# Binaires compilés
+/cloison-apid
+/e2e.test

@@ -34,7 +34,12 @@ func TestLifecycle(t *testing.T) {
 	if got, ok := s.Get(tok); !ok || got.User != "alice" {
 		t.Fatal("session introuvable")
 	}
-	if _, ok := s.Get(tok[:42] + "A"); ok {
+	// Altération toujours effective : le dernier caractère est remplacé par un autre.
+	last := byte('A')
+	if tok[42] == last {
+		last = 'B'
+	}
+	if _, ok := s.Get(tok[:42] + string(last)); ok {
 		t.Fatal("jeton altéré accepté")
 	}
 	now = now.Add(15 * time.Minute)

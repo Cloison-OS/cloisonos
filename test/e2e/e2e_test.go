@@ -1,0 +1,455 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+//go:build e2e && freebsd
+
+// Test de bout en bout de l'API v0 minimale (cloisonos#19) avec le vrai
+// cloison-authd, PAM, pam_cloison_totp et de vrais comptes. En root, sur un
+// FreeBSD de test (builder du banc, CI), jamais sur l'appliance :
+//
+//	E2E_HELPERS=/chemin/helpers (compilé) E2E_APID=/chemin/cloison-apid \
+//	  go test -tags e2e -count=1 -v ./test/e2e
+//
+// Comptes, phrases de passe, graines TOTP et codes de secours de test sont
+// générés ici, gardés en mémoire, jamais affichés ; tout est supprimé à la fin.
+package e2e
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/base32"
+	"encoding/binary"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/netip"
+	"os"
+	"os/exec"
+	"os/user"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/Cloison-OS/cloisonos/internal/proxyproto"
+	"github.com/Cloison-OS/cloisonos/internal/tlscert"
+)
+
+const (
+	group   = "cloison-admin"
+	apiUser = "zte2eapi"
+	alice   = "zte2ealice" // membre de cloison-admin
+	bob     = "zte2ebob"   // hors du groupe (comme le compte initial)
+	pamSvc  = "cloison-api-e2e"
+	totpDir = "/var/db/cloison/totp"
+)
+
+type env struct {
+	dir, helpers, apid string
+	pass               map[string]string
+	secret             map[string]string
+	recovery           map[string][]string
+	fingerprint        string
+	created            []func()
+}
+
+func run(t *testing.T, stdin string, name string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command(name, args...)
+	cmd.Stdin = strings.NewReader(stdin)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s %s : %v", name, strings.Join(args, " "), err)
+	}
+	return string(out)
+}
+
+func randomPass() string {
+	b := make([]byte, 18)
+	_, _ = rand.Read(b)
+	return base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(b)
+}
+
+func totpCode(secret string, at time.Time) string {
+	key, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(secret)
+	if err != nil {
+		panic(err)
+	}
+	var ctr [8]byte
+	binary.BigEndian.PutUint64(ctr[:], uint64(at.Unix()/30))
+	m := hmac.New(sha256.New, key)
+	m.Write(ctr[:])
+	d := m.Sum(nil)
+	o := d[len(d)-1] & 15
+	v := binary.BigEndian.Uint32(d[o:o+4]) & 0x7fffffff
+	return fmt.Sprintf("%06d", v%1000000)
+}
+
+var (
+	reSecret   = regexp.MustCompile(`Secret\s*:\s*([A-Z2-7]+)`)
+	reRecovery = regexp.MustCompile(`(?m)^\s*\d+\.\s+([a-z]{4} [a-z]{4} [a-z]{4} [a-z]{4})\s*$`)
+)
+
+// enroll enrôle user par cloison-totp, en répondant au premier code ; la graine et
+// les codes de secours restent en mémoire.
+func (e *env) enroll(t *testing.T, user string) {
+	t.Helper()
+	cmd := exec.Command(filepath.Join(e.helpers, "pam_cloison_totp/cloison-totp"), "enroll", user)
+	in, _ := cmd.StdinPipe()
+	outPipe, _ := cmd.StdoutPipe()
+	cmd.Stderr = cmd.Stdout
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	r := bufio.NewReader(outPipe)
+	var head bytes.Buffer
+	for !strings.Contains(head.String(), "Premier code") {
+		b, err := r.ReadByte()
+		if err != nil {
+			t.Fatalf("enrôlement de %s interrompu", user)
+		}
+		head.WriteByte(b)
+	}
+	m := reSecret.FindStringSubmatch(head.String())
+	if m == nil {
+		t.Fatalf("graine de %s introuvable", user)
+	}
+	e.secret[user] = m[1]
+	fmt.Fprintln(in, totpCode(m[1], time.Now()))
+	in.Close()
+	rest, _ := io.ReadAll(r)
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("enrôlement de %s refusé", user)
+	}
+	for _, c := range reRecovery.FindAllStringSubmatch(string(rest), -1) {
+		e.recovery[user] = append(e.recovery[user], c[1])
+	}
+	if len(e.recovery[user]) != 10 {
+		t.Fatalf("%d codes de secours pour %s", len(e.recovery[user]), user)
+	}
+}
+
+func setup(t *testing.T) *env {
+	if os.Geteuid() != 0 {
+		t.Skip("à lancer en root sur un FreeBSD de test")
+	}
+	e := &env{helpers: os.Getenv("E2E_HELPERS"), apid: os.Getenv("E2E_APID"),
+		pass: map[string]string{}, secret: map[string]string{}, recovery: map[string][]string{}}
+	if e.helpers == "" || e.apid == "" {
+		t.Fatal("E2E_HELPERS et E2E_APID requis")
+	}
+	if _, err := user.LookupGroup(group); err == nil {
+		t.Fatalf("le groupe %s existe déjà : machine de test seulement", group)
+	}
+	t.Cleanup(func() {
+		for i := len(e.created) - 1; i >= 0; i-- {
+			e.created[i]()
+		}
+	})
+	// Répertoire traversable par l'utilisateur de l'API (t.TempDir() est en 0700).
+	dir, err := os.MkdirTemp("", "cloison-e2e-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(dir, 0o755)
+	e.dir = dir
+	e.created = append(e.created, func() { _ = os.RemoveAll(dir) })
+
+	run(t, "", "pw", "groupadd", group)
+	e.created = append(e.created, func() { _ = exec.Command("pw", "groupdel", group).Run() })
+	for _, u := range []string{apiUser, alice, bob} {
+		args := []string{"useradd", u, "-m", "-s", "/usr/sbin/nologin"}
+		if u == alice {
+			args = append(args, "-G", group)
+		}
+		run(t, "", "pw", args...)
+		u := u
+		e.created = append(e.created, func() {
+			_ = exec.Command("pw", "userdel", u, "-r").Run()
+			for _, s := range []string{"", ".state", ".recovery", ".pending"} {
+				_ = os.Remove(filepath.Join(totpDir, u+s))
+			}
+		})
+		e.pass[u] = randomPass()
+		run(t, e.pass[u]+"\n", "pw", "usermod", u, "-h", "0")
+	}
+	if _, err := os.Stat(totpDir); errors.Is(err, os.ErrNotExist) {
+		if err := os.MkdirAll(totpDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		e.created = append(e.created, func() { _ = os.RemoveAll("/var/db/cloison") })
+	}
+
+	// Module PAM root:wheel (OpenPAM refuse un module d'un autre propriétaire).
+	mod := filepath.Join(e.dir, "pam_cloison_totp.so")
+	run(t, "", "install", "-o", "root", "-g", "wheel", "-m", "0444",
+		filepath.Join(e.helpers, "pam_cloison_totp/pam_cloison_totp.so"), mod)
+	pam := "/etc/pam.d/" + pamSvc
+	if err := os.WriteFile(pam, []byte("auth required pam_unix.so no_warn\nauth required "+mod+
+		"\naccount required pam_unix.so\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e.created = append(e.created, func() { _ = os.Remove(pam) })
+
+	e.enroll(t, alice)
+	e.enroll(t, bob)
+
+	au, _ := user.Lookup(apiUser)
+	uid, _ := strconv.Atoi(au.Uid)
+	gid, _ := strconv.Atoi(au.Gid)
+	authdSock := filepath.Join(e.dir, "authd.sock")
+	start := func(cmd *exec.Cmd) {
+		cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		e.created = append(e.created, func() { _ = cmd.Process.Signal(syscall.SIGTERM); _ = cmd.Wait() })
+	}
+	start(exec.Command(filepath.Join(e.helpers, "cloison_authd/cloison-authd"),
+		"-u", apiUser, "-s", authdSock, "-p", pamSvc))
+
+	apiDir := filepath.Join(e.dir, "api")
+	_ = os.Mkdir(apiDir, 0o700)
+	_ = os.Chown(apiDir, uid, gid)
+	// Socket de l'API dans un répertoire à l'utilisateur de l'API, distinct de celui
+	// de cloison-authd (seul ce répertoire sera monté dans mgmt).
+	runDir := filepath.Join(e.dir, "run")
+	_ = os.Mkdir(runDir, 0o755)
+	_ = os.Chown(runDir, uid, gid)
+	apid := exec.Command(e.apid, "-socket", filepath.Join(runDir, "api.sock"), "-authd", authdSock,
+		"-cert", filepath.Join(apiDir, "api.crt"), "-key", filepath.Join(apiDir, "api.key"),
+		"-hosts", "localhost", "-os-release", "/var/run/os-release")
+	apid.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid)}}
+	start(apid)
+	for i := 0; i < 100; i++ {
+		if _, err := os.Stat(filepath.Join(runDir, "api.sock")); err == nil {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	pemBytes, err := os.ReadFile(filepath.Join(apiDir, "api.crt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	blk, _ := pem.Decode(pemBytes)
+	e.fingerprint = tlscert.Fingerprint(blk.Bytes)
+	return e
+}
+
+// client renvoie un client HTTP qui passe par le socket, comme le relais : en-tête
+// PROXY v2 avec l'origine voulue, puis TLS, certificat épinglé par empreinte.
+func (e *env) client(origin string, minTLS uint16, maxTLS uint16) *http.Client {
+	tr := &http.Transport{
+		DisableKeepAlives: true,
+		DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			c, err := d.DialContext(ctx, "unix", filepath.Join(e.dir, "run", "api.sock"))
+			if err != nil {
+				return nil, err
+			}
+			hdr := proxyproto.Encode(netip.MustParseAddrPort(origin+":40000"), netip.MustParseAddrPort("198.51.100.1:443"))
+			if _, err := c.Write(hdr); err != nil {
+				return nil, err
+			}
+			tc := tls.Client(c, &tls.Config{
+				MinVersion: minTLS, MaxVersion: maxTLS,
+				InsecureSkipVerify: true, // remplacé par l'épinglage ci-dessous
+				VerifyConnection: func(cs tls.ConnectionState) error {
+					if tlscert.Fingerprint(cs.PeerCertificates[0].Raw) != e.fingerprint {
+						return errors.New("empreinte inattendue")
+					}
+					return nil
+				},
+			})
+			if err := tc.HandshakeContext(ctx); err != nil {
+				c.Close()
+				return nil, err
+			}
+			return tc, nil
+		},
+	}
+	return &http.Client{Transport: tr, Timeout: 30 * time.Second}
+}
+
+type reply struct {
+	code    int
+	body    map[string]any
+	elapsed time.Duration
+}
+
+func (e *env) call(t *testing.T, c *http.Client, method, path, token string, body any) reply {
+	t.Helper()
+	var rd io.Reader
+	if body != nil {
+		b, _ := json.Marshal(body)
+		rd = bytes.NewReader(b)
+	}
+	req, _ := http.NewRequest(method, "https://cloisonos"+path, rd)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	start := time.Now()
+	resp, err := c.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s : %v", method, path, err)
+	}
+	defer resp.Body.Close()
+	r := reply{code: resp.StatusCode, elapsed: time.Since(start)}
+	_ = json.NewDecoder(resp.Body).Decode(&r.body)
+	return r
+}
+
+func login(user, pass, code string) map[string]string {
+	return map[string]string{"user": user, "password": pass, "code": code}
+}
+
+func TestEndToEnd(t *testing.T) {
+	e := setup(t)
+	c := e.client("192.0.2.10", tls.VersionTLS13, 0)
+
+	// Attendre une période TOTP neuve (le code d'enrôlement a servi) et son début.
+	enrolled := time.Now().Unix() / 30
+	for time.Now().Unix()/30 <= enrolled || time.Now().Unix()%30 > 15 {
+		time.Sleep(time.Second)
+	}
+
+	t.Run("sans session", func(t *testing.T) {
+		if r := e.call(t, c, "GET", "/v0/status", "", nil); r.code != 401 {
+			t.Fatalf("%d", r.code)
+		}
+	})
+	t.Run("TLS 1.2 refusé", func(t *testing.T) {
+		_, err := e.client("192.0.2.10", tls.VersionTLS12, tls.VersionTLS12).Get("https://cloisonos/v0/status")
+		if err == nil {
+			t.Fatal("poignée de main TLS 1.2 acceptée")
+		}
+	})
+	t.Run("sans en-tête PROXY", func(t *testing.T) {
+		conn, err := net.Dial("unix", filepath.Join(e.dir, "run", "api.sock"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		tc := tls.Client(conn, &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS13})
+		_ = tc.SetDeadline(time.Now().Add(10 * time.Second))
+		if err := tc.Handshake(); err == nil {
+			t.Fatal("TLS sans en-tête PROXY accepté")
+		}
+	})
+
+	var token string
+	code := totpCode(e.secret[alice], time.Now())
+	t.Run("membre, TOTP", func(t *testing.T) {
+		r := e.call(t, c, "POST", "/v0/session", "", login(alice, e.pass[alice], code))
+		if r.code != 201 || r.body["second_factor"] != "totp" {
+			t.Fatalf("%d %v", r.code, r.body["error"])
+		}
+		if r.elapsed < 1500*time.Millisecond {
+			t.Fatalf("réponse en %v, sous le plancher", r.elapsed)
+		}
+		token, _ = r.body["token"].(string)
+	})
+	t.Run("whoami et status", func(t *testing.T) {
+		r := e.call(t, c, "GET", "/v0/whoami", token, nil)
+		if r.code != 200 || r.body["user"] != alice {
+			t.Fatalf("whoami %d %v", r.code, r.body)
+		}
+		r = e.call(t, c, "GET", "/v0/status", token, nil)
+		if r.code != 200 || r.body["time_sync"] == nil || r.body["dns"] == nil {
+			t.Fatalf("status %d %v", r.code, r.body)
+		}
+	})
+
+	refused := func(t *testing.T, r reply) {
+		t.Helper()
+		if r.code != 401 || r.body["error"] != "authentication_failed" {
+			t.Fatalf("%d %v", r.code, r.body)
+		}
+		if r.elapsed < 1500*time.Millisecond {
+			t.Fatalf("refus en %v, sous le plancher", r.elapsed)
+		}
+	}
+	t.Run("TOTP rejoué", func(t *testing.T) {
+		refused(t, e.call(t, c, "POST", "/v0/session", "", login(alice, e.pass[alice], code)))
+	})
+	t.Run("phrase fausse", func(t *testing.T) {
+		refused(t, e.call(t, c, "POST", "/v0/session", "", login(alice, "fausse", totpCode(e.secret[alice], time.Now().Add(30*time.Second)))))
+	})
+	t.Run("code de secours", func(t *testing.T) {
+		r := e.call(t, c, "POST", "/v0/session", "", login(alice, e.pass[alice], e.recovery[alice][0]))
+		if r.code != 201 || r.body["second_factor"] != "recovery" || r.body["recovery_codes_left"] != float64(9) {
+			t.Fatalf("%d %v", r.code, r.body)
+		}
+		refused(t, e.call(t, c, "POST", "/v0/session", "", login(alice, e.pass[alice], e.recovery[alice][0])))
+	})
+	t.Run("hors du groupe", func(t *testing.T) {
+		before := run(t, "", filepath.Join(e.helpers, "pam_cloison_totp/cloison-totp"), "status", bob)
+		refused(t, e.call(t, c, "POST", "/v0/session", "", login(bob, e.pass[bob], totpCode(e.secret[bob], time.Now()))))
+		if after := run(t, "", filepath.Join(e.helpers, "pam_cloison_totp/cloison-totp"), "status", bob); after != before {
+			t.Fatal("second facteur du compte hors groupe modifié")
+		}
+	})
+	t.Run("compte inconnu", func(t *testing.T) {
+		refused(t, e.call(t, c, "POST", "/v0/session", "", login("zte2einconnu", "x", "123456")))
+	})
+	t.Run("déconnexion", func(t *testing.T) {
+		if r := e.call(t, c, "DELETE", "/v0/session", token, nil); r.code != 204 {
+			t.Fatalf("%d", r.code)
+		}
+		if r := e.call(t, c, "GET", "/v0/whoami", token, nil); r.code != 401 {
+			t.Fatalf("jeton accepté après déconnexion : %d", r.code)
+		}
+	})
+	t.Run("limitation par origine", func(t *testing.T) {
+		other := e.client("203.0.113.77", tls.VersionTLS13, 0)
+		for i := 0; i < 10; i++ {
+			e.call(t, other, "POST", "/v0/session", "", login("zte2epersonne", "x", "000000"))
+		}
+		if r := e.call(t, other, "POST", "/v0/session", "", login(alice, e.pass[alice], e.recovery[alice][1])); r.code != 429 {
+			t.Fatalf("11e essai de la même origine : %d", r.code)
+		}
+		if r := e.call(t, c, "POST", "/v0/session", "", login(alice, e.pass[alice], e.recovery[alice][1])); r.code != 201 {
+			t.Fatalf("autre origine bloquée : %d", r.code)
+		}
+	})
+	t.Run("audit sans secret", func(t *testing.T) {
+		time.Sleep(time.Second)
+		logb, err := os.ReadFile("/var/log/auth.log")
+		if err != nil {
+			t.Skip("journal auth.log illisible")
+		}
+		log := string(logb)
+		for _, want := range []string{"event=session.opened user=" + alice + " origin=192.0.2.10 factor=totp",
+			"event=recovery_code.used user=" + alice, "event=session.refused user=" + bob,
+			"event=session.limited user=" + alice + " origin=203.0.113.77", "event=session.closed user=" + alice} {
+			if !strings.Contains(log, want) {
+				t.Errorf("audit sans %q", want)
+			}
+		}
+		for _, secret := range []string{e.pass[alice], e.pass[bob], e.recovery[alice][0], token} {
+			if secret != "" && strings.Contains(log, secret) {
+				t.Fatal("secret présent dans le journal")
+			}
+		}
+	})
+	t.Run("refus de tourner en root", func(t *testing.T) {
+		out, err := exec.Command(e.apid, "-socket", filepath.Join(e.dir, "root.sock")).CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "refus de tourner en root") {
+			t.Fatalf("%v %s", err, out)
+		}
+	})
+}

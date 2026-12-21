@@ -1,13 +1,51 @@
 # cloisonos
 
-Monorepo Go du plan de contrôle : API (module Caddy, proposé), CLI cloison, agents cloison-init et cloison-secretd, console TUI, schéma déclaratif partagé.
+Monorepo Go du plan de contrôle : API, CLI `cloison`, agents `cloison-init` et `cloison-secretd`, console, schéma déclaratif partagé. Go seul, **sans dépendance externe** (bibliothèque standard), binaires statiques.
 
-- **Phase** : maintenant (squelette)
-- **Contenu** : cmd/cloison, cmd/cloison-init, cmd/cloison-secretd, internal/api, internal/schema, internal/console ; go.mod unique, dépendances vendorisées.
+- **Phase** : squelette v0 (#18), une version minimale de bout en bout pour valider le concept.
+- **Décisions** : API en Go dans `system`, sur socket Unix ; relais L4 dans `mgmt` ; TLS terminé dans l'API ; jetons de 15 min ([ADR-0013](https://github.com/Cloison-OS/docs/blob/main/docs/decisions/ADR-0013-api-language.md), [ADR-0025 § 5](https://github.com/Cloison-OS/docs/blob/main/docs/decisions/ADR-0025-bootstrap-default-enclaves.md), [ADR-0018](https://github.com/Cloison-OS/docs/blob/main/docs/decisions/ADR-0018-authentication.md)).
 
-## État
+## cloison-apid : API v0 minimale (#19)
 
-Phase de conception : pas encore de code. Les décisions d'architecture sont consignées sous forme d'ADR.
+Le démon tourne sans privilège et refuse de démarrer en root. Il n'écoute que sur un socket Unix (`/var/run/cloison/api/api.sock`, dans un répertoire à lui, seul monté dans `mgmt`).
+
+- **En-tête PROXY v2** : chaque connexion doit commencer par l'en-tête que place le relais. L'adresse du client qu'il porte sert à la limitation des essais et à l'audit, jamais d'identité.
+- **TLS** : 1.3 seulement, échange de clés hybride X25519MLKEM768 d'abord. Le certificat ECDSA P-384 est généré au premier démarrage, en attendant la mini-PKI. Son empreinte SHA-256 est journalisée, pour la console et l'épinglage par la CLI.
+- **Identifiants** : vérifiés par `cloison-authd` (dépôt helpers), seul composant privilégié. Seuls les membres de `cloison-admin` sont admis ; le compte initial est refusé (console seulement).
+
+| Route | Rôle |
+|---|---|
+| `POST /v0/session` | `{user, password, code}` (TOTP ou code de secours) → jeton de 15 min (60 au plus), non renouvelable |
+| `DELETE /v0/session` | déconnexion |
+| `GET /v0/whoami` | compte, second facteur utilisé, expiration |
+| `GET /v0/status` | version, flavor, heure (synchronisation du noyau, ADR-0030), résolveur DNS (validation DNSSEC, ADR-0031) |
+
+**Règles de connexion** :
+- Les échecs reçoivent tous la même réponse (401), avec un délai plancher de 1,5 s : on ne peut savoir ni le motif ni si le compte existe. Le motif réel va à l'audit.
+- La limitation compte 10 échecs par 5 min, par origine et par compte saisi. Au-delà, l'API répond 429, sans interroger `cloison-authd`.
+
+**Audit** : journal `LOG_AUTH`, au format `event=… clé=valeur`. Il ne contient jamais de phrase de passe, de code ni de jeton. Côté serveur, seule l'empreinte SHA-256 des jetons est gardée.
+
+**En-têtes** : HSTS, CSP fermée (`default-src 'none'`), `no-store`, `nosniff`, `no-referrer`.
+
+## Contrôles
+
+- CI (Linux) :
+  - `gofmt` ;
+  - absence de dépendance externe ;
+  - `go vet` pour Linux et FreeBSD ;
+  - `go test -race` ;
+  - compilation statique pour FreeBSD.
+- Bout en bout ([test/e2e](test/e2e/e2e_test.go)) : en root sur un FreeBSD de test (builder du banc), jamais sur l'appliance. Le test utilise le vrai `cloison-authd`, PAM, `pam_cloison_totp` et de vrais comptes, puis supprime tout :
+
+  ```
+  E2E_HELPERS=/chemin/helpers E2E_APID=/chemin/cloison-apid go test -tags e2e -count=1 ./test/e2e
+  ```
+
+## Reste à faire pour #19
+
+- **Capsicum** une fois les sockets ouverts. Il faut ouvrir à l'avance la liaison vers `cloison-authd` (`connectat`) et la sonde DNS, et servir les fichiers statiques depuis un descripteur (`os.Root`).
+- **Installation dans l'image** (dépôt build) : utilisateurs, répertoires, scripts rc, pile PAM `cloison-api`.
 
 ## Licence
 

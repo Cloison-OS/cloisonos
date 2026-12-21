@@ -1,0 +1,55 @@
+---
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    name: Go (format, vet, tests, compilation FreeBSD)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Format (gofmt)
+        run: |
+          out=$(gofmt -l .)
+          if [ -n "$out" ]; then echo "À reformater :"; echo "$out"; exit 1; fi
+
+      - name: Aucune dépendance externe
+        run: |
+          if grep -q '^require' go.mod; then echo "Dépendance externe dans go.mod"; exit 1; fi
+
+      - name: Vet (Linux et FreeBSD, test e2e compris)
+        run: |
+          go vet ./...
+          GOOS=freebsd GOARCH=amd64 go vet -tags e2e ./...
+
+      - name: Tests (détecteur de concurrence)
+        run: go test -race -count=1 ./...
+
+      - name: Compilation statique pour FreeBSD
+        env:
+          CGO_ENABLED: "0"
+          GOOS: freebsd
+          GOARCH: amd64
+        run: |
+          go build -trimpath -ldflags "-s -w -X main.version=${GITHUB_SHA::12}" -o cloison-apid ./cmd/cloison-apid
+          GOOS=freebsd go test -tags e2e -c -o e2e.test ./test/e2e

@@ -1,0 +1,6 @@
+# CloisonOS : règles automatiques (tunnel), ADR-0034.
+# Gérées par le tunnel c3e5a7b9-1d2f-4a6b-8c0d-2e4f6a8b0c1d : lecture seule, à modifier par le tunnel.
+table <ovl_nomades_tcp> persist
+rdr inet proto tcp from any to 198.51.100.1 port 443 -> 198.51.100.1 port 4500
+block in log quick from <ovl_nomades_tcp>
+pass in quick inet proto tcp from any to 198.51.100.1 port 4500 flags S/SA keep state (source-track rule, max-src-states 32, max-src-conn 8, max-src-conn-rate 20/60, overload <ovl_nomades_tcp> flush global) max-pkt-rate 1000/1

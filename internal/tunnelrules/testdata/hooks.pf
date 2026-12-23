@@ -1,0 +1,3 @@
+rdr-anchor "cloison/edge/tunnel/*"
+anchor "cloison/edge/tunnel/*"
+anchor "cloison/edge/perimeter/default/sonde/*"

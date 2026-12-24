@@ -17,6 +17,7 @@ import (
 	"github.com/Cloison-OS/cloisonos/internal/ratelimit"
 	"github.com/Cloison-OS/cloisonos/internal/session"
 	"github.com/Cloison-OS/cloisonos/internal/status"
+	"github.com/Cloison-OS/cloisonos/internal/tunnelapply"
 )
 
 // Faux cloison-authd : accepte alice/bonne/123456 et alice/bonne/<code de secours>.
@@ -244,5 +245,71 @@ func TestAuthRequiredAndHeaders(t *testing.T) {
 	}
 	if w := hz.do("GET", "/v0/session", "", ""); w.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("GET /v0/session : %d", w.Code)
+	}
+}
+
+type fakeAutomatic []tunnelapply.Parent
+
+func (f fakeAutomatic) Automatic(parent string) []tunnelapply.Parent {
+	out := []tunnelapply.Parent{}
+	for _, p := range f {
+		if parent == "" || p.ManagedBy == parent {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func TestAutomatic(t *testing.T) {
+	const u1, u2 = "0b6f2c1e-4d3a-4f5b-9c2d-1e0f3a4b5c6d", "c3e5a7b9-1d2f-4a6b-8c0d-2e4f6a8b0c1d"
+	hz := newHarness(t)
+	w := hz.do("POST", "/v0/session", login("alice", "bonne", "123456"), "")
+	var lr loginResponse
+	_ = json.Unmarshal(w.Body.Bytes(), &lr)
+
+	// Sans session : refusé.
+	if w := hz.do("GET", "/v0/automatic", "", ""); w.Code != http.StatusUnauthorized {
+		t.Fatalf("sans session : %d", w.Code)
+	}
+	// Aucune source : liste vide, jamais null.
+	if w := hz.do("GET", "/v0/automatic", "", lr.Token); w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != `{"parents":[]}` {
+		t.Fatalf("sans source : %d %s", w.Code, w.Body)
+	}
+
+	hz.srv.Automatic = fakeAutomatic{
+		{ManagedBy: u1, Kind: "tunnel", Name: "Paris ↔ Lyon", Enclave: "edge", Objects: []tunnelapply.Object{
+			{Kind: "alias", Name: "tun_paris_lyon", Anchor: "cloison/edge/tunnel/" + u1, ManagedBy: u1, ReadOnly: true,
+				Entries: []string{"192.0.2.0/28"}},
+			{Kind: "rule", Name: "pass in quick inet proto esp from <tun_paris_lyon> to 198.51.100.1 keep state",
+				Description: "ESP entrant", Anchor: "cloison/edge/tunnel/" + u1, ManagedBy: u1, ReadOnly: true}}},
+		{ManagedBy: u2, Kind: "tunnel", Name: "nomades", Enclave: "edge", Any: true, Objects: []tunnelapply.Object{}},
+	}
+	var got automaticResponse
+	w = hz.do("GET", "/v0/automatic", "", lr.Token)
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != http.StatusOK || len(got.Parents) != 2 {
+		t.Fatalf("tous : %d %s", w.Code, w.Body)
+	}
+	if !strings.Contains(w.Body.String(), `"managed_by":"`+u1+`"`) || !strings.Contains(w.Body.String(), `"read_only":true`) ||
+		!strings.Contains(w.Body.String(), `"any":true`) || !strings.Contains(w.Body.String(), `"entries":["192.0.2.0/28"]`) {
+		t.Errorf("champs : %s", w.Body)
+	}
+	got = automaticResponse{}
+	w = hz.do("GET", "/v0/automatic?parent="+u2, "", lr.Token)
+	if _ = json.Unmarshal(w.Body.Bytes(), &got); w.Code != http.StatusOK || len(got.Parents) != 1 || got.Parents[0].ManagedBy != u2 {
+		t.Errorf("par parent : %d %s", w.Code, w.Body)
+	}
+	if w := hz.do("GET", "/v0/automatic?parent=7a1d9e3f-2b4c-4d6e-8f0a-1b2c3d4e5f60", "", lr.Token); w.Code != http.StatusNotFound {
+		t.Errorf("parent inconnu : %d", w.Code)
+	}
+	for _, q := range []string{"?parent=", "?parent=x", "?parent=" + strings.ToUpper(u1), "?autre=1", "?parent=" + u1 + "&x=1"} {
+		if w := hz.do("GET", "/v0/automatic"+q, "", lr.Token); w.Code != http.StatusBadRequest {
+			t.Errorf("%s : %d", q, w.Code)
+		}
+	}
+	// Lecture seule : aucune autre méthode.
+	for _, m := range []string{"POST", "PUT", "PATCH", "DELETE"} {
+		if w := hz.do(m, "/v0/automatic", "", lr.Token); w.Code != http.StatusMethodNotAllowed || w.Header().Get("Allow") != "GET" {
+			t.Errorf("%s : %d", m, w.Code)
+		}
 	}
 }

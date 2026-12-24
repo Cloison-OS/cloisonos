@@ -5,6 +5,10 @@
 // whoami et status en lecture seule, et lecture des objets automatiques par parent
 // (ADR-0034, section « Automatiques »). Aucune écriture de configuration.
 //
+// Un objet se désigne par son identifiant numérique ou par son UUID, au choix
+// (ADR-0034, révision du 2026-12-24, § 1) : /v0/enclaves/2/tunnels/42 et
+// /v0/enclaves/<uuid>/tunnels/<uuid> sont la même ressource.
+//
 // Réponses d'échec de connexion identiques quel que soit le motif (compte inconnu,
 // hors du groupe cloison-admin, phrase de passe ou code faux, second facteur
 // verrouillé), avec un délai plancher commun ; le motif réel ne va qu'à l'audit.
@@ -18,7 +22,6 @@ import (
 	"mime"
 	"net"
 	"net/http"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -29,12 +32,14 @@ import (
 	"github.com/Cloison-OS/cloisonos/internal/session"
 	"github.com/Cloison-OS/cloisonos/internal/status"
 	"github.com/Cloison-OS/cloisonos/internal/tunnelapply"
+	"github.com/Cloison-OS/cloisonos/internal/tunnelrules"
 )
 
 // AutomaticSource donne les objets automatiques appliqués, regroupés par parent
-// (*tunnelapply.Manager le fournit). parent vide : tous.
+// (*tunnelapply.Manager le fournit). enclave et tunnel : identifiant numérique ou
+// UUID, vides pour tout rendre ; found est faux si l'objet désigné est inconnu.
 type AutomaticSource interface {
-	Automatic(parent string) []tunnelapply.Parent
+	Automatic(enclave, tunnel string) (parents []tunnelapply.Parent, found bool)
 }
 
 // MaxBody borne le corps des requêtes JSON.
@@ -76,6 +81,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v0/whoami", s.withSession(s.whoami))
 	mux.HandleFunc("GET /v0/status", s.withSession(s.status))
 	mux.HandleFunc("GET /v0/automatic", s.withSession(s.automatic))
+	// Routes à désignation d'objet : la méthode est contrôlée dans le handler, pour
+	// répondre 405 et non 404 à une écriture.
+	mux.HandleFunc("/v0/enclaves/{enclave}/automatic", getOnly(s.withSession(s.automatic)))
+	mux.HandleFunc("/v0/enclaves/{enclave}/tunnels/{tunnel}/automatic", getOnly(s.withSession(s.automatic)))
 	// Route connue avec une autre méthode : 405 et Allow ; sinon 404, en JSON.
 	allow := map[string]string{"/v0/session": "POST, DELETE", "/v0/whoami": "GET", "/v0/status": "GET",
 		"/v0/automatic": "GET"}
@@ -294,24 +303,42 @@ type automaticResponse struct {
 	Parents []tunnelapply.Parent `json:"parents"`
 }
 
-var parentRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+// getOnly n'admet que GET (et HEAD) ; le reste reçoit 405 et Allow.
+func getOnly(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET")
+			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Méthode non admise.")
+			return
+		}
+		h(w, r)
+	}
+}
 
 // automatic : objets automatiques (alias et règles en lecture seule), regroupés par
-// parent ; ?parent=<uuid> n'en rend qu'un. Lecture seule : ces objets ne se
-// modifient que par leur parent.
+// parent. Sans désignation : tous ; /v0/enclaves/{enclave}/automatic : ceux d'une
+// Enclave ; /v0/enclaves/{enclave}/tunnels/{tunnel}/automatic : ceux d'un tunnel.
+// Lecture seule : ces objets ne se modifient que par leur parent.
 func (s *Server) automatic(w http.ResponseWriter, r *http.Request, a authed) {
-	q := r.URL.Query()
-	parent := q.Get("parent")
-	if len(q) > 1 || (len(q) == 1 && !q.Has("parent")) || (q.Has("parent") && !parentRe.MatchString(parent)) {
-		writeError(w, http.StatusBadRequest, "bad_request", "Paramètre admis : parent=<UUID>.")
+	enclave, tunnel := r.PathValue("enclave"), r.PathValue("tunnel")
+	if len(r.URL.Query()) != 0 {
+		writeError(w, http.StatusBadRequest, "bad_request", "Aucun paramètre admis.")
 		return
 	}
-	resp := automaticResponse{Parents: []tunnelapply.Parent{}}
-	if s.Automatic != nil {
-		resp.Parents = s.Automatic.Automatic(parent)
+	for _, ref := range []string{enclave, tunnel} {
+		if _, _, ok := tunnelrules.ParseRef(ref); ref != "" && !ok {
+			writeError(w, http.StatusBadRequest, "bad_request",
+				"Désignation attendue : identifiant numérique ou UUID.")
+			return
+		}
 	}
-	if parent != "" && len(resp.Parents) == 0 {
-		writeError(w, http.StatusNotFound, "not_found", "Parent inconnu.")
+	resp := automaticResponse{Parents: []tunnelapply.Parent{}}
+	found := enclave == ""
+	if s.Automatic != nil {
+		resp.Parents, found = s.Automatic.Automatic(enclave, tunnel)
+	}
+	if !found {
+		writeError(w, http.StatusNotFound, "not_found", "Enclave ou tunnel inconnu.")
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)

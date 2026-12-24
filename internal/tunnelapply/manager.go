@@ -11,6 +11,7 @@
 package tunnelapply
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -48,6 +49,9 @@ const (
 	// échec de résolution, doublé à chaque échec.
 	DefaultRetryMin = 30 * time.Second
 	DefaultRetryMax = 10 * time.Minute
+	// DefaultAlertAfter : échecs consécutifs avant l'alerte (30 s + 60 s après le
+	// premier), pour qu'un raté isolé du résolveur n'alerte personne.
+	DefaultAlertAfter = 3
 	// DefaultExpireEvery : période de purge des tables overload.
 	DefaultExpireEvery = time.Minute
 )
@@ -56,7 +60,7 @@ const (
 // instance de pf. Apply reçoit l'état déclaré complet ; Run tient les alias à
 // jour. Les méthodes peuvent être appelées de plusieurs goroutines.
 type Manager struct {
-	Enclave string
+	Enclave tunnelrules.Enclave // identifiant numérique, UUID et nom
 	PF      PF
 	DNS     peerdns.Resolver // nil : un nom DNS dans remote est refusé
 	Audit   audit.Logger
@@ -65,10 +69,14 @@ type Manager struct {
 	MinTTL, MaxTTL     time.Duration // zéro : valeurs par défaut
 	RetryMin, RetryMax time.Duration
 	ExpireEvery        time.Duration
-	Now                func() time.Time // nil : time.Now
+	// AlertAfter : nombre d'échecs de résolution consécutifs d'un nom avant l'alerte
+	// (zéro : DefaultAlertAfter). Une alerte par panne, pas une par essai.
+	AlertAfter int
+	Now        func() time.Time // nil : time.Now
 
 	mu      sync.Mutex
 	tunnels map[string]*entry // par UUID
+	ids     map[string]uint32 // identifiant numérique de chaque UUID connu, pour l'audit
 	limit   int               // limite d'ancres demandée à pf (0 : jamais demandée)
 	wake    chan struct{}     // réveille Run après Apply
 }
@@ -104,9 +112,30 @@ func dflt(v, d time.Duration) time.Duration {
 	return d
 }
 
+// fields complète les champs d'un événement : l'Enclave et le tunnel parent y
+// figurent sous leurs deux notations, identifiant numérique et UUID (ADR-0034,
+// révision du 2026-12-24, § 1).
+func (m *Manager) fields(kv []string) []string {
+	out := []string{"enclave", m.Enclave.Name, "enclave_id", strconv.FormatUint(uint64(m.Enclave.ID), 10), "enclave_uuid", m.Enclave.UUID}
+	for i := 0; i+1 < len(kv); i += 2 {
+		if kv[i] == "parent" {
+			out = append(out, "parent_id", strconv.FormatUint(uint64(m.ids[kv[i+1]]), 10), "parent_uuid", kv[i+1])
+			continue
+		}
+		out = append(out, kv[i], kv[i+1])
+	}
+	return out
+}
+
 func (m *Manager) event(name string, kv ...string) {
 	if m.Audit != nil {
-		m.Audit.Event(name, append([]string{"enclave", m.Enclave}, kv...)...)
+		m.Audit.Event(name, m.fields(kv)...)
+	}
+}
+
+func (m *Manager) alert(name string, kv ...string) {
+	if m.Audit != nil {
+		audit.Alert(m.Audit, name, m.fields(kv)...)
 	}
 }
 
@@ -183,6 +212,21 @@ func (m *Manager) Apply(ctx context.Context, tunnels []tunnelrules.Tunnel) error
 
 	// Noms DNS : une résolution déjà connue pour ce tunnel est gardée, avec son
 	// échéance ; un nom nouveau doit se résoudre maintenant.
+	// Identifiants numériques : jamais réutilisés, donc jamais changés pour un UUID
+	// connu. Ils sont notés d'abord, l'audit des refus en ayant besoin.
+	if m.ids == nil {
+		m.ids = map[string]uint32{}
+	}
+	for _, t := range tunnels {
+		if old, ok := m.tunnels[t.UUID]; ok && old.decl.ID != t.ID {
+			return fmt.Errorf("%w : tunnel %s : identifiant numérique %d, déjà connu sous %d", tunnelrules.ErrInvalid, t.UUID, t.ID, old.decl.ID)
+		}
+	}
+	for _, t := range tunnels {
+		if _, ok := m.tunnels[t.UUID]; !ok {
+			m.ids[t.UUID] = t.ID
+		}
+	}
 	names := make(map[string]map[string]*peer, len(tunnels))
 	gen := make([]tunnelrules.Tunnel, 0, len(tunnels))
 	var fresh []func()
@@ -325,6 +369,7 @@ func (m *Manager) Apply(ctx context.Context, tunnels []tunnelrules.Tunnel) error
 			m.event("tunnel.rules.flushed", "parent", uuid, "anchor", a)
 		}
 		delete(m.tunnels, uuid)
+		delete(m.ids, uuid)
 	}
 	return nil
 }
@@ -367,6 +412,17 @@ func (m *Manager) Refresh(ctx context.Context) {
 		}
 		slices.Sort(ks)
 		previous := map[string]peer{} // noms dont les adresses changent
+		recovered := map[string]int{} // noms de nouveau résolus après une alerte
+		// Fin de panne : dite une fois l'alias réellement à jour.
+		recover := func(skip map[string]peer) {
+			for _, k := range ks {
+				if n, ok := recovered[k]; ok {
+					if _, failed := skip[k]; !failed {
+						m.event("tunnel.alias.recovered", "parent", u, "name", k, "family", family(e.decl), "failures", strconv.Itoa(n))
+					}
+				}
+			}
+		}
 		for _, k := range ks {
 			p := e.names[k]
 			if p.next.After(now) {
@@ -380,9 +436,13 @@ func (m *Manager) Refresh(ctx context.Context) {
 			if !slices.Equal(p.addrs, ans.Addrs) {
 				previous[k], changed = *p, true
 			}
+			if p.failures >= m.alertAfter() {
+				recovered[k] = p.failures
+			}
 			p.addrs, p.resolved, p.next, p.failures = ans.Addrs, now, now.Add(m.ttl(ans.TTL)), 0
 		}
 		if !changed {
+			recover(nil)
 			continue
 		}
 		if err := m.replace(ctx, e); err != nil {
@@ -392,8 +452,10 @@ func (m *Manager) Refresh(ctx context.Context) {
 				*e.names[k] = old
 				m.retry(e, k, now, err)
 			}
+			recover(previous)
 			continue
 		}
+		recover(nil)
 		for _, k := range ks {
 			prev, ok := previous[k]
 			if !ok {
@@ -430,6 +492,19 @@ func (m *Manager) retry(e *entry, k string, now time.Time, err error) {
 	m.event("tunnel.alias.resolve_failed", "parent", e.decl.UUID, "name", k, "family", family(e.decl),
 		"reason", err.Error(), "kept", strconv.Itoa(len(p.addrs)),
 		"since", p.resolved.UTC().Format(time.RFC3339), "retry", strconv.Itoa(int(d.Seconds())))
+	// Panne installée : une alerte, une seule. L'alias garde ses adresses, qui
+	// vieillissent ; un opérateur doit le savoir (ADR-0034, révision du 2026-12-24, § 4).
+	if p.failures == m.alertAfter() {
+		m.alert("tunnel.alias.stale", "parent", e.decl.UUID, "alias", e.rules.Alias, "name", k, "family", family(e.decl),
+			"reason", err.Error(), "kept", strconv.Itoa(len(p.addrs)), "since", p.resolved.UTC().Format(time.RFC3339))
+	}
+}
+
+func (m *Manager) alertAfter() int {
+	if m.AlertAfter > 0 {
+		return m.AlertAfter
+	}
+	return DefaultAlertAfter
 }
 
 // replace recalcule les règles de l'Enclave avec les adresses courantes des noms
@@ -545,13 +620,14 @@ func (m *Manager) Run(ctx context.Context) {
 func IsInvalid(err error) bool { return errors.Is(err, tunnelrules.ErrInvalid) }
 
 // Object est un objet automatique tel que l'API le montre : en lecture seule,
-// rattaché à son parent.
+// rattaché à son parent, désigné sous ses deux notations.
 type Object struct {
 	Kind        string   `json:"kind"` // "alias" ou "rule"
 	Name        string   `json:"name"` // nom de table, ou texte pf de la règle
 	Description string   `json:"description"`
 	Anchor      string   `json:"anchor"`
-	ManagedBy   string   `json:"managed_by"`
+	ManagedBy   string   `json:"managed_by"`    // UUID du tunnel parent
+	ManagedByID uint32   `json:"managed_by_id"` // son identifiant numérique
 	ReadOnly    bool     `json:"read_only"`
 	Entries     []string `json:"entries,omitempty"` // contenu déclaré de l'alias des sources
 }
@@ -563,32 +639,60 @@ type PeerName struct {
 	Resolved  time.Time `json:"resolved_at"`
 	Next      time.Time `json:"next_resolution_at"`
 	Failures  int       `json:"failures"` // échecs depuis la dernière réussite
+	Stale     bool      `json:"stale"`    // panne installée : une alerte a été émise
+}
+
+// EnclaveRef désigne une Enclave sous ses deux notations.
+type EnclaveRef struct {
+	ID   uint32 `json:"id"`
+	UUID string `json:"uuid"`
+	Name string `json:"name"`
 }
 
 // Parent regroupe les objets automatiques d'un tunnel (section « Automatiques »).
 type Parent struct {
-	ManagedBy string     `json:"managed_by"` // UUID du tunnel
-	Kind      string     `json:"kind"`       // "tunnel"
-	Name      string     `json:"name"`       // nom affiché
-	Enclave   string     `json:"enclave"`
-	Any       bool       `json:"any"` // mode ANY : à signaler dans l'audit
-	Peers     []PeerName `json:"peers,omitempty"`
-	Objects   []Object   `json:"objects"`
+	ID      uint32     `json:"id"`   // identifiant numérique du tunnel
+	UUID    string     `json:"uuid"` // UUID du tunnel
+	Kind    string     `json:"kind"` // "tunnel"
+	Name    string     `json:"name"` // nom affiché
+	Enclave EnclaveRef `json:"enclave"`
+	Any     bool       `json:"any"` // mode ANY : à signaler dans l'audit
+	Peers   []PeerName `json:"peers,omitempty"`
+	Objects []Object   `json:"objects"`
 }
 
 // Automatic renvoie les objets automatiques appliqués, regroupés par parent et
-// triés par UUID. parent non vide : ce seul parent.
-func (m *Manager) Automatic(parent string) []Parent {
+// triés par identifiant numérique. enclave et tunnel désignent l'Enclave et le
+// tunnel voulus, chacun par son identifiant numérique ou par son UUID ; vides :
+// tous. found est faux si l'Enclave n'est pas celle du Manager, ou si le tunnel
+// désigné n'y est pas.
+func (m *Manager) Automatic(enclave, tunnel string) (parents []Parent, found bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := []Parent{}
+	if enclave != "" {
+		id, uuid, ok := tunnelrules.ParseRef(enclave)
+		if !ok || (uuid == "" && id != m.Enclave.ID) || (uuid != "" && uuid != m.Enclave.UUID) {
+			return out, false
+		}
+	}
+	var wantID uint32
+	var wantUUID string
+	if tunnel != "" {
+		var ok bool
+		if wantID, wantUUID, ok = tunnelrules.ParseRef(tunnel); !ok {
+			return out, false
+		}
+	}
 	for u, e := range m.tunnels {
-		if parent != "" && parent != u {
+		if tunnel != "" && ((wantUUID == "" && wantID != e.decl.ID) || (wantUUID != "" && wantUUID != u)) {
 			continue
 		}
-		p := Parent{ManagedBy: u, Kind: "tunnel", Name: e.rules.DisplayName, Enclave: m.Enclave, Any: e.rules.Any}
+		p := Parent{ID: e.decl.ID, UUID: u, Kind: "tunnel", Name: e.rules.DisplayName, Any: e.rules.Any,
+			Enclave: EnclaveRef{ID: m.Enclave.ID, UUID: m.Enclave.UUID, Name: m.Enclave.Name}}
 		for k, n := range e.names {
-			pn := PeerName{Name: k, Addresses: []string{}, Resolved: n.resolved.UTC(), Next: n.next.UTC(), Failures: n.failures}
+			pn := PeerName{Name: k, Addresses: []string{}, Resolved: n.resolved.UTC(), Next: n.next.UTC(),
+				Failures: n.failures, Stale: n.failures >= m.alertAfter()}
 			for _, a := range n.addrs {
 				pn.Addresses = append(pn.Addresses, a.String())
 			}
@@ -597,7 +701,7 @@ func (m *Manager) Automatic(parent string) []Parent {
 		slices.SortFunc(p.Peers, func(a, b PeerName) int { return strings.Compare(a.Name, b.Name) })
 		for _, o := range e.rules.Objects() {
 			obj := Object{Kind: o.Kind, Name: o.Name, Description: o.Description, Anchor: o.Anchor,
-				ManagedBy: o.ManagedBy, ReadOnly: o.ReadOnly}
+				ManagedBy: o.ManagedBy, ManagedByID: o.ManagedByID, ReadOnly: o.ReadOnly}
 			if o.Kind == "alias" && o.Name == e.rules.Alias {
 				for _, s := range e.rules.Sources {
 					obj.Entries = append(obj.Entries, s.String())
@@ -607,6 +711,6 @@ func (m *Manager) Automatic(parent string) []Parent {
 		}
 		out = append(out, p)
 	}
-	slices.SortFunc(out, func(a, b Parent) int { return strings.Compare(a.ManagedBy, b.ManagedBy) })
-	return out
+	slices.SortFunc(out, func(a, b Parent) int { return cmp.Compare(a.ID, b.ID) })
+	return out, tunnel == "" || len(out) > 0
 }

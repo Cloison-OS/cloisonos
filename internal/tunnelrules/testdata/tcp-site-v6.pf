@@ -1,5 +1,5 @@
 # CloisonOS : règles automatiques (tunnel), ADR-0034.
-# Gérées par le tunnel f1e2d3c4-b5a6-4978-8a9b-0c1d2e3f4a5b : lecture seule, à modifier par le tunnel.
+# Gérées par le tunnel 44 (f1e2d3c4-b5a6-4978-8a9b-0c1d2e3f4a5b) : lecture seule, à modifier par le tunnel.
 table <tun_scaleway_par> persist { 2001:db8:ffff::/48 }
 pass in quick inet6 proto tcp from <tun_scaleway_par> to 2001:db8::1 port 4500 flags S/SA keep state
 pass out quick inet6 proto tcp from 2001:db8::1 to <tun_scaleway_par> port 4500 flags S/SA keep state

@@ -9,7 +9,7 @@
 //	E2E_HELPERS=/chemin/helpers (compilé) go test -tags e2e -count=1 -run TestPfd -v ./test/e2e
 //
 // Le module pf est chargé s'il ne l'est pas, sans activer le filtrage. Le test
-// n'écrit que sous l'ancre cloison/e2e et la vide à la fin.
+// n'écrit que sous l'ancre cloison/enclaves/64999 et la vide à la fin.
 //
 // cloison-pfd ne sert que l'utilisateur de l'API : le test, en root, relance donc
 // son propre binaire sous un compte sans privilège (TestPfdChild), qui joue l'API
@@ -51,15 +51,23 @@ const (
 	pu4     = "f1e2d3c4-b5a6-4978-8a9b-0c1d2e3f4a5b" // site, TCP, IPv6, pair nommé
 )
 
+// Enclave et Perimeter de test : identifiants hors de toute plage réelle du banc.
+var pfdEnclave = tunnelrules.Enclave{ID: 64999, UUID: "5d0c7a1e-9b2f-4c3d-8e4a-6f1b2c3d4e5f", Name: "e2e", DefaultPerimeter: 64998}
+
+const (
+	pfdTun   = "cloison/enclaves/64999/tunnels/"
+	pfdProbe = "cloison/enclaves/64999/perimeters/64998/probes/"
+)
+
 func pfdTunnels() []tunnelrules.Tunnel {
 	l4, l6 := netip.MustParseAddr("198.51.100.1"), netip.MustParseAddr("2001:db8::1")
 	return []tunnelrules.Tunnel{
-		{UUID: pu1, Name: "Paris ↔ Lyon", Role: tunnelrules.SiteToSite, Transport: tunnelrules.UDP, Local: l4,
+		{ID: 41, UUID: pu1, Name: "Paris ↔ Lyon", Role: tunnelrules.SiteToSite, Transport: tunnelrules.UDP, Local: l4,
 			Remote: []string{"192.0.2.0/28", "pair.example.net"}},
-		{UUID: pu2, Name: "nomades", Role: tunnelrules.Nomad, Transport: tunnelrules.UDP, Local: l4, Remote: []string{"*"}},
-		{UUID: pu3, Name: "nomades-tcp", Role: tunnelrules.Nomad, Transport: tunnelrules.TCP, Local: l4,
+		{ID: 42, UUID: pu2, Name: "nomades", Role: tunnelrules.Nomad, Transport: tunnelrules.UDP, Local: l4, Remote: []string{"*"}},
+		{ID: 43, UUID: pu3, Name: "nomades-tcp", Role: tunnelrules.Nomad, Transport: tunnelrules.TCP, Local: l4,
 			Remote: []string{"*"}, PortForward: 443},
-		{UUID: pu4, Name: "Scaleway PAR", Role: tunnelrules.SiteToSite, Transport: tunnelrules.TCP, Local: l6,
+		{ID: 44, UUID: pu4, Name: "Scaleway PAR", Role: tunnelrules.SiteToSite, Transport: tunnelrules.TCP, Local: l6,
 			Remote: []string{"2001:db8:0:1::/64", "pair.example.net"}},
 	}
 }
@@ -95,7 +103,7 @@ func TestPfdChild(t *testing.T) {
 	dns := &staticDNS{v4: "203.0.113.10", v6: "2001:db8:ffff::10"}
 	client := &pfd.Client{Socket: sock, Timeout: 30 * time.Second}
 	log := &audit.Memory{}
-	m := &tunnelapply.Manager{Enclave: "e2e", PF: client, DNS: dns, Audit: log, Now: func() time.Time { return now }}
+	m := &tunnelapply.Manager{Enclave: pfdEnclave, PF: client, DNS: dns, Audit: log, Now: func() time.Time { return now }}
 	in := bufio.NewScanner(os.Stdin)
 	for in.Scan() {
 		var err error
@@ -124,16 +132,18 @@ func TestPfdChild(t *testing.T) {
 			// L'API compromise : ce que le générateur n'écrit pas est refusé.
 			var pe *pfd.Error
 			for anchor, text := range map[string]string{
-				"cloison/e2e/tunnel/" + pu1: "pass in quick all\n",
-				"cloison/e2e/tunnel/" + pu2: "pass in quick inet proto esp from any to 198.51.100.1 keep state\n",
-				"cloison/e2e/sonde/" + pu1:  "pass out quick all\n",
-				"cloison/e2e":               "pass in quick inet proto icmp from any to 203.0.113.254 icmp-type echoreq keep state max-pkt-rate 100/1\n",
+				pfdTun + "41":                   "pass in quick all\n",
+				pfdTun + "42":                   "pass in quick inet proto esp from any to 198.51.100.1 keep state\n",
+				pfdProbe + "41":                 "pass out quick all\n",
+				"cloison/enclaves/64999":        "pass in quick inet proto icmp from any to 203.0.113.254 icmp-type echoreq keep state max-pkt-rate 100/1\n",
+				"cloison/e2e/tunnel/" + pu1:     "pass in quick inet proto esp from any to 198.51.100.1 keep state (source-track rule, max-src-states 32) max-pkt-rate 1000/1\n",
+				"cloison/enclaves/2/tunnels/01": "pass in quick inet proto icmp from any to 203.0.113.254 icmp-type echoreq keep state max-pkt-rate 100/1\n",
 			} {
 				if e := client.Load(ctx, anchor, text); !errors.As(e, &pe) || !pe.Refused {
 					err = fmt.Errorf("%s : %q non refusé (%v)", anchor, text, e)
 				}
 			}
-			if e := client.Flush(ctx, "cloison/e2e/tunnel/*"); !errors.As(e, &pe) || !pe.Refused {
+			if e := client.Flush(ctx, pfdTun+"*"); !errors.As(e, &pe) || !pe.Refused {
 				err = fmt.Errorf("vidage par motif non refusé (%v)", e)
 			}
 		case "limit":
@@ -172,10 +182,10 @@ func TestPfd(t *testing.T) {
 		}
 		return ""
 	}
-	t1, t2, t3, t4 := "cloison/e2e/tunnel/"+pu1, "cloison/e2e/tunnel/"+pu2, "cloison/e2e/tunnel/"+pu3, "cloison/e2e/tunnel/"+pu4
+	t1, t2, t3, t4 := pfdTun+"41", pfdTun+"42", pfdTun+"43", pfdTun+"44"
 	anchors := []string{t1, t2, t3, t4}
-	for _, u := range []string{pu1, pu2, pu3, pu4} {
-		anchors = append(anchors, "cloison/e2e/sonde/"+u)
+	for _, id := range []string{"41", "42", "43", "44"} {
+		anchors = append(anchors, pfdProbe+id)
 	}
 
 	run(t, "", "kldload", "-n", "pf")
@@ -279,8 +289,8 @@ func TestPfd(t *testing.T) {
 	check("nomade TCP : table overload", strings.TrimSpace(pfctl("-a", t3, "-sT")), "ovl_nomades_tcp")
 	count("site TCP IPv6 : règles", lines(pfctl("-a", t4, "-sr")), 2)
 	check("site TCP IPv6 : alias", table(t4, "tun_scaleway_par"), "2001:db8:0:1::/64 2001:db8:ffff::10")
-	for _, u := range []string{pu1, pu2, pu3, pu4} {
-		count("sonde "+u, lines(pfctl("-a", "cloison/e2e/sonde/"+u, "-sr")), 1)
+	for _, id := range []string{"41", "42", "43", "44"} {
+		count("sonde "+id, lines(pfctl("-a", pfdProbe+id, "-sr")), 1)
 	}
 	order("apply-again")
 

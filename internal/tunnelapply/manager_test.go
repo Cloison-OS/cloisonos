@@ -23,6 +23,9 @@ const (
 	u3 = "c3e5a7b9-1d2f-4a6b-8c0d-2e4f6a8b0c1d"
 )
 
+// edge : Enclave 2 (ADR-0025), Perimeter default 1.
+var edge = tunnelrules.Enclave{ID: 2, UUID: encU, Name: "edge", DefaultPerimeter: 1}
+
 var (
 	local  = netip.MustParseAddr("198.51.100.1")
 	local6 = netip.MustParseAddr("2001:db8::1")
@@ -141,7 +144,7 @@ type bench struct {
 func newBench() *bench {
 	b := &bench{pf: &fakePF{}, dns: &fakeDNS{}, log: &audit.Memory{},
 		clk: &clock{t: time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)}}
-	b.m = &Manager{Enclave: "edge", PF: b.pf, DNS: b.dns, Audit: b.log, Now: b.clk.now}
+	b.m = &Manager{Enclave: edge, PF: b.pf, DNS: b.dns, Audit: b.log, Now: b.clk.now}
 	return b
 }
 
@@ -156,12 +159,12 @@ func (b *bench) events(prefix string) []string {
 }
 
 func site(remote ...string) tunnelrules.Tunnel {
-	return tunnelrules.Tunnel{UUID: u1, Name: "Paris ↔ Lyon", Role: tunnelrules.SiteToSite, Transport: tunnelrules.UDP,
+	return tunnelrules.Tunnel{ID: 41, UUID: u1, Name: "Paris ↔ Lyon", Role: tunnelrules.SiteToSite, Transport: tunnelrules.UDP,
 		Local: local, Remote: remote}
 }
 
 func nomad() tunnelrules.Tunnel {
-	return tunnelrules.Tunnel{UUID: u3, Name: "nomades", Role: tunnelrules.Nomad, Transport: tunnelrules.TCP,
+	return tunnelrules.Tunnel{ID: 43, UUID: u3, Name: "nomades", Role: tunnelrules.Nomad, Transport: tunnelrules.TCP,
 		Local: local, Remote: []string{"*"}}
 }
 
@@ -173,10 +176,11 @@ func eq(t *testing.T, what string, got, want []string) {
 }
 
 const (
-	a1 = "cloison/edge/tunnel/" + u1
-	p1 = "cloison/edge/sonde/" + u1
-	a3 = "cloison/edge/tunnel/" + u3
-	p3 = "cloison/edge/sonde/" + u3
+	encU = "5d0c7a1e-9b2f-4c3d-8e4a-6f1b2c3d4e5f"
+	a1   = "cloison/enclaves/2/tunnels/41"
+	p1   = "cloison/enclaves/2/perimeters/1/probes/41"
+	a3   = "cloison/enclaves/2/tunnels/43"
+	p3   = "cloison/enclaves/2/perimeters/1/probes/43"
 )
 
 func TestApply(t *testing.T) {
@@ -202,7 +206,7 @@ func TestApply(t *testing.T) {
 	if ev := b.events("tunnel.alias.address"); len(ev) != 2 || !strings.Contains(ev[0], "op=added address=203.0.113.10") {
 		t.Errorf("audit des adresses : %v", ev)
 	}
-	if ev := b.events("tunnel.rules.loaded"); len(ev) != 4 || !strings.Contains(ev[2], "mode=any") || !strings.Contains(ev[0], "enclave=edge parent="+u1) {
+	if ev := b.events("tunnel.rules.loaded"); len(ev) != 4 || !strings.Contains(ev[2], "mode=any") || !strings.Contains(ev[0], "enclave=edge enclave_id=2 enclave_uuid="+encU+" parent_id=41 parent_uuid="+u1) {
 		t.Errorf("audit des chargements : %v", ev)
 	}
 
@@ -283,7 +287,7 @@ func TestRefus(t *testing.T) {
 	if ev := b.events("tunnel.rules.refused"); len(ev) != 1 {
 		t.Errorf("audit : %v", ev)
 	}
-	if got := b.m.Automatic(""); len(got) != 0 {
+	if got, _ := b.m.Automatic("", ""); len(got) != 0 {
 		t.Errorf("objets après refus : %+v", got)
 	}
 }
@@ -373,7 +377,7 @@ func TestRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	eq(t, "Apply après mise à jour de l'alias", b.pf.take(), nil)
-	got := b.m.Automatic(u1)
+	got, _ := b.m.Automatic("2", u1)
 	if len(got) != 1 || len(got[0].Peers) != 1 || strings.Join(got[0].Peers[0].Addresses, " ") != "203.0.113.99" ||
 		strings.Join(got[0].Objects[0].Entries, " ") != "192.0.2.0/28 203.0.113.99/32" {
 		t.Errorf("objets : %+v", got)
@@ -406,7 +410,18 @@ func TestRefreshEchecs(t *testing.T) {
 	if len(ev) != 7 || !strings.Contains(ev[0], "kept=1") || !strings.Contains(ev[0], "retry=30") {
 		t.Errorf("audit des échecs : %v", ev)
 	}
-	if got := b.m.Automatic(""); got[0].Peers[0].Failures != 7 || got[0].Peers[0].Addresses[0] != "203.0.113.10" {
+	// Une alerte, et une seule, quand la panne s'installe (troisième échec).
+	if al := b.events("tunnel.alias.stale"); len(al) != 1 || !strings.Contains(al[0], "level=alert") ||
+		!strings.Contains(al[0], "parent_id=41 parent_uuid="+u1+" alias=tun_paris_lyon name=pair.example.net family=inet") ||
+		!strings.Contains(al[0], "kept=1") {
+		t.Errorf("alerte : %v", al)
+	}
+	for _, e := range ev {
+		if strings.Contains(e, "level=alert") {
+			t.Errorf("ligne d'information marquée comme alerte : %s", e)
+		}
+	}
+	if got, _ := b.m.Automatic("", ""); got[0].Peers[0].Failures != 7 || !got[0].Peers[0].Stale || got[0].Peers[0].Addresses[0] != "203.0.113.10" {
 		t.Errorf("état pendant la panne : %+v", got[0].Peers)
 	}
 
@@ -421,7 +436,7 @@ func TestRefreshEchecs(t *testing.T) {
 	b.clk.add(time.Hour)
 	b.m.Refresh(ctx)
 	eq(t, "appels après adresse refusée", b.pf.take(), nil)
-	if got := b.m.Automatic(""); got[0].Peers[0].Addresses[0] != "203.0.113.10" || got[0].Peers[0].Failures != 9 {
+	if got, _ := b.m.Automatic("", ""); got[0].Peers[0].Addresses[0] != "203.0.113.10" || got[0].Peers[0].Failures != 9 {
 		t.Errorf("état après adresse refusée : %+v", got[0].Peers)
 	}
 
@@ -430,7 +445,7 @@ func TestRefreshEchecs(t *testing.T) {
 	b.pf.fail = func(string) error { return errors.New("cloison-pfd : helper injoignable") }
 	b.clk.add(time.Hour)
 	b.m.Refresh(ctx)
-	if got := b.m.Automatic(""); got[0].Peers[0].Addresses[0] != "203.0.113.10" {
+	if got, _ := b.m.Automatic("", ""); got[0].Peers[0].Addresses[0] != "203.0.113.10" {
 		t.Errorf("état après échec du remplacement : %+v", got[0].Peers)
 	}
 	// Tout revient : l'alias est mis à jour, le compteur d'échecs repart de zéro.
@@ -439,8 +454,14 @@ func TestRefreshEchecs(t *testing.T) {
 	b.clk.add(time.Hour)
 	b.m.Refresh(ctx)
 	eq(t, "rétablissement", b.pf.take(), []string{"REPLACE " + a1 + " tun_paris_lyon 203.0.113.50/32 "})
-	if got := b.m.Automatic(""); got[0].Peers[0].Failures != 0 {
+	if got, _ := b.m.Automatic("", ""); got[0].Peers[0].Failures != 0 || got[0].Peers[0].Stale {
 		t.Errorf("échecs après rétablissement : %+v", got[0].Peers)
+	}
+	if ev := b.events("tunnel.alias.recovered"); len(ev) != 1 || !strings.Contains(ev[0], "failures=10") {
+		t.Errorf("audit du rétablissement : %v", ev)
+	}
+	if al := b.events("tunnel.alias.stale"); len(al) != 1 {
+		t.Errorf("alertes sur toute la panne : %d", len(al))
 	}
 }
 
@@ -449,7 +470,7 @@ func TestIPv6(t *testing.T) {
 	ctx := context.Background()
 	b.dns.set("pair.example.net/6", time.Minute, "2001:db8:ffff::10")
 	b.dns.set("pair.example.net", time.Minute, "203.0.113.10")
-	v6 := tunnelrules.Tunnel{UUID: u2, Name: "v6", Role: tunnelrules.SiteToSite, Transport: tunnelrules.TCP,
+	v6 := tunnelrules.Tunnel{ID: 42, UUID: u2, Name: "v6", Role: tunnelrules.SiteToSite, Transport: tunnelrules.TCP,
 		Local: local6, Remote: []string{"pair.example.net"}}
 	if err := b.m.Apply(ctx, []tunnelrules.Tunnel{v6, site("pair.example.net")}); err != nil {
 		t.Fatal(err)
@@ -460,7 +481,7 @@ func TestIPv6(t *testing.T) {
 	b.dns.set("pair.example.net/6", time.Minute, "2001:db8:ffff::20")
 	b.clk.add(time.Minute)
 	b.m.Refresh(ctx)
-	eq(t, "remplacement IPv6", b.pf.take(), []string{"REPLACE cloison/edge/tunnel/" + u2 + " tun_v6 2001:db8:ffff::20/128 "})
+	eq(t, "remplacement IPv6", b.pf.take(), []string{"REPLACE cloison/enclaves/2/tunnels/42 tun_v6 2001:db8:ffff::20/128 "})
 	ev := b.events("tunnel.alias.updated")
 	if len(ev) != 1 || !strings.Contains(ev[0], "family=inet6") {
 		t.Errorf("audit IPv6 : %v", ev)
@@ -473,7 +494,7 @@ func TestLimiteDesAncres(t *testing.T) {
 	many := func(n int) []tunnelrules.Tunnel {
 		ts := make([]tunnelrules.Tunnel, n)
 		for i := range ts {
-			ts[i] = tunnelrules.Tunnel{UUID: fmt.Sprintf("00000000-0000-4000-8000-%012d", i), Name: fmt.Sprintf("t%d", i),
+			ts[i] = tunnelrules.Tunnel{ID: uint32(i + 1), UUID: fmt.Sprintf("00000000-0000-4000-8000-%012d", i), Name: fmt.Sprintf("t%d", i),
 				Role: tunnelrules.SiteToSite, Transport: tunnelrules.UDP, Local: local, Remote: []string{"192.0.2.1"}}
 		}
 		return ts
@@ -550,14 +571,14 @@ func TestAutomatic(t *testing.T) {
 	if err := b.m.Apply(context.Background(), []tunnelrules.Tunnel{nomad(), site("pair.example.net")}); err != nil {
 		t.Fatal(err)
 	}
-	all := b.m.Automatic("")
-	if len(all) != 2 || all[0].ManagedBy != u1 || all[1].ManagedBy != u3 || !all[1].Any || all[0].Any ||
-		all[0].Name != "Paris ↔ Lyon" || all[0].Kind != "tunnel" || all[0].Enclave != "edge" {
+	all, found := b.m.Automatic("", "")
+	if !found || len(all) != 2 || all[0].UUID != u1 || all[0].ID != 41 || all[1].UUID != u3 || all[1].ID != 43 || !all[1].Any || all[0].Any ||
+		all[0].Name != "Paris ↔ Lyon" || all[0].Kind != "tunnel" || all[0].Enclave != (EnclaveRef{ID: 2, UUID: encU, Name: "edge"}) {
 		t.Fatalf("parents : %+v", all)
 	}
 	for _, p := range all {
 		for _, o := range p.Objects {
-			if !o.ReadOnly || o.ManagedBy != p.ManagedBy || o.Anchor == "" {
+			if !o.ReadOnly || o.ManagedBy != p.UUID || o.ManagedByID != p.ID || o.Anchor == "" {
 				t.Errorf("objet mal rattaché : %+v", o)
 			}
 		}
@@ -569,11 +590,27 @@ func TestAutomatic(t *testing.T) {
 	if last.Anchor != p1 || last.Kind != "rule" {
 		t.Errorf("règle de la sonde : %+v", last)
 	}
-	if one := b.m.Automatic(u3); len(one) != 1 || one[0].ManagedBy != u3 {
-		t.Errorf("par parent : %+v", one)
+	// Les deux notations, pour l'Enclave comme pour le tunnel.
+	for _, ref := range [][2]string{{"2", "43"}, {"2", u3}, {encU, "43"}, {encU, u3}, {"", u3}, {"", "43"}} {
+		if one, found := b.m.Automatic(ref[0], ref[1]); !found || len(one) != 1 || one[0].UUID != u3 {
+			t.Errorf("%v : %+v %v", ref, one, found)
+		}
 	}
-	if none := b.m.Automatic(u2); none == nil || len(none) != 0 {
-		t.Errorf("parent inconnu : %+v", none)
+	for _, e := range []string{"2", encU} {
+		if got, found := b.m.Automatic(e, ""); !found || len(got) != 2 {
+			t.Errorf("Enclave %s : %d %v", e, len(got), found)
+		}
+	}
+	for _, ref := range [][2]string{{"2", "42"}, {"2", u2}, {"3", ""}, {u1, ""}, {"3", "43"}, {"edge", ""}, {"2", "x"}} {
+		if none, found := b.m.Automatic(ref[0], ref[1]); found || none == nil || len(none) != 0 {
+			t.Errorf("%v : %+v %v", ref, none, found)
+		}
+	}
+	// Identifiant numérique changé pour un UUID connu : refusé.
+	moved := nomad()
+	moved.ID = 77
+	if err := b.m.Apply(context.Background(), []tunnelrules.Tunnel{moved, site("pair.example.net")}); !IsInvalid(err) {
+		t.Errorf("identifiant numérique changé : %v", err)
 	}
 }
 

@@ -1,3 +1,3 @@
 # CloisonOS : règles automatiques (sonde), ADR-0034.
-# Gérées par le tunnel 0b6f2c1e-4d3a-4f5b-9c2d-1e0f3a4b5c6d : lecture seule, à modifier par le tunnel.
+# Gérées par le tunnel 41 (0b6f2c1e-4d3a-4f5b-9c2d-1e0f3a4b5c6d) : lecture seule, à modifier par le tunnel.
 pass in quick inet proto icmp from any to 203.0.113.254 icmp-type echoreq keep state max-pkt-rate 100/1

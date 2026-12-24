@@ -63,3 +63,12 @@ jobs:
           go build -trimpath -ldflags "-s -w -X main.version=${GITHUB_SHA::12}" -o cloison-apid ./cmd/cloison-apid
           go build -trimpath -ldflags "-s -w -X main.version=${GITHUB_SHA::12}" -o cloison-relayd ./cmd/cloison-relayd
           GOOS=freebsd go test -tags e2e -c -o e2e.test ./test/e2e
+
+      - name: Compilation de la CLI (Linux, FreeBSD, macOS, Windows)
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          for target in linux/amd64 freebsd/amd64 darwin/arm64 windows/amd64; do
+            GOOS=${target%/*} GOARCH=${target#*/} go build -trimpath \
+              -ldflags "-s -w -X main.version=${GITHUB_SHA::12}" -o /dev/null ./cmd/cloison
+          done

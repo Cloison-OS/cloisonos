@@ -53,6 +53,23 @@ Seule voie réseau vers l'API (ADR-0025 § 5). Il ne déchiffre rien, ne garde a
 - **Limites** : 256 connexions simultanées (4096 au plus), 32 par origine, 2 min d'inactivité mesurée sur les deux sens (10 min au plus), 15 min de durée de vie (1 h au plus).
 - **Transmission** : en-tête PROXY v2 (adresse du client), puis copie des octets dans les deux sens, avec demi-fermeture.
 
+## cloison : CLI minimale (#21)
+
+La CLI tourne sur le poste de l'administrateur (Linux, FreeBSD, macOS, Windows) et joint l'API par le relais de `mgmt`. Lecture seule : aucune commande de configuration.
+
+```
+cloison -api 10.0.3.15 -fingerprint AA:BB:… login
+```
+
+- **Certificat épinglé** : le TLS se termine dans l'API. En attendant la mini-PKI, la CLI vérifie l'empreinte SHA-256 du certificat, lue sur la console (`-fingerprint` ou `CLOISON_FINGERPRINT`). Sans empreinte, elle ne tente aucune connexion, et rien n'est envoyé si l'empreinte reçue diffère. Il n'y a pas de confiance au premier usage.
+- **TLS** : profil de l'ADR-0009, comme l'API (TLS 1.3 seul, module FIPS 140-3 de Go). Aucun mandataire, aucune redirection suivie.
+- **Saisie** : compte (`-user`, `CLOISON_USER`, ou demandé), phrase de passe, puis code TOTP ou code de secours, sans écho. Hors terminal, la CLI refuse la saisie, sauf avec `-stdin` (tests, automates du banc).
+- **Jeton en mémoire seulement** : jamais sur disque, ni en argument, ni dans l'environnement. Le jeton ne survit donc pas au processus :
+  - `cloison login` ouvre la session et garde la main ; `whoami`, `status` et `logout` se tapent à son invite ;
+  - `cloison whoami` et `cloison status`, lancés seuls, demandent les identifiants, répondent, puis ferment leur session.
+- **Fermeture** : la session est fermée côté serveur à `logout`, à la fin de l'entrée et sur interruption (Ctrl-C, SIGTERM, SIGHUP). La CLI rend la main à l'expiration (15 min par défaut).
+- **Sorties** : invites et messages sur la sortie d'erreur ; `-json` rend la réponse brute de l'API sur la sortie standard. Le jeton n'est jamais affiché.
+
 ## tunnelrules : règles de pare-feu automatiques par tunnel (ADR-0034)
 
 Paquet `internal/tunnelrules`. Il dérive, de l'intention d'un tunnel, ses règles pf automatiques. Il ne fait que calculer : texte de chaque ancre, arguments de `pfctl`, objets de la section « Automatiques ». L'application revient à `internal/tunnelapply` et au helper privilégié `cloison-pfd` (voir plus bas).
@@ -127,7 +144,8 @@ ECDSA P-384 et SHA-384 seulement. Clés et état dans le cache scellé (`pki.sta
   - dépendances limitées à `golang.org/x`, vérifiées et vendorisées (`go mod vendor` sans écart) ;
   - `go vet` pour Linux et FreeBSD, flavor Locked comprise ;
   - `go test -race`, puis les tests avec l'étiquette `locked` ;
-  - compilation statique pour FreeBSD.
+  - compilation statique pour FreeBSD ;
+  - compilation de la CLI pour Linux, FreeBSD, macOS et Windows.
 - Bout en bout ([test/e2e](test/e2e/e2e_test.go)) : en root sur un FreeBSD de test (builder du banc), jamais sur l'appliance. Le test utilise le vrai `cloison-authd`, PAM, `pam_cloison_totp` et de vrais comptes, puis supprime tout :
 
   ```

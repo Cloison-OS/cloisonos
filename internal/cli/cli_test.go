@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -26,6 +27,7 @@ import (
 	"github.com/Cloison-OS/cloisonos/internal/session"
 	"github.com/Cloison-OS/cloisonos/internal/status"
 	"github.com/Cloison-OS/cloisonos/internal/tlscert"
+	"github.com/Cloison-OS/cloisonos/internal/tokenstore"
 )
 
 const (
@@ -74,6 +76,8 @@ type bench struct {
 	store     *session.Store
 	audit     *audit.Memory
 	now       func() time.Time // horloge du poste (nil : time.Now)
+	dir       string           // répertoire des sessions du poste
+	tty       bool             // l'entrée est un terminal
 }
 
 func newBench(t *testing.T, ttl time.Duration) *bench {
@@ -87,7 +91,8 @@ func newBench(t *testing.T, ttl time.Duration) *bench {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := &bench{pin: fp, auth: &fakeAuth{}, store: store, audit: &audit.Memory{}}
+	b := &bench{pin: fp, auth: &fakeAuth{}, store: store, audit: &audit.Memory{},
+		dir: filepath.Join(t.TempDir(), "cloison"), tty: true}
 	srv := &api.Server{
 		Auth: b.auth, Sessions: store,
 		PerOrigin: ratelimit.New(3, 5*time.Minute), PerUser: ratelimit.New(10, 5*time.Minute),
@@ -118,12 +123,43 @@ type result struct {
 	out, errOut string
 }
 
-// run lance la CLI comme depuis un tube (-stdin), avec les lignes données en entrée.
+// env prépare un lancement de la CLI ; b.tty simule un terminal en entrée.
+func (b *bench) env(stdin io.Reader, out, errOut io.Writer, args ...string) Env {
+	e := Env{Args: append([]string{"-api", b.addr, "-fingerprint", b.pin}, args...),
+		Stdin: stdin, Stdout: out, Stderr: errOut, Version: "test", Now: b.now, TokenDir: b.dir}
+	if b.tty {
+		e.NoEcho = func() (func(), error) { return func() {}, nil }
+	}
+	return e
+}
+
+// run lance la CLI avec les lignes données en entrée.
 func (b *bench) run(input string, args ...string) result {
 	var out, errOut syncBuffer
-	code := Run(Env{Args: append([]string{"-api", b.addr, "-fingerprint", b.pin, "-stdin"}, args...),
-		Stdin: strings.NewReader(input), Stdout: &out, Stderr: &errOut, Version: "test"})
+	code := Run(b.env(strings.NewReader(input), &out, &errOut, args...))
 	return result{code, out.String(), errOut.String()}
+}
+
+func (b *bench) login(t *testing.T) {
+	t.Helper()
+	if r := b.run(goodPass+"\n"+goodCode+"\n", "-user", "alice", "login"); r.code != ExitOK {
+		t.Fatalf("login : code %d\n%s", r.code, r.errOut)
+	}
+}
+
+// file renvoie le fichier de session du poste pour l'appliance du banc.
+func (b *bench) file(t *testing.T) string {
+	t.Helper()
+	key, err := apiclient.ParseFingerprint(b.pin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tokenstore.Store{Dir: b.dir}.Path(key)
+}
+
+func exists(path string) bool {
+	_, err := os.Lstat(path)
+	return !errors.Is(err, os.ErrNotExist)
 }
 
 func (b *bench) audited(t *testing.T, want ...string) {
@@ -141,21 +177,16 @@ func (b *bench) audited(t *testing.T, want ...string) {
 	}
 }
 
-func TestLoginSession(t *testing.T) {
+// Parcours nominal : login écrit le jeton, whoami et status le réutilisent sans
+// rien redemander, logout le révoque et supprime le fichier.
+func TestLoginReuseLogout(t *testing.T) {
 	b := newBench(t, session.DefaultTTL)
-	r := b.run(goodPass+"\n"+goodCode+"\nwhoami\nstatus\n\ninconnue\nlogout\n", "-user", "alice", "login")
-	if r.code != ExitOK {
+	r := b.run(goodPass+"\n"+goodCode+"\n", "-user", "alice", "login")
+	if r.code != ExitOK || r.out != "" {
 		t.Fatalf("code %d\n%s", r.code, r.errOut)
 	}
-	for _, want := range []string{"Compte         : alice", "Second facteur : TOTP", "Expiration     : ",
-		"Produit : CloisonOS 0.0.1 (Flex)", "FreeBSD : 15.2-RELEASE", ", synchronisée",
-		"DNS     : réponse validée par DNSSEC (sonde : fdn.fr)"} {
-		if !strings.Contains(r.out, want) {
-			t.Errorf("sortie sans %q :\n%s", want, r.out)
-		}
-	}
 	for _, want := range []string{"Phrase de passe : ", "Code TOTP ou code de secours : ",
-		"Session ouverte pour alice jusqu'à ", "(15 min). Second facteur : TOTP.", "Commande inconnue.", "Session fermée."} {
+		"Session ouverte pour alice jusqu'à ", "(15 min). Second facteur : TOTP."} {
 		if !strings.Contains(r.errOut, want) {
 			t.Errorf("messages sans %q :\n%s", want, r.errOut)
 		}
@@ -163,59 +194,214 @@ func TestLoginSession(t *testing.T) {
 	if strings.Contains(r.errOut, "Compte : ") {
 		t.Error("compte demandé malgré -user")
 	}
-	if b.store.Len() != 0 {
-		t.Fatal("session encore ouverte côté serveur après logout")
+	// Fichier en 0600 dans un répertoire en 0700 ; ni phrase de passe ni code dedans.
+	fi, err := os.Stat(b.file(t))
+	if err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("fichier de session : %v %v", fi, err)
 	}
-	if all := r.out + r.errOut; strings.Contains(all, goodPass) || strings.Contains(all, goodCode) {
-		t.Fatal("secret affiché")
+	if di, _ := os.Stat(b.dir); di.Mode().Perm() != 0o700 {
+		t.Fatalf("répertoire en %v", di.Mode().Perm())
+	}
+	raw, _ := os.ReadFile(b.file(t))
+	var kept map[string]any
+	if json.Unmarshal(raw, &kept) != nil || len(kept) != 2 || kept["token"] == nil || kept["expires_at"] == nil {
+		t.Fatalf("contenu du fichier : %d champs", len(kept))
+	}
+	for _, secret := range []string{goodPass, goodCode, "alice"} {
+		if strings.Contains(string(raw), secret) {
+			t.Fatal("identifiant écrit dans le fichier de session")
+		}
+	}
+	token, _ := kept["token"].(string)
+
+	// Sans terminal : la session gardée suffit, rien n'est demandé.
+	b.tty = false
+	calls := b.auth.calls.Load()
+	r = b.run("", "whoami")
+	if r.code != ExitOK || r.errOut != "" {
+		t.Fatalf("whoami : code %d\n%s", r.code, r.errOut)
+	}
+	for _, want := range []string{"Compte         : alice", "Second facteur : TOTP", "Expiration     : "} {
+		if !strings.Contains(r.out, want) {
+			t.Errorf("whoami sans %q :\n%s", want, r.out)
+		}
+	}
+	r = b.run("", "status")
+	if r.code != ExitOK || r.errOut != "" {
+		t.Fatalf("status : code %d\n%s", r.code, r.errOut)
+	}
+	for _, want := range []string{"Produit : CloisonOS 0.0.1 (Flex)", "FreeBSD : 15.2-RELEASE", ", synchronisée",
+		"DNS     : réponse validée par DNSSEC (sonde : fdn.fr)"} {
+		if !strings.Contains(r.out, want) {
+			t.Errorf("status sans %q :\n%s", want, r.out)
+		}
+	}
+	r = b.run("", "-json", "status")
+	var st map[string]any
+	if r.code != ExitOK || json.Unmarshal([]byte(r.out), &st) != nil || st["time_sync"] != "synchronized" {
+		t.Fatalf("status -json : code %d\n%s", r.code, r.out)
+	}
+	if b.auth.calls.Load() != calls || b.store.Len() != 1 {
+		t.Fatal("nouvelle connexion alors qu'une session était gardée")
+	}
+
+	// logout : jeton révoqué côté API, fichier supprimé.
+	r = b.run("", "logout")
+	if r.code != ExitOK || !strings.Contains(r.errOut, "Session fermée.") {
+		t.Fatalf("logout : code %d\n%s", r.code, r.errOut)
+	}
+	if exists(b.file(t)) {
+		t.Fatal("fichier de session encore présent après logout")
+	}
+	if _, ok := b.store.Get(token); ok || b.store.Len() != 0 {
+		t.Fatal("jeton encore valide côté API après logout")
 	}
 	b.audited(t, "event=session.opened user=alice", "factor=totp", "event=session.closed user=alice")
+
+	// Plus de session : sans terminal, rien n'est tenté.
+	r = b.run("", "whoami")
+	if r.code != ExitFailure || !strings.Contains(r.errOut, "aucune session ouverte") || r.out != "" {
+		t.Fatalf("whoami sans session : code %d\n%s", r.code, r.errOut)
+	}
+	if r = b.run("", "logout"); r.code != ExitOK || !strings.Contains(r.errOut, "Aucune session ouverte.") {
+		t.Fatalf("second logout : code %d\n%s", r.code, r.errOut)
+	}
 }
 
-func TestOneShotJSON(t *testing.T) {
+// Sans session, whoami et status demandent les identifiants, puis gardent le jeton.
+func TestReadAsksWhenNoSession(t *testing.T) {
 	b := newBench(t, session.DefaultTTL)
-	// Compte saisi à l'invite ; code de secours comme second facteur.
 	r := b.run("alice\n"+goodPass+"\n"+recovery+"\n", "-json", "whoami")
-	if r.code != ExitOK {
-		t.Fatalf("code %d\n%s", r.code, r.errOut)
-	}
 	var w map[string]any
-	if err := json.Unmarshal([]byte(r.out), &w); err != nil {
-		t.Fatalf("sortie non JSON : %v\n%s", err, r.out)
+	if r.code != ExitOK || json.Unmarshal([]byte(r.out), &w) != nil {
+		t.Fatalf("code %d\n%s\n%s", r.code, r.out, r.errOut)
 	}
-	if w["user"] != "alice" || w["second_factor"] != "recovery" || w["recovery_codes_left"] != float64(4) {
+	if w["user"] != "alice" || w["second_factor"] != "recovery" || w["recovery_codes_left"] != float64(4) || w["token"] != nil {
 		t.Fatalf("%v", w)
-	}
-	if _, ok := w["token"]; ok {
-		t.Fatal("jeton dans la sortie")
 	}
 	if !strings.Contains(r.errOut, "Compte : ") || !strings.Contains(r.errOut, "Code de secours consommé : il en reste 4.") {
 		t.Errorf("messages :\n%s", r.errOut)
 	}
-	// La commande seule ferme sa session.
-	if b.store.Len() != 0 {
-		t.Fatal("session encore ouverte après une commande seule")
+	if !exists(b.file(t)) {
+		t.Fatal("jeton non gardé")
 	}
-	b.audited(t, "event=session.opened user=alice", "factor=recovery", "event=session.closed user=alice")
+	if r = b.run("", "status"); r.code != ExitOK || r.errOut != "" || b.store.Len() != 1 {
+		t.Fatalf("status : code %d\n%s", r.code, r.errOut)
+	}
+}
 
-	r = b.run(goodPass+"\n"+goodCode+"\n", "-user", "alice", "-json", "status")
-	var s map[string]any
-	if r.code != ExitOK || json.Unmarshal([]byte(r.out), &s) != nil || s["time_sync"] != "synchronized" {
-		t.Fatalf("code %d\n%s\n%s", r.code, r.out, r.errOut)
+// Fichier expiré : supprimé, et les identifiants sont redemandés.
+func TestExpiredFile(t *testing.T) {
+	b := newBench(t, 300*time.Millisecond)
+	b.login(t)
+	time.Sleep(400 * time.Millisecond)
+	calls := b.auth.calls.Load()
+	r := b.run(goodPass+"\n"+goodCode+"\n", "-user", "alice", "whoami")
+	if r.code != ExitOK || !strings.Contains(r.errOut, "Phrase de passe : ") || b.auth.calls.Load() != calls+1 {
+		t.Fatalf("code %d\n%s", r.code, r.errOut)
 	}
-	if b.store.Len() != 0 {
-		t.Fatal("session encore ouverte après status")
+	time.Sleep(400 * time.Millisecond)
+	b.tty = false
+	if r = b.run("", "status"); r.code != ExitFailure || !strings.Contains(r.errOut, "aucune session ouverte") {
+		t.Fatalf("code %d\n%s", r.code, r.errOut)
 	}
+	if exists(b.file(t)) {
+		t.Fatal("fichier expiré non supprimé")
+	}
+	if r = b.run("", "logout"); r.code != ExitOK || !strings.Contains(r.errOut, "Aucune session ouverte.") {
+		t.Fatalf("logout : code %d\n%s", r.code, r.errOut)
+	}
+}
+
+// Jeton refusé par l'API alors que le fichier le croit valide (horloge du poste
+// en retard, API redémarrée) : fichier supprimé, identifiants redemandés.
+func TestTokenRefusedByAPI(t *testing.T) {
+	b := newBench(t, 300*time.Millisecond)
+	b.now = func() time.Time { return time.Now().Add(-time.Hour) }
+	b.login(t)
+	time.Sleep(400 * time.Millisecond)
+	r := b.run(goodPass+"\n"+recovery+"\n", "-user", "alice", "whoami")
+	if r.code != ExitOK || !strings.Contains(r.errOut, "Session expirée ou fermée.") ||
+		!strings.Contains(r.errOut, "Phrase de passe : ") || !strings.Contains(r.out, "code de secours") {
+		t.Fatalf("code %d\n%s", r.code, r.errOut)
+	}
+	time.Sleep(400 * time.Millisecond)
+	// logout d'un jeton déjà refusé : rien à révoquer, fichier supprimé.
+	if r = b.run("", "logout"); r.code != ExitOK || exists(b.file(t)) {
+		t.Fatalf("logout : code %d\n%s", r.code, r.errOut)
+	}
+}
+
+// Droits trop larges : rien n'est lu, rien n'est écrit, rien n'est envoyé.
+func TestUnsafeStorageRefused(t *testing.T) {
+	b := newBench(t, session.DefaultTTL)
+	b.login(t)
+	calls := b.auth.calls.Load()
+	refused := func(what string, r result) {
+		t.Helper()
+		if r.code != ExitFailure || !strings.Contains(r.errOut, "stockage de session refusé") ||
+			!strings.Contains(r.errOut, "accessible à d'autres") || r.out != "" {
+			t.Fatalf("%s : code %d\n%s", what, r.code, r.errOut)
+		}
+		if strings.Contains(r.errOut, "Phrase de passe") || b.auth.calls.Load() != calls || b.store.Len() != 1 {
+			t.Fatalf("%s : identifiants demandés ou requête envoyée", what)
+		}
+	}
+	if err := os.Chmod(b.file(t), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range []string{"whoami", "status", "logout", "login"} {
+		refused(cmd+", fichier en 0640", b.run(goodPass+"\n"+goodCode+"\n", "-user", "alice", cmd))
+	}
+	if !exists(b.file(t)) {
+		t.Fatal("fichier refusé supprimé")
+	}
+	_ = os.Chmod(b.file(t), 0o600)
+	if err := os.Chmod(b.dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range []string{"whoami", "status", "logout", "login"} {
+		refused(cmd+", répertoire en 0750", b.run(goodPass+"\n"+goodCode+"\n", "-user", "alice", cmd))
+	}
+	// Droits corrigés : la session reprend.
+	_ = os.Chmod(b.dir, 0o700)
+	if r := b.run("", "whoami"); r.code != ExitOK {
+		t.Fatalf("après correction : code %d\n%s", r.code, r.errOut)
+	}
+}
+
+// Un nouveau login remplace la session : l'ancien jeton est révoqué.
+func TestLoginReplacesSession(t *testing.T) {
+	b := newBench(t, session.DefaultTTL)
+	b.login(t)
+	first, _ := os.ReadFile(b.file(t))
+	b.login(t)
+	second, _ := os.ReadFile(b.file(t))
+	if bytes.Equal(first, second) || b.store.Len() != 1 {
+		t.Fatalf("%d session(s) côté API après deux login", b.store.Len())
+	}
+}
+
+// API injoignable au logout : le jeton quitte quand même le poste, et c'est dit.
+func TestLogoutUnreachable(t *testing.T) {
+	b := newBench(t, session.DefaultTTL)
+	b.login(t)
+	good := b.addr
+	b.addr = "127.0.0.1:1"
+	r := b.run("", "-timeout", "5s", "logout")
+	if r.code != ExitFailure || !strings.Contains(r.errOut, "API injoignable") || !strings.Contains(r.errOut, "pas révoqué côté API") {
+		t.Fatalf("code %d\n%s", r.code, r.errOut)
+	}
+	if exists(b.file(t)) {
+		t.Fatal("fichier gardé après logout")
+	}
+	b.addr = good
 }
 
 func TestRefusedThenLimited(t *testing.T) {
 	b := newBench(t, session.DefaultTTL)
-	for _, in := range []string{"fausse\n" + goodCode + "\n", goodPass + "\n000000\n", goodPass + "\n" + goodCode + "\n"} {
-		user := "alice"
-		if strings.HasPrefix(in, goodPass+"\n"+goodCode) {
-			user = "inconnu"
-		}
-		r := b.run(in, "-user", user, "status")
+	for _, c := range [][3]string{{"alice", "fausse", goodCode}, {"alice", goodPass, "000000"}, {"inconnu", goodPass, goodCode}} {
+		r := b.run(c[1]+"\n"+c[2]+"\n", "-user", c[0], "login")
 		if r.code != ExitFailure || !strings.Contains(r.errOut, "cloison : Identifiants refusés.") || r.out != "" {
 			t.Fatalf("code %d\n%s", r.code, r.errOut)
 		}
@@ -226,8 +412,8 @@ func TestRefusedThenLimited(t *testing.T) {
 	if r.code != ExitFailure || !strings.Contains(r.errOut, "Trop d'essais.") || !strings.Contains(r.errOut, "Nouvel essai possible dans ") {
 		t.Fatalf("code %d\n%s", r.code, r.errOut)
 	}
-	if b.auth.calls.Load() != calls || b.store.Len() != 0 {
-		t.Fatal("essai transmis malgré la limitation")
+	if b.auth.calls.Load() != calls || b.store.Len() != 0 || exists(b.file(t)) {
+		t.Fatal("essai transmis ou jeton écrit malgré la limitation")
 	}
 	b.audited(t, "event=session.refused user=alice", "event=session.refused user=inconnu", "event=session.limited user=alice")
 }
@@ -243,20 +429,32 @@ func TestPinMismatch(t *testing.T) {
 		!strings.Contains(r.errOut, "Reçue : "+good) {
 		t.Fatalf("code %d\n%s", r.code, r.errOut)
 	}
-	if b.auth.calls.Load() != 0 {
+	if b.auth.calls.Load() != 0 || exists(b.file(t)) {
 		t.Fatal("identifiants envoyés à un serveur dont l'empreinte diffère")
+	}
+}
+
+// Un jeton n'est rendu qu'à l'appliance qui l'a émis : autre empreinte, autre fichier.
+func TestSessionBoundToFingerprint(t *testing.T) {
+	b := newBench(t, session.DefaultTTL)
+	b.login(t)
+	fp, _ := apiclient.ParseFingerprint(b.pin)
+	fp[0] ^= 1
+	b.pin = apiclient.FormatFingerprint(fp)
+	b.tty = false
+	if r := b.run("", "whoami"); r.code != ExitFailure || !strings.Contains(r.errOut, "aucune session ouverte") {
+		t.Fatalf("code %d\n%s", r.code, r.errOut)
 	}
 }
 
 func TestUsage(t *testing.T) {
 	b := newBench(t, session.DefaultTTL)
-	run := func(noEcho func() (func(), error), args ...string) result {
+	run := func(args ...string) result {
 		var out, errOut syncBuffer
-		code := Run(Env{Args: args, Stdin: strings.NewReader(goodPass + "\n" + goodCode + "\n"),
-			Stdout: &out, Stderr: &errOut, Version: "test", NoEcho: noEcho})
-		return result{code, out.String(), errOut.String()}
+		e := b.env(strings.NewReader(goodPass+"\n"+goodCode+"\n"), &out, &errOut)
+		e.Args = args
+		return result{Run(e), out.String(), errOut.String()}
 	}
-	tty := func() (func(), error) { return func() {}, nil }
 	for name, c := range map[string]struct {
 		args []string
 		want string
@@ -265,25 +463,19 @@ func TestUsage(t *testing.T) {
 		"sans commande":     {nil, "Usage : cloison", ExitUsage},
 		"commande inconnue": {[]string{"configure"}, "commande inconnue", ExitUsage},
 		"sans empreinte":    {[]string{"-api", b.addr, "login"}, "-api et -fingerprint sont obligatoires", ExitUsage},
-		"sans adresse":      {[]string{"-fingerprint", b.pin, "login"}, "-api et -fingerprint sont obligatoires", ExitUsage},
+		"sans adresse":      {[]string{"-fingerprint", b.pin, "logout"}, "-api et -fingerprint sont obligatoires", ExitUsage},
 		"empreinte tronquée": {[]string{"-api", b.addr, "-fingerprint", b.pin[:20], "login"},
 			"empreinte invalide", ExitUsage},
 		"adresse invalide": {[]string{"-api", "https://" + b.addr, "-fingerprint", b.pin, "login"}, "adresse de l'API invalide", ExitUsage},
 		"option inconnue":  {[]string{"-token", "x", "login"}, "flag provided but not defined", ExitUsage},
-		"logout seul":      {[]string{"logout"}, "Aucune session à fermer", ExitOK},
 	} {
-		r := run(tty, c.args...)
+		r := run(c.args...)
 		if r.code != c.code || !strings.Contains(r.errOut, c.want) {
 			t.Errorf("%s : code %d\n%s", name, r.code, r.errOut)
 		}
 	}
-	if r := run(tty, "version"); r.code != ExitOK || r.out != "cloison test\n" {
-		t.Errorf("version : %d %q", r.code, r.out)
-	}
-	// Entrée hors terminal sans -stdin : refus avant toute connexion.
-	r := run(nil, "-api", b.addr, "-fingerprint", b.pin, "-user", "alice", "login")
-	if r.code != ExitUsage || !strings.Contains(r.errOut, "n'est pas un terminal") || b.auth.calls.Load() != 0 {
-		t.Errorf("hors terminal : code %d\n%s", r.code, r.errOut)
+	if b.auth.calls.Load() != 0 {
+		t.Error("connexion tentée malgré une erreur d'usage")
 	}
 }
 
@@ -294,14 +486,13 @@ func TestNoEchoForSecrets(t *testing.T) {
 	var errOut syncBuffer
 	var off, events []string
 	echo := true
-	env := Env{Args: []string{"-api", b.addr, "-fingerprint", b.pin, "whoami"},
-		Stdin: strings.NewReader("alice\n" + goodPass + "\n" + goodCode + "\n"), Stdout: io.Discard, Stderr: &errOut,
-		NoEcho: func() (func(), error) {
-			echo = false
-			off = append(off, errOut.String())
-			events = append(events, "coupé")
-			return func() { echo = true; events = append(events, "rétabli") }, nil
-		}}
+	env := b.env(strings.NewReader("alice\n"+goodPass+"\n"+goodCode+"\n"), io.Discard, &errOut, "whoami")
+	env.NoEcho = func() (func(), error) {
+		echo = false
+		off = append(off, errOut.String())
+		events = append(events, "coupé")
+		return func() { echo = true; events = append(events, "rétabli") }, nil
+	}
 	if code := Run(env); code != ExitOK {
 		t.Fatalf("code %d\n%s", code, errOut.String())
 	}
@@ -314,83 +505,33 @@ func TestNoEchoForSecrets(t *testing.T) {
 	}
 }
 
-// start lance « cloison login » avec une entrée qui reste ouverte, et attend
-// l'ouverture de la session.
-func (b *bench) start(t *testing.T, signals <-chan os.Signal) (*io.PipeWriter, *syncBuffer, <-chan int) {
-	t.Helper()
+// Interruption pendant la saisie : écho rétabli, rien d'envoyé.
+func TestSignalDuringPrompt(t *testing.T) {
+	b := newBench(t, session.DefaultTTL)
 	pr, pw := io.Pipe()
-	t.Cleanup(func() { pw.Close() })
-	errOut := &syncBuffer{}
+	defer pw.Close()
+	var errOut syncBuffer
+	sig := make(chan os.Signal, 1)
+	var restored atomic.Bool
+	env := b.env(pr, io.Discard, &errOut, "-user", "alice", "login")
+	env.Signals = sig
+	env.NoEcho = func() (func(), error) { return func() { restored.Store(true) }, nil }
 	done := make(chan int, 1)
-	go func() {
-		done <- Run(Env{Args: []string{"-api", b.addr, "-fingerprint", b.pin, "-stdin", "-user", "alice", "login"},
-			Stdin: pr, Stdout: io.Discard, Stderr: errOut, Signals: signals, Now: b.now})
-	}()
-	go func() { _, _ = io.WriteString(pw, goodPass+"\n"+goodCode+"\n") }()
-	for i := 0; b.store.Len() == 0; i++ {
+	go func() { done <- Run(env) }()
+	for i := 0; !strings.Contains(errOut.String(), "Phrase de passe : "); i++ {
 		if i > 500 {
-			t.Fatalf("session jamais ouverte\n%s", errOut.String())
+			t.Fatal("invite jamais affichée")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	return pw, errOut, done
-}
-
-func wait(t *testing.T, done <-chan int) int {
-	t.Helper()
+	sig <- os.Interrupt
 	select {
 	case code := <-done:
-		return code
+		if code != ExitInterrupt || !restored.Load() || b.auth.calls.Load() != 0 {
+			t.Fatalf("code %d, écho rétabli : %v", code, restored.Load())
+		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("la CLI ne rend pas la main")
-		return -1
-	}
-}
-
-func TestSignalClosesSession(t *testing.T) {
-	b := newBench(t, session.DefaultTTL)
-	sig := make(chan os.Signal, 1)
-	_, errOut, done := b.start(t, sig)
-	sig <- os.Interrupt
-	if code := wait(t, done); code != ExitInterrupt || !strings.Contains(errOut.String(), "Session fermée.") {
-		t.Fatalf("code %d\n%s", code, errOut.String())
-	}
-	if b.store.Len() != 0 {
-		t.Fatal("session encore ouverte après interruption")
-	}
-	b.audited(t, "event=session.closed user=alice")
-}
-
-func TestEndOfInputClosesSession(t *testing.T) {
-	b := newBench(t, session.DefaultTTL)
-	pw, errOut, done := b.start(t, nil)
-	pw.Close()
-	if code := wait(t, done); code != ExitOK || !strings.Contains(errOut.String(), "Session fermée.") {
-		t.Fatalf("code %d\n%s", code, errOut.String())
-	}
-	if b.store.Len() != 0 {
-		t.Fatal("session encore ouverte après la fin de l'entrée")
-	}
-}
-
-func TestExpiryEndsSession(t *testing.T) {
-	b := newBench(t, 400*time.Millisecond)
-	_, errOut, done := b.start(t, nil)
-	if code := wait(t, done); code != ExitFailure || !strings.Contains(errOut.String(), "Session expirée.") {
-		t.Fatalf("code %d\n%s", code, errOut.String())
-	}
-}
-
-// Jeton refusé en cours de session (expirée côté serveur, horloge du poste en
-// retard) : la CLI l'apprend à la requête suivante et rend la main.
-func TestRefusedTokenEndsSession(t *testing.T) {
-	b := newBench(t, 300*time.Millisecond)
-	b.now = func() time.Time { return time.Now().Add(-time.Hour) }
-	pw, errOut, done := b.start(t, nil)
-	time.Sleep(400 * time.Millisecond)
-	_, _ = io.WriteString(pw, "whoami\n")
-	if code := wait(t, done); code != ExitFailure || !strings.Contains(errOut.String(), "session expirée ou fermée.") {
-		t.Fatalf("code %d\n%s", code, errOut.String())
 	}
 }
 

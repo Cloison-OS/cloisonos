@@ -54,6 +54,9 @@ jobs:
       - name: Tests de la flavor Locked (étiquette locked)
         run: go test -count=1 -tags locked ./...
 
+      - name: Tests de la CLI en binaire de test (étiquette e2e)
+        run: go test -race -count=1 -tags e2e ./internal/cli
+
       - name: Compilation statique pour FreeBSD
         env:
           CGO_ENABLED: "0"

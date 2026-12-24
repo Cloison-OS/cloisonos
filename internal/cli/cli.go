@@ -3,17 +3,20 @@
 // Package cli porte la CLI cloison minimale (squelette v0, cloisonos#21) :
 // login, whoami, status, logout. Lecture seule, aucune commande de configuration.
 //
-// Le jeton de session ne vit que dans la mémoire du processus : il n'est jamais
-// écrit sur disque, ni passé en argument, ni placé dans l'environnement. D'où deux
-// formes d'usage :
-//   - « cloison login » ouvre une session et garde la main : whoami, status et
-//     logout se tapent à son invite, et la session est fermée à la sortie ;
-//   - « cloison whoami » et « cloison status » demandent les identifiants, font
-//     leur requête, puis ferment la session.
+// Session (ADR-0018, révision du 2026-12-24) : « cloison login » ouvre la session
+// et range son jeton dans un fichier propre à l'utilisateur (paquet tokenstore) ;
+// « whoami » et « status » le réutilisent, et ne redemandent les identifiants que
+// s'il manque, a expiré ou est refusé ; « logout » révoque le jeton côté API puis
+// supprime le fichier. Chaque commande rend la main, comme le font les outils
+// équivalents : pas d'invite gardée.
+//
+// Les identifiants ne se lisent que sur un terminal, sans écho. La lecture hors
+// terminal (-stdin) n'existe que dans les binaires de test (étiquette e2e).
 package cli
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"flag"
 	"fmt"
@@ -24,6 +27,7 @@ import (
 	"time"
 
 	"github.com/Cloison-OS/cloisonos/internal/apiclient"
+	"github.com/Cloison-OS/cloisonos/internal/tokenstore"
 )
 
 // Codes de sortie.
@@ -51,27 +55,27 @@ type Env struct {
 	// Signals reçoit les demandes d'arrêt (SIGINT, SIGTERM, SIGHUP).
 	Signals <-chan os.Signal
 	Now     func() time.Time
+	// TokenDir : répertoire des sessions ; vide, celui de l'utilisateur
+	// (tokenstore.DefaultDir).
+	TokenDir string
 }
 
 const usage = `Usage : cloison [options] <commande>
 
 Commandes :
-  login     ouvre une session et garde la main (whoami, status, logout à l'invite)
+  login     ouvre une session (compte, phrase de passe, TOTP ou code de secours)
   whoami    compte, second facteur et expiration de la session
   status    état de l'appliance, en lecture seule
-  logout    ferme la session (à l'invite de « cloison login »)
+  logout    révoque la session et supprime son jeton
   version   version de la CLI
 
-Le jeton de session reste dans la mémoire du processus : « whoami » et « status »
-lancés seuls demandent les identifiants, puis ferment leur session.
+Le jeton de session (15 min par défaut) est gardé dans un fichier propre à
+l'utilisateur, en 0600 ; ni phrase de passe ni code n'y sont écrits.
 
 Options :
 `
 
-var (
-	errInterrupted = errors.New("interrompu")
-	errExpired     = errors.New("session expirée")
-)
+var errInterrupted = errors.New("interrompu")
 
 type lineResult struct {
 	s   string
@@ -81,14 +85,15 @@ type lineResult struct {
 type app struct {
 	Env
 	client  *apiclient.Client
+	store   tokenstore.Store
+	key     [sha256.Size]byte // empreinte épinglée : une session par appliance
+	user    string
 	json    bool
+	stdin   bool
 	timeout time.Duration
 
 	req chan struct{}
 	res chan lineResult
-
-	token   string
-	expires <-chan time.Time
 }
 
 // Run exécute la CLI et renvoie son code de sortie.
@@ -109,16 +114,18 @@ func Run(e Env) int {
 		pin     = fs.String("fingerprint", e.Getenv("CLOISON_FINGERPRINT"), "empreinte SHA-256 du certificat de l'API, lue sur la console (ou CLOISON_FINGERPRINT)")
 		user    = fs.String("user", e.Getenv("CLOISON_USER"), "compte local (ou CLOISON_USER ; demandé sinon)")
 		asJSON  = fs.Bool("json", false, "réponses de whoami et status en JSON")
-		stdin   = fs.Bool("stdin", false, "lit phrase de passe et code sur l'entrée standard quand ce n'est pas un terminal")
 		timeout = fs.Duration("timeout", 30*time.Second, "délai d'une requête")
 	)
+	if stdinCompiled {
+		fs.BoolVar(&a.stdin, "stdin", false, "binaire de test : lit phrase de passe et code sur l'entrée standard hors terminal")
+	}
 	if err := fs.Parse(e.Args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return ExitOK
 		}
 		return ExitUsage
 	}
-	a.json, a.timeout = *asJSON, *timeout
+	a.json, a.timeout, a.user = *asJSON, *timeout, *user
 	if fs.NArg() != 1 {
 		fs.Usage()
 		return ExitUsage
@@ -126,16 +133,12 @@ func Run(e Env) int {
 	cmd := fs.Arg(0)
 	switch cmd {
 	case "version":
-		fmt.Fprintln(e.Stdout, "cloison", e.Version)
+		fmt.Fprintln(e.Stdout, "cloison", e.Version+buildNote)
 		return ExitOK
 	case "help":
 		fs.Usage()
 		return ExitOK
-	case "logout":
-		fmt.Fprintln(e.Stderr, "Aucune session à fermer : le jeton ne vit que dans le processus qui l'a obtenu.\n"+
-			"« logout » se tape à l'invite de « cloison login ».")
-		return ExitOK
-	case "login", "whoami", "status":
+	case "login", "whoami", "status", "logout":
 	default:
 		fmt.Fprintf(e.Stderr, "cloison : commande inconnue : %s\n\n", clean(cmd))
 		fs.Usage()
@@ -151,24 +154,31 @@ func Run(e Env) int {
 		fmt.Fprintln(e.Stderr, "cloison : -timeout hors de ]0, 5 min]")
 		return ExitUsage
 	}
-	fp, err := apiclient.ParseFingerprint(*pin)
-	if err != nil {
+	var err error
+	if a.key, err = apiclient.ParseFingerprint(*pin); err != nil {
 		fmt.Fprintln(e.Stderr, "cloison :", err)
 		return ExitUsage
 	}
-	if a.client, err = apiclient.New(*api, fp, *timeout); err != nil {
+	if a.client, err = apiclient.New(*api, a.key, *timeout); err != nil {
 		fmt.Fprintln(e.Stderr, "cloison :", err)
 		return ExitUsage
 	}
-	if e.NoEcho == nil && !*stdin {
-		fmt.Fprintln(e.Stderr, "cloison : l'entrée n'est pas un terminal, la saisie sans écho est impossible.\n"+
-			"Option -stdin pour lire phrase de passe et code sur l'entrée standard.")
-		return ExitUsage
+	a.store.Dir = e.TokenDir
+	if a.store.Dir == "" {
+		if a.store.Dir, err = tokenstore.DefaultDir(); err != nil {
+			fmt.Fprintln(e.Stderr, "cloison : répertoire des sessions introuvable :", err)
+			return ExitFailure
+		}
 	}
 
 	go a.reader()
-	code := a.run(cmd, *user)
-	return code
+	switch cmd {
+	case "login":
+		return a.cmdLogin()
+	case "logout":
+		return a.cmdLogout()
+	}
+	return a.cmdRead(cmd)
 }
 
 // reader lit l'entrée ligne par ligne, octet par octet (rien n'est lu au-delà de
@@ -207,7 +217,7 @@ func (a *app) reader() {
 }
 
 // line affiche l'invite et lit une ligne ; secret coupe l'écho du terminal. Une
-// demande d'arrêt ou l'expiration de la session interrompt l'attente.
+// demande d'arrêt interrompt l'attente, écho rétabli.
 func (a *app) line(prompt string, secret bool) (string, error) {
 	fmt.Fprint(a.Stderr, prompt)
 	restore := func() {}
@@ -226,8 +236,6 @@ func (a *app) line(prompt string, secret bool) (string, error) {
 		return r.s, r.err
 	case <-a.Signals:
 		return "", errInterrupted
-	case <-a.expires:
-		return "", errExpired
 	}
 }
 
@@ -235,140 +243,161 @@ func (a *app) ctx() (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.Background(), a.timeout)
 }
 
-// logout ferme la session côté serveur et oublie le jeton.
-func (a *app) logout() error {
-	if a.token == "" {
-		return nil
-	}
-	ctx, cancel := a.ctx()
-	defer cancel()
-	err := a.client.Logout(ctx, a.token)
-	a.token = ""
-	return err
+// stored renvoie la session gardée pour cette appliance, si elle vaut encore.
+func (a *app) stored() (tokenstore.Session, bool, error) {
+	return a.store.Load(a.key, a.Now())
 }
 
-func (a *app) run(cmd, user string) int {
-	var err error
+// authenticate demande les identifiants, ouvre une session et range son jeton.
+func (a *app) authenticate() (tokenstore.Session, error) {
+	var none tokenstore.Session
+	if a.NoEcho == nil && !a.stdin {
+		return none, errors.New("l'entrée n'est pas un terminal : les identifiants ne se saisissent que sur un terminal, sans écho.")
+	}
+	user, err := a.user, error(nil)
 	if user == "" {
 		if user, err = a.line("Compte : ", false); err != nil {
-			return a.fail(err)
+			return none, err
 		}
 	}
 	pass, err := a.line("Phrase de passe : ", true)
 	if err != nil {
-		return a.fail(err)
+		return none, err
 	}
 	code, err := a.line("Code TOTP ou code de secours : ", true)
 	if err != nil {
-		return a.fail(err)
+		return none, err
 	}
 	if user == "" || pass == "" || code == "" {
-		fmt.Fprintln(a.Stderr, "cloison : compte, phrase de passe et code sont tous requis.")
-		return ExitFailure
+		return none, errors.New("compte, phrase de passe et code sont tous requis.")
 	}
 	ctx, cancel := a.ctx()
 	sess, err := a.client.Login(ctx, user, pass, strings.TrimSpace(code))
 	cancel()
 	if err != nil {
-		return a.fail(err)
+		return none, err
 	}
-	a.token = sess.Token
-	left := sess.ExpiresAt.Sub(a.Now())
-	if left > 0 {
-		t := time.NewTimer(left)
-		defer t.Stop()
-		a.expires = t.C
+	kept := tokenstore.Session{Token: sess.Token, ExpiresAt: sess.ExpiresAt}
+	if err := a.store.Save(a.key, kept); err != nil {
+		// Jeton impossible à garder : il est révoqué plutôt que laissé sans maître.
+		a.revoke(sess.Token)
+		return none, err
 	}
 	factor := "TOTP"
 	if sess.SecondFactor == "recovery" {
 		factor = "code de secours"
 	}
 	fmt.Fprintf(a.Stderr, "Session ouverte pour %s jusqu'à %s (%s). Second facteur : %s.\n",
-		clean(user), sess.ExpiresAt.Local().Format("15:04:05"), remaining(left), factor)
+		clean(user), sess.ExpiresAt.Local().Format("15:04:05"), remaining(sess.ExpiresAt.Sub(a.Now())), factor)
 	if sess.RecoveryCodesLeft != nil {
 		fmt.Fprintf(a.Stderr, "Code de secours consommé : il en reste %d.\n", *sess.RecoveryCodesLeft)
 	}
-
-	if cmd != "login" {
-		err := a.exec(cmd)
-		if lerr := a.logout(); err == nil && lerr != nil {
-			fmt.Fprintln(a.Stderr, "cloison : fermeture de la session :", describe(lerr))
-		}
-		if err != nil {
-			return a.fail(err)
-		}
-		return ExitOK
-	}
-
-	fmt.Fprintln(a.Stderr, "Commandes : whoami, status, logout.")
-	for {
-		l, err := a.line("cloison> ", false)
-		if err != nil {
-			if err == io.EOF {
-				fmt.Fprintln(a.Stderr)
-				return a.close()
-			}
-			return a.fail(err)
-		}
-		switch l = strings.TrimSpace(l); l {
-		case "":
-		case "whoami", "status":
-			if err := a.exec(l); err != nil {
-				var ae *apiclient.Error
-				if errors.As(err, &ae) && ae.Status == 401 {
-					// Jeton refusé : la session n'existe plus, inutile de garder la main.
-					a.token = ""
-					return a.fail(err)
-				}
-				fmt.Fprintln(a.Stderr, "cloison :", describe(err))
-			}
-		case "logout", "exit", "quit":
-			return a.close()
-		case "help", "?":
-			fmt.Fprintln(a.Stderr, "Commandes : whoami, status, logout.")
-		default:
-			fmt.Fprintln(a.Stderr, "Commande inconnue. Commandes : whoami, status, logout.")
-		}
-	}
+	return kept, nil
 }
 
-// close ferme la session à la demande de l'utilisateur.
-func (a *app) close() int {
-	if err := a.logout(); err != nil {
-		fmt.Fprintln(a.Stderr, "cloison : fermeture de la session :", describe(err))
+// revoke ferme une session côté API ; un jeton déjà refusé est déjà révoqué.
+func (a *app) revoke(token string) error {
+	ctx, cancel := a.ctx()
+	defer cancel()
+	err := a.client.Logout(ctx, token)
+	if refusedToken(err) {
+		return nil
+	}
+	return err
+}
+
+func refusedToken(err error) bool {
+	var ae *apiclient.Error
+	return errors.As(err, &ae) && ae.Status == 401
+}
+
+func (a *app) cmdLogin() int {
+	// Contrôle du stockage avant toute saisie ; une session encore valide est
+	// révoquée, pour ne pas laisser un jeton sans fichier.
+	old, ok, err := a.stored()
+	if err != nil {
+		return a.fail(err)
+	}
+	if _, err := a.authenticate(); err != nil {
+		return a.fail(err)
+	}
+	if ok {
+		_ = a.revoke(old.Token)
+	}
+	return ExitOK
+}
+
+// cmdRead : whoami ou status, avec la session gardée ; les identifiants ne sont
+// demandés que si elle manque, a expiré ou est refusée par l'API.
+func (a *app) cmdRead(cmd string) int {
+	sess, ok, err := a.stored()
+	if err != nil {
+		return a.fail(err)
+	}
+	if ok {
+		if err = a.exec(cmd, sess.Token); err == nil {
+			return ExitOK
+		}
+		if !refusedToken(err) {
+			return a.fail(err)
+		}
+		_ = a.store.Delete(a.key)
+		fmt.Fprintln(a.Stderr, "Session expirée ou fermée.")
+	}
+	if a.NoEcho == nil && !a.stdin {
+		fmt.Fprintln(a.Stderr, "cloison : aucune session ouverte. Lancez « cloison login » depuis un terminal.")
+		return ExitFailure
+	}
+	if sess, err = a.authenticate(); err != nil {
+		return a.fail(err)
+	}
+	if err := a.exec(cmd, sess.Token); err != nil {
+		return a.fail(err)
+	}
+	return ExitOK
+}
+
+// cmdLogout révoque le jeton côté API, puis supprime le fichier. Le fichier est
+// supprimé même si l'API est injoignable : le jeton ne reste alors nulle part
+// sur le poste, et expire de lui-même.
+func (a *app) cmdLogout() int {
+	sess, ok, err := a.stored()
+	if err != nil {
+		return a.fail(err)
+	}
+	if !ok {
+		fmt.Fprintln(a.Stderr, "Aucune session ouverte.")
+		return ExitOK
+	}
+	rerr := a.revoke(sess.Token)
+	if err := a.store.Delete(a.key); err != nil {
+		return a.fail(err)
+	}
+	if rerr != nil {
+		fmt.Fprintf(a.Stderr, "cloison : %s\nJeton supprimé du poste, mais pas révoqué côté API : il expire à %s.\n",
+			describe(rerr), sess.ExpiresAt.Local().Format("15:04:05"))
 		return ExitFailure
 	}
 	fmt.Fprintln(a.Stderr, "Session fermée.")
 	return ExitOK
 }
 
-// fail rend compte d'une erreur ; une session encore ouverte est fermée d'abord.
+// fail rend compte d'une erreur.
 func (a *app) fail(err error) int {
-	switch {
-	case errors.Is(err, errExpired):
-		a.token = ""
-		fmt.Fprintln(a.Stderr, "\nSession expirée.")
-		return ExitFailure
-	case errors.Is(err, errInterrupted):
+	if errors.Is(err, errInterrupted) {
 		fmt.Fprintln(a.Stderr)
-		if a.token != "" {
-			if a.logout() == nil {
-				fmt.Fprintln(a.Stderr, "Session fermée.")
-			}
-		}
 		return ExitInterrupt
 	}
-	_ = a.logout()
 	fmt.Fprintln(a.Stderr, "cloison :", describe(err))
 	return ExitFailure
 }
 
-func (a *app) exec(cmd string) error {
+func (a *app) exec(cmd, token string) error {
 	ctx, cancel := a.ctx()
 	defer cancel()
 	switch cmd {
 	case "whoami":
-		w, raw, err := a.client.Whoami(ctx, a.token)
+		w, raw, err := a.client.Whoami(ctx, token)
 		if err != nil {
 			return err
 		}
@@ -386,7 +415,7 @@ func (a *app) exec(cmd string) error {
 		fmt.Fprintf(a.Stdout, "Expiration     : %s (%s)\n", w.ExpiresAt.Local().Format("15:04:05"),
 			remaining(w.ExpiresAt.Sub(a.Now())))
 	case "status":
-		s, raw, err := a.client.Status(ctx, a.token)
+		s, raw, err := a.client.Status(ctx, token)
 		if err != nil {
 			return err
 		}
@@ -453,6 +482,8 @@ func describe(err error) string {
 	var ae *apiclient.Error
 	var ue *url.Error
 	switch {
+	case errors.Is(err, tokenstore.ErrUnsafe):
+		return clean(err.Error()) + ".\n  Rien n'y est lu ni écrit. Corrigez ses droits ou supprimez-le, puis relancez « cloison login »."
 	case errors.As(err, &pe):
 		return "empreinte du certificat de l'API inattendue.\n" +
 			"  Reçue : " + apiclient.FormatFingerprint(pe.Got) + "\n" +

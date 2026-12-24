@@ -55,19 +55,30 @@ Seule voie réseau vers l'API (ADR-0025 § 5). Il ne déchiffre rien, ne garde a
 
 ## cloison : CLI minimale (#21)
 
-La CLI tourne sur le poste de l'administrateur (Linux, FreeBSD, macOS, Windows) et joint l'API par le relais de `mgmt`. Lecture seule : aucune commande de configuration.
+La CLI tourne sur le poste de l'administrateur (Linux, FreeBSD, macOS, Windows) et joint l'API par le relais de `mgmt`. Lecture seule : aucune commande de configuration. Décisions : [ADR-0018](https://github.com/Cloison-OS/docs/blob/main/docs/decisions/ADR-0018-authentication.md), révision du 2026-12-24.
 
 ```
-cloison -api 10.0.3.15 -fingerprint AA:BB:… login
+export CLOISON_API=10.0.3.15 CLOISON_FINGERPRINT=AA:BB:…
+cloison login      # compte, phrase de passe, TOTP ou code de secours
+cloison whoami
+cloison status
+cloison logout     # révoque le jeton côté API, puis supprime son fichier
 ```
 
-- **Certificat épinglé** : le TLS se termine dans l'API. En attendant la mini-PKI, la CLI vérifie l'empreinte SHA-256 du certificat, lue sur la console (`-fingerprint` ou `CLOISON_FINGERPRINT`). Sans empreinte, elle ne tente aucune connexion, et rien n'est envoyé si l'empreinte reçue diffère. Il n'y a pas de confiance au premier usage.
+- **Certificat épinglé** : le TLS se termine dans l'API. En attendant la mini-PKI, la CLI vérifie l'empreinte SHA-256 du certificat, lue sur la console (`-fingerprint` ou `CLOISON_FINGERPRINT`). Sans empreinte, elle ne tente aucune connexion, et rien n'est envoyé si l'empreinte reçue diffère. Il n'y a ni confiance au premier usage ni fichier d'hôtes connus. Ce code est isolé dans `internal/apiclient` (`pinnedTLS`) : la mini-PKI le remplacera par la vérification standard contre l'autorité de l'appliance.
 - **TLS** : profil de l'ADR-0009, comme l'API (TLS 1.3 seul, module FIPS 140-3 de Go). Aucun mandataire, aucune redirection suivie.
-- **Saisie** : compte (`-user`, `CLOISON_USER`, ou demandé), phrase de passe, puis code TOTP ou code de secours, sans écho. Hors terminal, la CLI refuse la saisie, sauf avec `-stdin` (tests, automates du banc).
-- **Jeton en mémoire seulement** : jamais sur disque, ni en argument, ni dans l'environnement. Le jeton ne survit donc pas au processus :
-  - `cloison login` ouvre la session et garde la main ; `whoami`, `status` et `logout` se tapent à son invite ;
-  - `cloison whoami` et `cloison status`, lancés seuls, demandent les identifiants, répondent, puis ferment leur session.
-- **Fermeture** : la session est fermée côté serveur à `logout`, à la fin de l'entrée et sur interruption (Ctrl-C, SIGTERM, SIGHUP). La CLI rend la main à l'expiration (15 min par défaut).
+- **Saisie** : compte (`-user`, `CLOISON_USER`, ou demandé), phrase de passe, puis code TOTP ou code de secours, sans écho, **sur un terminal seulement**. La lecture hors terminal (`-stdin`) n'est compilée que dans les binaires de test (étiquette `e2e`) ; `cloison version` la signale alors.
+- **Session dans un fichier** : `cloison login` range le jeton (15 min par défaut) dans un fichier propre à l'utilisateur. `whoami` et `status` le réutilisent ; ils ne redemandent les identifiants que si le jeton manque, a expiré ou est refusé par l'API. Chaque commande rend la main : pas d'invite gardée, comme les outils équivalents.
+  - **Contenu** : le jeton et son expiration, rien d'autre. Jamais de phrase de passe ni de code.
+  - **Emplacement** : un fichier par appliance, `session-<empreinte>.json`. La clé est l'empreinte épinglée : un jeton n'est rendu qu'à l'API qui l'a émis.
+
+    | Système | Répertoire |
+    |---|---|
+    | Linux, FreeBSD | `$XDG_CONFIG_HOME/cloison/`, à défaut `~/.config/cloison/` |
+    | macOS | `~/Library/Application Support/cloison/` |
+    | Windows | `%LocalAppData%\cloison\` (profil local, pas le profil itinérant) |
+  - **Droits** : fichier en 0600, répertoire en 0700, écriture atomique. La CLI refuse de lire comme d'écrire si le fichier ou son répertoire est accessible à d'autres, n'appartient pas à l'utilisateur ou est un lien symbolique ; elle ne corrige rien d'elle-même. Sous Windows, la protection est celle des ACL du profil ; elle n'est pas contrôlée.
+  - **`logout`** : révoque le jeton côté API, puis supprime le fichier. Si l'API est injoignable, le fichier est supprimé quand même et la CLI le dit : le jeton expire alors de lui-même.
 - **Sorties** : invites et messages sur la sortie d'erreur ; `-json` rend la réponse brute de l'API sur la sortie standard. Le jeton n'est jamais affiché.
 
 ## tunnelrules : règles de pare-feu automatiques par tunnel (ADR-0034)

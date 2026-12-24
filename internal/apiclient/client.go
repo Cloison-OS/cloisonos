@@ -135,23 +135,7 @@ func New(addr string, pin [sha256.Size]byte, timeout time.Duration) (*Client, er
 		DisableKeepAlives:     true,
 		TLSHandshakeTimeout:   timeout,
 		ResponseHeaderTimeout: timeout,
-		TLSClientConfig: &tls.Config{
-			MinVersion:       tls.VersionTLS13,
-			CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.CurveP384, tls.CurveP256},
-			// Certificat provisoire auto-signé : la chaîne n'est pas vérifiable,
-			// l'empreinte épinglée la remplace. Toute autre empreinte est refusée.
-			InsecureSkipVerify: true,
-			VerifyConnection: func(cs tls.ConnectionState) error {
-				if len(cs.PeerCertificates) == 0 {
-					return ErrPin
-				}
-				got := sha256.Sum256(cs.PeerCertificates[0].Raw)
-				if subtle.ConstantTimeCompare(got[:], pin[:]) != 1 {
-					return &PinError{Got: got}
-				}
-				return nil
-			},
-		},
+		TLSClientConfig:       pinnedTLS(pin),
 	}
 	return &Client{base: "https://" + addr, hc: &http.Client{
 		Transport: tr,
@@ -159,6 +143,34 @@ func New(addr string, pin [sha256.Size]byte, timeout time.Duration) (*Client, er
 		// Aucune redirection suivie : le jeton ne part que vers l'API épinglée.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}, nil
+}
+
+// pinnedTLS est le seul endroit où la confiance dans le certificat de l'API se
+// décide. Provisoire (ADR-0018, révision du 2026-12-24) : la mini-PKI de
+// l'appliance le remplacera par la vérification standard de TLS contre son
+// autorité (RootCAs, sans InsecureSkipVerify).
+//
+// D'ici là, le certificat est auto-signé et l'empreinte SHA-256 épinglée est la
+// seule ancre : crypto/tls n'offre alors que InsecureSkipVerify, qui coupe la
+// vérification de chaîne, avec VerifyConnection, qui la remplace ici. Toute autre
+// empreinte fait échouer la poignée de main, avant l'envoi de la moindre requête.
+func pinnedTLS(pin [sha256.Size]byte) *tls.Config {
+	return &tls.Config{
+		// Profil TLS de l'ADR-0009, indépendant du mode de confiance.
+		MinVersion:         tls.VersionTLS13,
+		CurvePreferences:   []tls.CurveID{tls.X25519MLKEM768, tls.CurveP384, tls.CurveP256},
+		InsecureSkipVerify: true,
+		VerifyConnection: func(cs tls.ConnectionState) error {
+			if len(cs.PeerCertificates) == 0 {
+				return ErrPin
+			}
+			got := sha256.Sum256(cs.PeerCertificates[0].Raw)
+			if subtle.ConstantTimeCompare(got[:], pin[:]) != 1 {
+				return &PinError{Got: got}
+			}
+			return nil
+		},
+	}
 }
 
 // do envoie une requête ; le corps brut de la réponse est renvoyé si elle réussit.

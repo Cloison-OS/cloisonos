@@ -112,7 +112,7 @@ func TestRefus(t *testing.T) {
 	if _, err := Generate("edge", []Tunnel{ok, ok}, Options{}); !errors.Is(err, ErrInvalid) {
 		t.Error("tunnel en double accepté")
 	}
-	for _, e := range []string{"", "Edge", "edge/x", `edge"`, "1edge", strings.Repeat("e", 33)} {
+	for _, e := range []string{"", "Edge", "edge/x", `edge"`, "1edge", strings.Repeat("e", 33), strings.Repeat("e", 12)} {
 		if _, err := Generate(e, []Tunnel{ok}, Options{}); !errors.Is(err, ErrInvalid) {
 			t.Errorf("Enclave %q acceptée", e)
 		}
@@ -191,21 +191,35 @@ func TestObjetsEtCommandes(t *testing.T) {
 			t.Errorf("objet mal rattaché : %+v", o)
 		}
 	}
-	if s.Anchor != "cloison/edge/tunnel/"+u1 || s.ProbeAnchor != "cloison/edge/perimeter/default/sonde/"+u1 {
+	if s.Anchor != "cloison/edge/tunnel/"+u1 || s.ProbeAnchor != "cloison/edge/sonde/"+u1 {
 		t.Errorf("ancres : %s %s", s.Anchor, s.ProbeAnchor)
 	}
 	if a.Alias != "" || a.Overload == "" || s.Overload != "" {
 		t.Error("alias ou overload inattendus")
 	}
-	args, err := s.ReplaceTableArgs([]netip.Prefix{netip.MustParsePrefix("192.0.2.7/32"), netip.MustParsePrefix("192.0.2.9/24")})
-	if err != nil || strings.Join(args, " ") != "-a cloison/edge/tunnel/"+u1+" -t tun_site -T replace 192.0.2.7/32 192.0.2.0/24" {
+	args, err := s.ReplaceTableArgs()
+	if err != nil || strings.Join(args, " ") != "-a cloison/edge/tunnel/"+u1+" -t tun_site -T replace -f -" {
 		t.Errorf("replace : %v %v", args, err)
 	}
-	if _, err := s.ReplaceTableArgs([]netip.Prefix{netip.MustParsePrefix("0.0.0.0/0")}); err == nil {
-		t.Error("route par défaut acceptée dans l'alias")
+	text, err := s.TableText([]netip.Prefix{netip.MustParsePrefix("192.0.2.7/32"), netip.MustParsePrefix("192.0.2.9/24")})
+	if err != nil || text != "192.0.2.7/32\n192.0.2.0/24\n" {
+		t.Errorf("contenu de l'alias : %q %v", text, err)
 	}
-	if _, err := a.ReplaceTableArgs(nil); err == nil {
+	for name, src := range map[string][]netip.Prefix{
+		"route par défaut": {netip.MustParsePrefix("0.0.0.0/0")},
+		"autre famille":    {netip.MustParsePrefix("2001:db8::/32")},
+		"aucune source":    nil,
+		"préfixe nul":      {{}},
+	} {
+		if _, err := s.TableText(src); !errors.Is(err, ErrInvalid) {
+			t.Errorf("%s : accepté dans l'alias", name)
+		}
+	}
+	if _, err := a.ReplaceTableArgs(); err == nil {
 		t.Error("alias en mode ANY")
+	}
+	if _, err := a.TableText([]netip.Prefix{netip.MustParsePrefix("192.0.2.7/32")}); err == nil {
+		t.Error("contenu d'alias en mode ANY")
 	}
 	if got := strings.Join(a.ExpireOverloadArgs(DefaultLimits()), " "); got != "-a cloison/edge/tunnel/"+u3+" -t "+a.Overload+" -T expire 3600" {
 		t.Errorf("expire : %s", got)
@@ -213,7 +227,37 @@ func TestObjetsEtCommandes(t *testing.T) {
 	if s.ExpireOverloadArgs(DefaultLimits()) != nil {
 		t.Error("expire sans overload")
 	}
-	if strings.Join(LoadArgs(s.Anchor), " ") != "-a "+s.Anchor+" -f -" || strings.Join(FlushArgs(s.Anchor), " ") != "-a "+s.Anchor+" -F all" {
+	if strings.Join(LoadArgs(s.Anchor), " ") != "-a "+s.Anchor+" -f -" {
 		t.Error("arguments de pfctl")
+	}
+	var flush []string
+	for _, f := range FlushArgs(s.Anchor) {
+		flush = append(flush, strings.Join(f, " "))
+	}
+	if strings.Join(flush, " ; ") != "-a "+s.Anchor+" -F rules ; -a "+s.Anchor+" -F nat ; -a "+s.Anchor+" -F Tables" {
+		t.Errorf("vidage : %v", flush)
+	}
+}
+
+// Longueur des ancres (pfctl -a : 63 caractères) et limite du nombre d'ancres.
+func TestAncres(t *testing.T) {
+	ok := Tunnel{UUID: u1, Name: "a", Role: SiteToSite, Transport: UDP, Local: local, Remote: []string{"192.0.2.1"}}
+	r, err := Generate("abcdefghijk", []Tunnel{ok}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Tunnels[0].Anchor) != MaxAnchorLen || len(r.Tunnels[0].ProbeAnchor) > MaxAnchorLen {
+		t.Errorf("ancres : %d et %d caractères", len(r.Tunnels[0].Anchor), len(r.Tunnels[0].ProbeAnchor))
+	}
+	if r.AnchorLimit != DefaultAnchorLimit {
+		t.Errorf("limite pour un tunnel : %d", r.AnchorLimit)
+	}
+	for n, want := range map[int]int{0: 512, 240: 512, 241: 1024, 496: 1024, 497: 1536, 8176: 16384} {
+		if got, err := AnchorLimit(n); err != nil || got != want {
+			t.Errorf("%d tunnels : limite %d (%v), attendu %d", n, got, err, want)
+		}
+	}
+	if _, err := AnchorLimit(8177); !errors.Is(err, ErrInvalid) {
+		t.Error("8177 tunnels acceptés")
 	}
 }

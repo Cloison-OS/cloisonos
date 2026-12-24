@@ -165,8 +165,13 @@ ECDSA P-384 et SHA-384 seulement. Clés et état dans le cache scellé (`pki.sta
 - Bout en bout ([test/e2e](test/e2e/e2e_test.go)) : en root sur un FreeBSD de test (builder du banc), jamais sur l'appliance. Le test utilise le vrai `cloison-authd`, PAM, `pam_cloison_totp` et de vrais comptes, puis supprime tout :
 
   ```
-  E2E_HELPERS=/chemin/helpers E2E_APID=/chemin/cloison-apid go test -tags e2e -count=1 ./test/e2e
+  E2E_HELPERS=/chemin/helpers E2E_APID=/chemin/cloison-apid \
+    E2E_RELAYD=/chemin/cloison-relayd E2E_CLI=/chemin/cloison go test -tags e2e -count=1 ./test/e2e
   ```
+
+  Deux parcours :
+  - `TestEndToEnd` : l'API par son socket, comme le ferait le relais (#19) ;
+  - `TestCLIThroughRelay` : le binaire `cloison`, sans privilège, à travers `cloison-relayd` (#24). Il est sauté sans `E2E_RELAYD` et `E2E_CLI`.
 
   Les règles automatiques ont leur propre test, avec le vrai `cloison-pfd` et le vrai pf (module chargé, filtrage non activé, ancres sous `cloison/enclaves/64999` seulement) :
 

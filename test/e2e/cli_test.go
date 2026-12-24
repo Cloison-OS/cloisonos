@@ -2,9 +2,13 @@
 
 //go:build e2e && freebsd
 
-// Parcours de la CLI à travers le relais (cloisonos#24) : le vrai binaire cloison,
+// Parcours de la CLI à travers le relais (cloisonos#24) : le binaire cloison,
 // lancé sans privilège, joint cloison-relayd en TCP ; le relais transmet au socket
 // de cloison-apid, qui termine le TLS et interroge le vrai cloison-authd.
+//
+// E2E_CLI est un binaire de test (go build -tags e2e ./cmd/cloison) : lui seul lit
+// les identifiants hors terminal (-stdin ; ADR-0018, révision du 2026-12-24).
+// E2E_CLI_SHIPPED, facultatif, est le binaire livré : le test vérifie qu'il refuse.
 package e2e
 
 import (
@@ -13,6 +17,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -54,25 +59,26 @@ type cliRun struct {
 	elapsed     time.Duration
 }
 
-// cli lance le binaire cloison sous l'utilisateur nobody, identifiants sur
-// l'entrée standard (-stdin) : rien de secret en argument ni dans l'environnement.
-func cli(t *testing.T, bin, addr, fingerprint, input string, args ...string) cliRun {
+// bench lance la CLI sous l'utilisateur nobody, avec un répertoire de
+// configuration à lui (XDG_CONFIG_HOME) pour son fichier de session.
+type cliBench struct {
+	addr, fingerprint, cfg string
+	uid, gid               int
+}
+
+// cli lance bin ; les identifiants éventuels passent par l'entrée standard :
+// rien de secret en argument ni dans l'environnement.
+func (b *cliBench) cli(t *testing.T, bin, input string, args ...string) cliRun {
 	t.Helper()
-	nobody, err := user.Lookup("nobody")
-	if err != nil {
-		t.Fatal(err)
-	}
-	uid, _ := strconv.Atoi(nobody.Uid)
-	gid, _ := strconv.Atoi(nobody.Gid)
-	cmd := exec.Command(bin, append([]string{"-api", addr, "-fingerprint", fingerprint, "-stdin"}, args...)...)
-	cmd.Env = []string{"PATH=/usr/bin:/bin"}
+	cmd := exec.Command(bin, append([]string{"-api", b.addr, "-fingerprint", b.fingerprint}, args...)...)
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "XDG_CONFIG_HOME=" + b.cfg}
 	cmd.Dir = "/"
 	cmd.Stdin = strings.NewReader(input)
 	var out, errOut bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errOut
-	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid)}}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uint32(b.uid), Gid: uint32(b.gid)}}
 	start := time.Now()
-	err = cmd.Run()
+	err := cmd.Run()
 	r := cliRun{out: out.String(), errOut: errOut.String(), elapsed: time.Since(start)}
 	var ee *exec.ExitError
 	switch {
@@ -82,6 +88,11 @@ func cli(t *testing.T, bin, addr, fingerprint, input string, args ...string) cli
 		t.Fatalf("cloison : %v", err)
 	}
 	return r
+}
+
+// sessionFile renvoie le fichier de session attendu pour l'appliance du banc.
+func (b *cliBench) sessionFile() string {
+	return filepath.Join(b.cfg, "cloison", "session-"+strings.ToLower(strings.ReplaceAll(b.fingerprint, ":", ""))+".json")
 }
 
 func TestCLIThroughRelay(t *testing.T) {
@@ -120,11 +131,44 @@ func TestCLIThroughRelay(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 	}
 
+	nobody, err := user.Lookup("nobody")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &cliBench{addr: addr, fingerprint: e.fingerprint, cfg: filepath.Join(e.dir, "config-nobody")}
+	b.uid, _ = strconv.Atoi(nobody.Uid)
+	b.gid, _ = strconv.Atoi(nobody.Gid)
+	if err := os.Mkdir(b.cfg, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chown(b.cfg, b.uid, b.gid)
+
+	// run : binaire de test, identifiants sur l'entrée standard (-stdin).
 	run := func(t *testing.T, input string, args ...string) cliRun {
 		t.Helper()
-		return cli(t, bin, addr, e.fingerprint, input, args...)
+		return b.cli(t, bin, input, append([]string{"-stdin"}, args...)...)
 	}
 	creds := func(pass, code string) string { return pass + "\n" + code + "\n" }
+	// bearer interroge l'API à travers le relais avec un jeton, sans la CLI.
+	bearer := func(t *testing.T, token string) int {
+		t.Helper()
+		hc := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{DisableKeepAlives: true,
+			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, InsecureSkipVerify: true, // épinglage ci-dessous
+				VerifyConnection: func(cs tls.ConnectionState) error {
+					if tlscert.Fingerprint(cs.PeerCertificates[0].Raw) != e.fingerprint {
+						return errors.New("empreinte inattendue")
+					}
+					return nil
+				}}}}
+		req, _ := http.NewRequest("GET", "https://"+addr+"/v0/whoami", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := hc.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
 	// Tout refus rend le même message, après le délai plancher.
 	var refusal string
 	refused := func(t *testing.T, r cliRun) {
@@ -189,36 +233,116 @@ func TestCLIThroughRelay(t *testing.T) {
 			t.Fatalf("TLS 1.3 : %v", err)
 		}
 	})
-	t.Run("empreinte inattendue", func(t *testing.T) {
-		other := "00" + e.fingerprint[2:]
-		if strings.HasPrefix(e.fingerprint, "00") {
-			other = "FF" + e.fingerprint[2:]
+	t.Run("binaire livré : secrets sur un terminal seulement", func(t *testing.T) {
+		if v := b.cli(t, bin, "", "version"); !strings.Contains(v.out, "binaire de test") {
+			t.Fatalf("E2E_CLI n'est pas un binaire de test : %q", v.out)
 		}
-		r := cli(t, bin, addr, other, creds(e.pass[alice], e.recovery[alice][9]), "-user", alice, "status")
-		if r.code != 1 || !strings.Contains(r.errOut, "empreinte du certificat de l'API inattendue") ||
-			!strings.Contains(r.errOut, e.fingerprint) {
-			t.Fatalf("code %d", r.code)
+		shipped := os.Getenv("E2E_CLI_SHIPPED")
+		if shipped == "" {
+			t.Skip("E2E_CLI_SHIPPED absent")
+		}
+		if v := b.cli(t, shipped, "", "version"); v.code != 0 || strings.Contains(v.out, "binaire de test") {
+			t.Fatalf("E2E_CLI_SHIPPED est un binaire de test : %q", v.out)
+		}
+		in := creds(e.pass[alice], e.recovery[alice][9])
+		r := b.cli(t, shipped, in, "-stdin", "-user", alice, "login")
+		if r.code != 2 || !strings.Contains(r.errOut, "flag provided but not defined: -stdin") {
+			t.Fatalf("-stdin accepté par le binaire livré : code %d", r.code)
+		}
+		r = b.cli(t, shipped, in, "-user", alice, "login")
+		if r.code != 1 || !strings.Contains(r.errOut, "l'entrée n'est pas un terminal") || strings.Contains(r.errOut, "Phrase de passe") {
+			t.Fatalf("identifiants lus hors terminal par le binaire livré : code %d", r.code)
+		}
+		if _, err := os.Lstat(b.sessionFile()); err == nil {
+			t.Fatal("session ouverte par le binaire livré hors terminal")
 		}
 	})
-	t.Run("session : whoami, status, logout", func(t *testing.T) {
-		r := run(t, creds(e.pass[alice], totpCode(e.secret[alice], time.Now()))+"whoami\nstatus\nlogout\n", "-user", alice, "login")
-		if r.code != 0 {
+	t.Run("empreinte inattendue", func(t *testing.T) {
+		good := b.fingerprint
+		defer func() { b.fingerprint = good }()
+		b.fingerprint = "00" + good[2:]
+		if strings.HasPrefix(good, "00") {
+			b.fingerprint = "FF" + good[2:]
+		}
+		r := run(t, creds(e.pass[alice], e.recovery[alice][9]), "-user", alice, "login")
+		if r.code != 1 || !strings.Contains(r.errOut, "empreinte du certificat de l'API inattendue") ||
+			!strings.Contains(r.errOut, good) {
 			t.Fatalf("code %d", r.code)
 		}
-		for _, want := range []string{"Compte         : " + alice, "Second facteur : TOTP", "Produit : ", "Heure   : ", "DNS     : "} {
-			if !strings.Contains(r.out, want) {
-				t.Errorf("sortie sans %q", want)
-			}
+		if _, err := os.Lstat(b.sessionFile()); err == nil {
+			t.Fatal("fichier de session écrit malgré l'empreinte inattendue")
 		}
-		if !strings.Contains(r.errOut, "Session ouverte pour "+alice) || !strings.Contains(r.errOut, "Session fermée.") {
-			t.Error("ouverture ou fermeture non annoncée")
+	})
+	t.Run("login, whoami, status, logout", func(t *testing.T) {
+		r := run(t, creds(e.pass[alice], totpCode(e.secret[alice], time.Now())), "-user", alice, "login")
+		if r.code != 0 || !strings.Contains(r.errOut, "Session ouverte pour "+alice) {
+			t.Fatalf("login : code %d", r.code)
 		}
 		if r.elapsed < 1500*time.Millisecond {
 			t.Errorf("connexion en %v, sous le plancher", r.elapsed)
 		}
+		// Fichier de session : à l'utilisateur, 0600 dans un répertoire 0700, le
+		// jeton et son expiration seulement.
+		file := b.sessionFile()
+		fi, err := os.Lstat(file)
+		if err != nil || fi.Mode() != 0o600 || int(fi.Sys().(*syscall.Stat_t).Uid) != b.uid {
+			t.Fatalf("fichier de session : %v", err)
+		}
+		if di, err := os.Lstat(filepath.Dir(file)); err != nil || di.Mode().Perm() != 0o700 || !di.IsDir() {
+			t.Fatalf("répertoire des sessions : %v", err)
+		}
+		raw, _ := os.ReadFile(file)
+		var kept map[string]string
+		if json.Unmarshal(raw, &kept) != nil || len(kept) != 2 || kept["token"] == "" || kept["expires_at"] == "" {
+			t.Fatalf("contenu du fichier de session : %d champs", len(kept))
+		}
+		if bytes.Contains(raw, []byte(e.pass[alice])) || bytes.Contains(raw, []byte(alice)) {
+			t.Fatal("identifiant écrit dans le fichier de session")
+		}
+
+		// Commandes suivantes : aucune saisie, le jeton gardé suffit.
+		r = run(t, "", "whoami")
+		if r.code != 0 || r.errOut != "" || !strings.Contains(r.out, "Compte         : "+alice) ||
+			!strings.Contains(r.out, "Second facteur : TOTP") {
+			t.Fatalf("whoami : code %d", r.code)
+		}
+		r = run(t, "", "status")
+		if r.code != 0 || r.errOut != "" {
+			t.Fatalf("status : code %d", r.code)
+		}
+		for _, want := range []string{"Produit : ", "Heure   : ", "DNS     : "} {
+			if !strings.Contains(r.out, want) {
+				t.Errorf("status sans %q", want)
+			}
+		}
+
+		// Droits élargis : la CLI refuse de lire, et n'envoie rien.
+		_ = os.Chmod(file, 0o640)
+		if r = run(t, "", "whoami"); r.code != 1 || !strings.Contains(r.errOut, "stockage de session refusé") || r.out != "" {
+			t.Fatalf("fichier en 0640 : code %d", r.code)
+		}
+		_ = os.Chmod(file, 0o600)
+
+		// logout : jeton révoqué côté API, fichier supprimé.
+		if code := bearer(t, kept["token"]); code != 200 {
+			t.Fatalf("jeton avant logout : %d", code)
+		}
+		if r = run(t, "", "logout"); r.code != 0 || !strings.Contains(r.errOut, "Session fermée.") {
+			t.Fatalf("logout : code %d", r.code)
+		}
+		if _, err := os.Lstat(file); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("fichier de session encore présent après logout")
+		}
+		if code := bearer(t, kept["token"]); code != 401 {
+			t.Fatalf("jeton accepté après logout : %d", code)
+		}
+		// Plus de session : whoami redemande les identifiants (entrée vide : échec).
+		if r = run(t, "", "whoami"); r.code != 1 || r.out != "" {
+			t.Fatalf("whoami sans session : code %d", r.code)
+		}
 	})
-	t.Run("commande seule, code de secours", func(t *testing.T) {
-		// Le compte saisi à l'invite ; le code de secours sert de second facteur.
+	t.Run("code de secours", func(t *testing.T) {
+		// Le compte saisi à l'invite ; whoami ouvre la session faute de jeton gardé.
 		r := run(t, alice+"\n"+creds(e.pass[alice], e.recovery[alice][0]), "-json", "whoami")
 		var w map[string]any
 		if r.code != 0 || json.Unmarshal([]byte(r.out), &w) != nil {
@@ -230,29 +354,32 @@ func TestCLIThroughRelay(t *testing.T) {
 		if !strings.Contains(r.errOut, "il en reste 9.") {
 			t.Error("codes restants non annoncés")
 		}
+		if r = run(t, "", "logout"); r.code != 0 {
+			t.Fatalf("logout : code %d", r.code)
+		}
 	})
 	t.Run("code de secours rejoué", func(t *testing.T) {
-		refused(t, run(t, creds(e.pass[alice], e.recovery[alice][0]), "-user", alice, "status"))
+		refused(t, run(t, creds(e.pass[alice], e.recovery[alice][0]), "-user", alice, "login"))
 	})
 	t.Run("phrase fausse", func(t *testing.T) {
-		refused(t, run(t, creds("fausse", e.recovery[alice][1]), "-user", alice, "status"))
+		refused(t, run(t, creds("fausse", e.recovery[alice][1]), "-user", alice, "login"))
 	})
 	t.Run("TOTP faux", func(t *testing.T) {
-		refused(t, run(t, creds(e.pass[alice], "000000"), "-user", alice, "status"))
+		refused(t, run(t, creds(e.pass[alice], "000000"), "-user", alice, "login"))
 	})
 	t.Run("compte inconnu", func(t *testing.T) {
-		refused(t, run(t, creds("x", "123456"), "-user", "zte2einconnu", "status"))
+		refused(t, run(t, creds("x", "123456"), "-user", "zte2einconnu", "login"))
 	})
 	t.Run("hors du groupe", func(t *testing.T) {
 		// Comme le compte initial : identifiants valides, mais pas membre de cloison-admin.
-		refused(t, run(t, creds(e.pass[bob], totpCode(e.secret[bob], time.Now())), "-user", bob, "status"))
+		refused(t, run(t, creds(e.pass[bob], totpCode(e.secret[bob], time.Now())), "-user", bob, "login"))
 	})
 	t.Run("limitation par origine", func(t *testing.T) {
 		// Cinq refus plus haut ; cinq de plus, puis même des identifiants valides sont limités.
 		for i := 0; i < 5; i++ {
-			refused(t, run(t, creds("x", "000000"), "-user", "zte2epersonne", "status"))
+			refused(t, run(t, creds("x", "000000"), "-user", "zte2epersonne", "login"))
 		}
-		r := run(t, creds(e.pass[alice], e.recovery[alice][2]), "-user", alice, "status")
+		r := run(t, creds(e.pass[alice], e.recovery[alice][2]), "-user", alice, "login")
 		if r.code != 1 || !strings.Contains(r.errOut, "Trop d'essais.") || !strings.Contains(r.errOut, "Nouvel essai possible dans ") {
 			t.Fatalf("code %d, limitation attendue", r.code)
 		}

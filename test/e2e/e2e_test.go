@@ -11,7 +11,8 @@
 //	  go test -tags e2e -count=1 -v ./test/e2e
 //
 // E2E_RELAYD et E2E_CLI servent au parcours de la CLI à travers le relais
-// (cli_test.go, cloisonos#24) ; sans eux, ce parcours est sauté.
+// (cli_test.go, cloisonos#24) ; sans eux, ce parcours est sauté. E2E_CLI est un
+// binaire de test (go build -tags e2e ./cmd/cloison).
 //
 // Comptes, phrases de passe, graines TOTP et codes de secours de test sont
 // générés ici, gardés en mémoire, jamais affichés ; tout est supprimé à la fin.

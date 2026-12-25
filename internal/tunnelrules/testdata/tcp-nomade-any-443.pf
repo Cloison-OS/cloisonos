@@ -1,5 +1,5 @@
 # CloisonOS : règles automatiques (tunnel), ADR-0034.
-# Gérées par le tunnel c3e5a7b9-1d2f-4a6b-8c0d-2e4f6a8b0c1d : lecture seule, à modifier par le tunnel.
+# Gérées par le tunnel 43 (c3e5a7b9-1d2f-4a6b-8c0d-2e4f6a8b0c1d) : lecture seule, à modifier par le tunnel.
 table <ovl_nomades_tcp> persist
 rdr inet proto tcp from any to 198.51.100.1 port 443 -> 198.51.100.1 port 4500
 block in log quick from <ovl_nomades_tcp>

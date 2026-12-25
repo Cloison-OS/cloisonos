@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -17,6 +18,7 @@ import (
 	"github.com/Cloison-OS/cloisonos/internal/ratelimit"
 	"github.com/Cloison-OS/cloisonos/internal/session"
 	"github.com/Cloison-OS/cloisonos/internal/status"
+	"github.com/Cloison-OS/cloisonos/internal/tunnelapply"
 )
 
 // Faux cloison-authd : accepte alice/bonne/123456 et alice/bonne/<code de secours>.
@@ -244,5 +246,103 @@ func TestAuthRequiredAndHeaders(t *testing.T) {
 	}
 	if w := hz.do("GET", "/v0/session", "", ""); w.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("GET /v0/session : %d", w.Code)
+	}
+}
+
+// fakeAutomatic : une Enclave (2, UUID encU) et ses parents.
+type fakeAutomatic []tunnelapply.Parent
+
+const encU = "5d0c7a1e-9b2f-4c3d-8e4a-6f1b2c3d4e5f"
+
+func (f fakeAutomatic) Automatic(enclave, tunnel string) ([]tunnelapply.Parent, bool) {
+	out := []tunnelapply.Parent{}
+	if enclave != "" && enclave != "2" && enclave != encU {
+		return out, false
+	}
+	for _, p := range f {
+		if tunnel == "" || tunnel == p.UUID || tunnel == strconv.FormatUint(uint64(p.ID), 10) {
+			out = append(out, p)
+		}
+	}
+	return out, tunnel == "" || len(out) > 0
+}
+
+func TestAutomatic(t *testing.T) {
+	const u1, u2 = "0b6f2c1e-4d3a-4f5b-9c2d-1e0f3a4b5c6d", "c3e5a7b9-1d2f-4a6b-8c0d-2e4f6a8b0c1d"
+	hz := newHarness(t)
+	w := hz.do("POST", "/v0/session", login("alice", "bonne", "123456"), "")
+	var lr loginResponse
+	_ = json.Unmarshal(w.Body.Bytes(), &lr)
+
+	// Sans session : refusé, sur les trois routes.
+	for _, path := range []string{"/v0/automatic", "/v0/enclaves/2/automatic", "/v0/enclaves/2/tunnels/41/automatic"} {
+		if w := hz.do("GET", path, "", ""); w.Code != http.StatusUnauthorized {
+			t.Fatalf("%s sans session : %d", path, w.Code)
+		}
+	}
+	// Aucune source : liste vide, jamais null ; aucune Enclave n'est connue.
+	if w := hz.do("GET", "/v0/automatic", "", lr.Token); w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != `{"parents":[]}` {
+		t.Fatalf("sans source : %d %s", w.Code, w.Body)
+	}
+	if w := hz.do("GET", "/v0/enclaves/2/automatic", "", lr.Token); w.Code != http.StatusNotFound {
+		t.Fatalf("Enclave sans source : %d", w.Code)
+	}
+
+	enc := tunnelapply.EnclaveRef{ID: 2, UUID: encU, Name: "edge"}
+	hz.srv.Automatic = fakeAutomatic{
+		{ID: 41, UUID: u1, Kind: "tunnel", Name: "Paris ↔ Lyon", Enclave: enc, Objects: []tunnelapply.Object{
+			{Kind: "alias", Name: "tun_paris_lyon", Anchor: "cloison/enclaves/2/tunnels/41", ManagedBy: u1, ManagedByID: 41,
+				ReadOnly: true, Entries: []string{"192.0.2.0/28"}},
+			{Kind: "rule", Name: "pass in quick inet proto esp from <tun_paris_lyon> to 198.51.100.1 keep state",
+				Description: "ESP entrant", Anchor: "cloison/enclaves/2/tunnels/41", ManagedBy: u1, ManagedByID: 41, ReadOnly: true}}},
+		{ID: 43, UUID: u2, Kind: "tunnel", Name: "nomades", Enclave: enc, Any: true, Objects: []tunnelapply.Object{}},
+	}
+	var got automaticResponse
+	w = hz.do("GET", "/v0/automatic", "", lr.Token)
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != http.StatusOK || len(got.Parents) != 2 {
+		t.Fatalf("tous : %d %s", w.Code, w.Body)
+	}
+	for _, want := range []string{`"id":41,"uuid":"` + u1 + `"`, `"enclave":{"id":2,"uuid":"` + encU + `","name":"edge"}`,
+		`"managed_by":"` + u1 + `","managed_by_id":41`, `"read_only":true`, `"any":true`, `"entries":["192.0.2.0/28"]`} {
+		if !strings.Contains(w.Body.String(), want) {
+			t.Errorf("champ absent : %s dans %s", want, w.Body)
+		}
+	}
+	// Les deux notations désignent la même ressource, pour l'Enclave comme pour le tunnel.
+	for _, path := range []string{"/v0/enclaves/2/automatic", "/v0/enclaves/" + encU + "/automatic"} {
+		got = automaticResponse{}
+		w = hz.do("GET", path, "", lr.Token)
+		if _ = json.Unmarshal(w.Body.Bytes(), &got); w.Code != http.StatusOK || len(got.Parents) != 2 {
+			t.Errorf("%s : %d %s", path, w.Code, w.Body)
+		}
+	}
+	for _, path := range []string{"/v0/enclaves/2/tunnels/43/automatic", "/v0/enclaves/2/tunnels/" + u2 + "/automatic",
+		"/v0/enclaves/" + encU + "/tunnels/43/automatic", "/v0/enclaves/" + encU + "/tunnels/" + u2 + "/automatic"} {
+		got = automaticResponse{}
+		w = hz.do("GET", path, "", lr.Token)
+		if _ = json.Unmarshal(w.Body.Bytes(), &got); w.Code != http.StatusOK || len(got.Parents) != 1 || got.Parents[0].UUID != u2 || got.Parents[0].ID != 43 {
+			t.Errorf("%s : %d %s", path, w.Code, w.Body)
+		}
+	}
+	for _, path := range []string{"/v0/enclaves/3/automatic", "/v0/enclaves/" + u1 + "/automatic", "/v0/enclaves/2/tunnels/99/automatic",
+		"/v0/enclaves/2/tunnels/7a1d9e3f-2b4c-4d6e-8f0a-1b2c3d4e5f60/automatic", "/v0/enclaves/3/tunnels/43/automatic"} {
+		if w := hz.do("GET", path, "", lr.Token); w.Code != http.StatusNotFound {
+			t.Errorf("%s : %d", path, w.Code)
+		}
+	}
+	for _, path := range []string{"/v0/enclaves/edge/automatic", "/v0/enclaves/02/automatic", "/v0/enclaves/2/tunnels/x/automatic",
+		"/v0/enclaves/2/tunnels/" + strings.ToUpper(u2) + "/automatic", "/v0/enclaves/2/tunnels/-1/automatic",
+		"/v0/automatic?parent=" + u1, "/v0/enclaves/2/automatic?x=1"} {
+		if w := hz.do("GET", path, "", lr.Token); w.Code != http.StatusBadRequest {
+			t.Errorf("%s : %d", path, w.Code)
+		}
+	}
+	// Lecture seule : aucune autre méthode.
+	for _, path := range []string{"/v0/automatic", "/v0/enclaves/2/automatic", "/v0/enclaves/2/tunnels/43/automatic"} {
+		for _, m := range []string{"POST", "PUT", "PATCH", "DELETE"} {
+			if w := hz.do(m, path, "", lr.Token); w.Code != http.StatusMethodNotAllowed || w.Header().Get("Allow") != "GET" {
+				t.Errorf("%s %s : %d", m, path, w.Code)
+			}
+		}
 	}
 }

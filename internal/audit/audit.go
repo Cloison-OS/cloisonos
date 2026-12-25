@@ -72,3 +72,29 @@ func (m *Memory) Snapshot() []string {
 	defer m.mu.Unlock()
 	return append([]string(nil), m.Events...)
 }
+
+// Alerter reçoit les alertes : des événements qui demandent l'attention d'un
+// opérateur, distincts des lignes d'information.
+type Alerter interface {
+	Alert(name string, kv ...string)
+}
+
+// Alert émet une alerte par l. Un Logger qui n'est pas un Alerter la reçoit comme
+// un événement ordinaire, marqué level=alert.
+func Alert(l Logger, name string, kv ...string) {
+	if a, ok := l.(Alerter); ok {
+		a.Alert(name, kv...)
+		return
+	}
+	l.Event(name, append([]string{"level", "alert"}, kv...)...)
+}
+
+// Alert écrit en LOG_AUTH au niveau LOG_ALERT, avec le champ level=alert.
+func (s *Syslog) Alert(name string, kv ...string) {
+	_ = s.w.Alert(Format(name, append([]string{"level", "alert"}, kv...)...))
+}
+
+// Alert garde l'alerte avec les événements, marquée level=alert.
+func (m *Memory) Alert(name string, kv ...string) {
+	m.Event(name, append([]string{"level", "alert"}, kv...)...)
+}

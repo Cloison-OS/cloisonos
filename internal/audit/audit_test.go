@@ -20,3 +20,18 @@ func TestFormat(t *testing.T) {
 		t.Fatalf("%s", g)
 	}
 }
+
+type plain struct{ got []string }
+
+func (p *plain) Event(name string, kv ...string) { p.got = append(p.got, Format(name, kv...)) }
+
+func TestAlert(t *testing.T) {
+	m := &Memory{}
+	Alert(m, "tunnel.alias.stale", "name", "pair.example.net")
+	p := &plain{}
+	Alert(p, "tunnel.alias.stale", "name", "pair.example.net")
+	want := "event=tunnel.alias.stale level=alert name=pair.example.net"
+	if ev := m.Snapshot(); len(ev) != 1 || ev[0] != want || len(p.got) != 1 || p.got[0] != want {
+		t.Fatalf("%v %v", ev, p.got)
+	}
+}

@@ -16,6 +16,7 @@
 package tunnelrules
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -52,6 +53,40 @@ const (
 	maxTableLen = 31 // PF_TABLE_NAME_SIZE (32) moins le NUL final
 )
 
+// MaxAnchorLen : longueur maximale du chemin d'une ancre chargée par pfctl -a, qui
+// copie le chemin entier dans un nom de 64 octets (PF_ANCHOR_NAME_SIZE). Relevé
+// sur FreeBSD 15.2 : à 64 caractères, « pfctl: pfctl_rules: strlcpy ».
+const MaxAnchorLen = 63
+
+// Limite du nombre d'ancres de pf (set limit anchors), 512 par défaut sous
+// FreeBSD 15.2. Chaque tunnel en consomme deux (tunnel et sonde).
+const (
+	DefaultAnchorLimit = 512
+	// MaxAnchorLimit : plafond de la limite relevée (ADR-0034, révision du
+	// 2026-12-24, § 3) ; au-delà, la déclaration est refusée. Environ 8 000 tunnels
+	// par Enclave.
+	MaxAnchorLimit = 16384
+	// anchorMargin : ancres hors tunnels. Sept nœuds fixes (cloison, enclaves,
+	// l'Enclave, tunnels, perimeters, le Perimeter default, probes), plus une
+	// réserve : pf ne supprime une ancre vidée qu'à sa purge suivante, et le banc
+	// refuse la 506e ancre sous une limite de 512.
+	anchorMargin = 7 + 25
+	anchorStep   = 512
+)
+
+// AnchorLimit renvoie la limite d'ancres à demander à pf pour n tunnels dans une
+// Enclave : DefaultAnchorLimit tant qu'elle suffit, sinon le multiple de 512
+// supérieur. Au-delà de MaxAnchorLimit, la déclaration est refusée.
+func AnchorLimit(n int) (int, error) {
+	need := 2*n + anchorMargin
+	limit := (need + anchorStep - 1) / anchorStep * anchorStep
+	if limit > MaxAnchorLimit {
+		return 0, refuse("%d tunnels dans l'Enclave : %d ancres pf, au-delà du plafond de %d (%d tunnels)",
+			n, need, MaxAnchorLimit, (MaxAnchorLimit-anchorMargin)/2)
+	}
+	return limit, nil
+}
+
 // DefaultProbe est l'adresse de la sonde (TEST-NET-3, ADR-0006), surchargeable par
 // Enclave.
 var DefaultProbe = netip.MustParseAddr("203.0.113.254")
@@ -60,6 +95,9 @@ var DefaultProbe = netip.MustParseAddr("203.0.113.254")
 // DNS du champ remote sont déjà traduits en adresses (ADR-0034, § 4 de la mise en
 // œuvre), la table étant ensuite tenue à jour par ReplaceTableArgs.
 type Tunnel struct {
+	// ID : identifiant numérique incrémental, unique dans l'Enclave, jamais
+	// réutilisé, à partir de 1. Il forme le chemin des ancres.
+	ID        uint32
 	UUID      string    // forme canonique, minuscules
 	Name      string    // nom affiché ; seule une forme réduite sert au nom de l'alias
 	Role      Role      //
@@ -135,32 +173,74 @@ type Object struct {
 	Description string
 	Anchor      string
 	ManagedBy   string // UUID du tunnel parent
+	ManagedByID uint32 // identifiant numérique du tunnel parent
 	ReadOnly    bool   // toujours vrai
 }
 
 // TunnelRules regroupe ce qui est généré pour un tunnel.
 type TunnelRules struct {
 	Parent      string // UUID du tunnel
+	ParentID    uint32 // identifiant numérique du tunnel
 	DisplayName string // nom du tunnel, pour l'affichage seulement
 	Any         bool   // mode ANY : source quelconque, limites appliquées
-	Anchor      string // cloison/<enclave>/tunnel/<uuid>
+	Anchor      string // cloison/enclaves/<id>/tunnels/<id>
 	Alias       string // table des sources ; vide en mode ANY
 	Overload    string // table des sources abusives ; mode ANY en TCP seulement
 	Sources     []netip.Prefix
 	Rules       []Rule
-	ProbeAnchor string // cloison/<enclave>/perimeter/default/sonde/<uuid>
+	// ProbeAnchor : cloison/enclaves/<id>/perimeters/<id>/probes/<id du tunnel>,
+	// sous le Perimeter default.
+	ProbeAnchor string
 	ProbeRules  []Rule
+}
+
+// Enclave désigne l'Enclave des tunnels, sous ses deux notations (ADR-0034,
+// révision du 2026-12-24, § 1) : identifiant numérique et UUID. Seuls les
+// identifiants numériques entrent dans les chemins d'ancre ; le nom ne sert qu'à
+// l'affichage et à l'audit.
+type Enclave struct {
+	ID   uint32 // system 0, mgmt 1, edge 2 (ADR-0025), puis incrémental
+	UUID string // forme canonique, minuscules
+	Name string
+	// DefaultPerimeter : identifiant numérique du Perimeter default de l'Enclave,
+	// qui porte les ancres des sondes.
+	DefaultPerimeter uint32
+}
+
+// TunnelsAnchor et ProbesAnchor : ancres parentes, celles des points d'appel.
+func (e Enclave) TunnelsAnchor() string { return fmt.Sprintf("cloison/enclaves/%d/tunnels", e.ID) }
+func (e Enclave) ProbesAnchor() string {
+	return fmt.Sprintf("cloison/enclaves/%d/perimeters/%d/probes", e.ID, e.DefaultPerimeter)
+}
+
+// ParseRef lit la désignation d'un objet dans l'une de ses deux notations :
+// identifiant numérique (décimal, sans zéro de tête) ou UUID canonique.
+func ParseRef(s string) (id uint32, uuid string, ok bool) {
+	if uuidRe.MatchString(s) {
+		return 0, s, true
+	}
+	if s == "" || len(s) > 10 || (len(s) > 1 && s[0] == '0') {
+		return 0, "", false
+	}
+	n, err := strconv.ParseUint(s, 10, 32)
+	if err != nil {
+		return 0, "", false
+	}
+	return uint32(n), "", true
 }
 
 // EnclaveRules est le résultat pour une Enclave.
 type EnclaveRules struct {
-	Enclave string
+	Enclave Enclave
 	// Hooks : à placer dans le jeu de règles principal de l'Enclave, avant les
 	// règles saisies, pour que les ancres automatiques soient évaluées d'abord.
 	Hooks []string
 	// ProbeHooks : idem, dans le jeu de règles du Perimeter default.
 	ProbeHooks []string
-	Tunnels    []TunnelRules
+	// AnchorLimit : limite d'ancres que pf doit admettre pour ces tunnels (set limit
+	// anchors) ; DefaultAnchorLimit tant que le défaut suffit.
+	AnchorLimit int
+	Tunnels     []TunnelRules
 }
 
 var (
@@ -178,9 +258,16 @@ func refuse(format string, a ...any) error {
 // Generate calcule les règles automatiques des tunnels d'une Enclave. Toute
 // incohérence est refusée à la déclaration, avec un message clair, et rien n'est
 // produit.
-func Generate(enclave string, tunnels []Tunnel, opt Options) (*EnclaveRules, error) {
-	if !enclaveRe.MatchString(enclave) {
-		return nil, refuse("nom d'Enclave invalide %q (attendu [a-z][a-z0-9_-], 32 caractères au plus)", enclave)
+func Generate(enclave Enclave, tunnels []Tunnel, opt Options) (*EnclaveRules, error) {
+	if !enclaveRe.MatchString(enclave.Name) {
+		return nil, refuse("nom d'Enclave invalide %q (attendu [a-z][a-z0-9_-], 32 caractères au plus)", enclave.Name)
+	}
+	if !uuidRe.MatchString(enclave.UUID) {
+		return nil, refuse("UUID d'Enclave invalide %q", enclave.UUID)
+	}
+	anchorLimit, err := AnchorLimit(len(tunnels))
+	if err != nil {
+		return nil, err
 	}
 	lim := DefaultLimits()
 	if opt.Limits != nil {
@@ -204,21 +291,25 @@ func Generate(enclave string, tunnels []Tunnel, opt Options) (*EnclaveRules, err
 	}
 	ps := make([]parsed, 0, len(tunnels))
 	seen := map[string]bool{}
+	seenID := map[uint32]bool{}
 	for _, t := range tunnels {
 		if !uuidRe.MatchString(t.UUID) {
 			return nil, refuse("UUID de tunnel invalide %q", t.UUID)
 		}
-		if seen[t.UUID] {
-			return nil, refuse("tunnel %s déclaré deux fois", t.UUID)
+		if t.ID == 0 {
+			return nil, refuse("tunnel %s : identifiant numérique absent (à partir de 1)", t.UUID)
 		}
-		seen[t.UUID] = true
+		if seen[t.UUID] || seenID[t.ID] {
+			return nil, refuse("tunnel %d (%s) déclaré deux fois", t.ID, t.UUID)
+		}
+		seen[t.UUID], seenID[t.ID] = true, true
 		isAny, src, err := checkTunnel(t, opt)
 		if err != nil {
-			return nil, refuse("tunnel %s : %v", t.UUID, err)
+			return nil, refuse("tunnel %d (%s) : %v", t.ID, t.UUID, err)
 		}
 		ps = append(ps, parsed{t, isAny, src})
 	}
-	slices.SortFunc(ps, func(a, b parsed) int { return strings.Compare(a.t.UUID, b.t.UUID) })
+	slices.SortFunc(ps, func(a, b parsed) int { return cmp.Compare(a.t.ID, b.t.ID) })
 
 	// Noms de table : forme courte si elle est unique dans l'Enclave, sinon forme
 	// hachée pour tous les tunnels en collision (aucun n'est privilégié).
@@ -230,20 +321,24 @@ func Generate(enclave string, tunnels []Tunnel, opt Options) (*EnclaveRules, err
 		return tableName(prefix, t.Name, t.UUID, short[tableName("tun_", t.Name, t.UUID, false)] > 1)
 	}
 
-	base := "cloison/" + enclave
 	out := &EnclaveRules{
 		Enclave: enclave,
 		Hooks: []string{
-			fmt.Sprintf("rdr-anchor %q", base+"/tunnel/*"),
-			fmt.Sprintf("anchor %q", base+"/tunnel/*"),
+			fmt.Sprintf("rdr-anchor %q", enclave.TunnelsAnchor()+"/*"),
+			fmt.Sprintf("anchor %q", enclave.TunnelsAnchor()+"/*"),
 		},
-		ProbeHooks: []string{fmt.Sprintf("anchor %q", base+"/perimeter/default/sonde/*")},
+		ProbeHooks:  []string{fmt.Sprintf("anchor %q", enclave.ProbesAnchor()+"/*")},
+		AnchorLimit: anchorLimit,
 	}
 	for _, p := range ps {
 		tr := TunnelRules{
-			Parent: p.t.UUID, DisplayName: p.t.Name, Any: p.isAny, Sources: p.sources,
-			Anchor:      base + "/tunnel/" + p.t.UUID,
-			ProbeAnchor: base + "/perimeter/default/sonde/" + p.t.UUID,
+			Parent: p.t.UUID, ParentID: p.t.ID, DisplayName: p.t.Name, Any: p.isAny, Sources: p.sources,
+			Anchor:      fmt.Sprintf("%s/%d", enclave.TunnelsAnchor(), p.t.ID),
+			ProbeAnchor: fmt.Sprintf("%s/%d", enclave.ProbesAnchor(), p.t.ID),
+		}
+		// Identifiants numériques très grands : le chemin doit rester chargeable.
+		if n := max(len(tr.Anchor), len(tr.ProbeAnchor)); n > MaxAnchorLen {
+			return nil, refuse("tunnel %d (%s) : ancre de %d caractères, pfctl en admet %d", p.t.ID, p.t.UUID, n, MaxAnchorLen)
 		}
 		if !p.isAny {
 			tr.Alias = name("tun_", p.t)
@@ -443,15 +538,15 @@ func tunnelRules(t Tunnel, tr TunnelRules, lim Limits) []Rule {
 }
 
 // Text renvoie le texte pf de l'ancre du tunnel, prêt pour pfctl -a <Anchor> -f -.
-func (tr TunnelRules) Text() string { return render(tr.Parent, "tunnel", tr.Rules) }
+func (tr TunnelRules) Text() string { return render(tr, "tunnel", tr.Rules) }
 
 // ProbeText renvoie le texte pf de l'ancre de la sonde (Perimeter default).
-func (tr TunnelRules) ProbeText() string { return render(tr.Parent, "sonde", tr.ProbeRules) }
+func (tr TunnelRules) ProbeText() string { return render(tr, "sonde", tr.ProbeRules) }
 
-func render(parent, what string, rs []Rule) string {
+func render(tr TunnelRules, what string, rs []Rule) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# CloisonOS : règles automatiques (%s), ADR-0034.\n", what)
-	fmt.Fprintf(&b, "# Gérées par le tunnel %s : lecture seule, à modifier par le tunnel.\n", parent)
+	fmt.Fprintf(&b, "# Gérées par le tunnel %d (%s) : lecture seule, à modifier par le tunnel.\n", tr.ParentID, tr.Parent)
 	for _, r := range rs {
 		b.WriteString(r.Text)
 		b.WriteByte('\n')
@@ -463,24 +558,44 @@ func render(parent, what string, rs []Rule) string {
 // étant passé sur l'entrée standard.
 func LoadArgs(anchor string) []string { return []string{"-a", anchor, "-f", "-"} }
 
-// FlushArgs : arguments de pfctl pour vider l'ancre à la suppression du tunnel
-// (règles, traductions et tables).
-func FlushArgs(anchor string) []string { return []string{"-a", anchor, "-F", "all"} }
+// FlushArgs : appels de pfctl pour vider l'ancre à la suppression du tunnel, dans
+// l'ordre : règles, traductions, tables. « -F all » ne convient pas : il échoue
+// quand l'ancre n'a pas de table (relevé sur FreeBSD 15.2), pf supprimant l'ancre
+// dès qu'elle est vide. Pour la même raison, le dernier appel ne se fait que si
+// l'ancre existe encore (pfctl -a <ancre> -sT).
+func FlushArgs(anchor string) [][]string {
+	return [][]string{{"-a", anchor, "-F", "rules"}, {"-a", anchor, "-F", "nat"}, {"-a", anchor, "-F", "Tables"}}
+}
 
 // ReplaceTableArgs : arguments de pfctl pour remplacer le contenu de l'alias sans
-// recharger les règles (résolution DNS expirée, champ remote modifié).
-func (tr TunnelRules) ReplaceTableArgs(sources []netip.Prefix) ([]string, error) {
+// recharger les règles (résolution DNS expirée, champ remote modifié). Les
+// préfixes, un par ligne, sont passés sur l'entrée standard (voir TableText).
+func (tr TunnelRules) ReplaceTableArgs() ([]string, error) {
 	if tr.Alias == "" {
 		return nil, refuse("tunnel %s en mode ANY : pas d'alias", tr.Parent)
 	}
-	args := []string{"-a", tr.Anchor, "-t", tr.Alias, "-T", "replace"}
-	for _, p := range sources {
-		if p.Addr().Is4() != tr.Sources[0].Addr().Is4() || p.Bits() == 0 {
-			return nil, refuse("source %s refusée pour l'alias %s", p, tr.Alias)
-		}
-		args = append(args, p.Masked().String())
+	return []string{"-a", tr.Anchor, "-t", tr.Alias, "-T", "replace", "-f", "-"}, nil
+}
+
+// TableText renvoie le contenu de l'alias pour ReplaceTableArgs : un préfixe par
+// ligne. Une source d'une autre famille que l'alias, ou une route par défaut, est
+// refusée ; un alias ne se vide pas (le tunnel se supprime).
+func (tr TunnelRules) TableText(sources []netip.Prefix) (string, error) {
+	if tr.Alias == "" {
+		return "", refuse("tunnel %s en mode ANY : pas d'alias", tr.Parent)
 	}
-	return args, nil
+	if len(sources) == 0 {
+		return "", refuse("alias %s : aucune source", tr.Alias)
+	}
+	var b strings.Builder
+	for _, p := range sources {
+		if !p.IsValid() || p.Addr().Is4() != tr.Sources[0].Addr().Is4() || p.Bits() == 0 || p.Addr().Is4In6() || p.Addr().Zone() != "" {
+			return "", refuse("source %s refusée pour l'alias %s", p, tr.Alias)
+		}
+		b.WriteString(p.Masked().String())
+		b.WriteByte('\n')
+	}
+	return b.String(), nil
 }
 
 // ExpireOverloadArgs : arguments de pfctl pour purger les sources abusives plus
@@ -498,7 +613,7 @@ func (tr TunnelRules) Objects() []Object {
 	var objs []Object
 	for _, n := range []string{tr.Alias, tr.Overload} {
 		if n != "" {
-			objs = append(objs, Object{Kind: "alias", Name: n, Anchor: tr.Anchor, ManagedBy: tr.Parent, ReadOnly: true,
+			objs = append(objs, Object{Kind: "alias", Name: n, Anchor: tr.Anchor, ManagedBy: tr.Parent, ManagedByID: tr.ParentID, ReadOnly: true,
 				Description: "Table du tunnel " + tr.DisplayName})
 		}
 	}
@@ -511,7 +626,7 @@ func (tr TunnelRules) Objects() []Object {
 				continue
 			}
 			objs = append(objs, Object{Kind: "rule", Name: r.Text, Description: r.Description, Anchor: set.anchor,
-				ManagedBy: tr.Parent, ReadOnly: true})
+				ManagedBy: tr.Parent, ManagedByID: tr.ParentID, ReadOnly: true})
 		}
 	}
 	return objs

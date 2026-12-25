@@ -2,7 +2,12 @@
 
 // Package api porte les routes de l'API v0 minimale (squelette v0, cloisonos#19) :
 // ouverture et fermeture de session (compte local + TOTP ou code de secours, A15),
-// whoami et status en lecture seule. Aucune écriture de configuration.
+// whoami et status en lecture seule, et lecture des objets automatiques par parent
+// (ADR-0034, section « Automatiques »). Aucune écriture de configuration.
+//
+// Un objet se désigne par son identifiant numérique ou par son UUID, au choix
+// (ADR-0034, révision du 2026-12-24, § 1) : /v0/enclaves/2/tunnels/42 et
+// /v0/enclaves/<uuid>/tunnels/<uuid> sont la même ressource.
 //
 // Réponses d'échec de connexion identiques quel que soit le motif (compte inconnu,
 // hors du groupe cloison-admin, phrase de passe ou code faux, second facteur
@@ -26,7 +31,16 @@ import (
 	"github.com/Cloison-OS/cloisonos/internal/ratelimit"
 	"github.com/Cloison-OS/cloisonos/internal/session"
 	"github.com/Cloison-OS/cloisonos/internal/status"
+	"github.com/Cloison-OS/cloisonos/internal/tunnelapply"
+	"github.com/Cloison-OS/cloisonos/internal/tunnelrules"
 )
+
+// AutomaticSource donne les objets automatiques appliqués, regroupés par parent
+// (*tunnelapply.Manager le fournit). enclave et tunnel : identifiant numérique ou
+// UUID, vides pour tout rendre ; found est faux si l'objet désigné est inconnu.
+type AutomaticSource interface {
+	Automatic(enclave, tunnel string) (parents []tunnelapply.Parent, found bool)
+}
 
 // MaxBody borne le corps des requêtes JSON.
 const MaxBody = 4096
@@ -39,6 +53,8 @@ type Server struct {
 	PerUser   *ratelimit.Limiter // échecs par compte saisi
 	Status    *status.Source
 	Audit     audit.Logger
+	// Automatic : objets automatiques, en lecture seule ; nil : aucun.
+	Automatic AutomaticSource
 	// Floor : durée minimale d'une réponse à POST /v0/session, succès ou échec.
 	Floor time.Duration
 	// Web : fichiers statiques de l'interface web (cloisonos#22) ; nil si absent.
@@ -64,8 +80,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /v0/session", s.withSession(s.logout))
 	mux.HandleFunc("GET /v0/whoami", s.withSession(s.whoami))
 	mux.HandleFunc("GET /v0/status", s.withSession(s.status))
+	mux.HandleFunc("GET /v0/automatic", s.withSession(s.automatic))
+	// Routes à désignation d'objet : la méthode est contrôlée dans le handler, pour
+	// répondre 405 et non 404 à une écriture.
+	mux.HandleFunc("/v0/enclaves/{enclave}/automatic", getOnly(s.withSession(s.automatic)))
+	mux.HandleFunc("/v0/enclaves/{enclave}/tunnels/{tunnel}/automatic", getOnly(s.withSession(s.automatic)))
 	// Route connue avec une autre méthode : 405 et Allow ; sinon 404, en JSON.
-	allow := map[string]string{"/v0/session": "POST, DELETE", "/v0/whoami": "GET", "/v0/status": "GET"}
+	allow := map[string]string{"/v0/session": "POST, DELETE", "/v0/whoami": "GET", "/v0/status": "GET",
+		"/v0/automatic": "GET"}
 	mux.HandleFunc("/v0/", func(w http.ResponseWriter, r *http.Request) {
 		if a, ok := allow[r.URL.Path]; ok {
 			w.Header().Set("Allow", a)
@@ -275,4 +297,49 @@ func (s *Server) whoami(w http.ResponseWriter, r *http.Request, a authed) {
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request, a authed) {
 	writeJSON(w, http.StatusOK, s.Status.Get(r.Context()))
+}
+
+type automaticResponse struct {
+	Parents []tunnelapply.Parent `json:"parents"`
+}
+
+// getOnly n'admet que GET (et HEAD) ; le reste reçoit 405 et Allow.
+func getOnly(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET")
+			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Méthode non admise.")
+			return
+		}
+		h(w, r)
+	}
+}
+
+// automatic : objets automatiques (alias et règles en lecture seule), regroupés par
+// parent. Sans désignation : tous ; /v0/enclaves/{enclave}/automatic : ceux d'une
+// Enclave ; /v0/enclaves/{enclave}/tunnels/{tunnel}/automatic : ceux d'un tunnel.
+// Lecture seule : ces objets ne se modifient que par leur parent.
+func (s *Server) automatic(w http.ResponseWriter, r *http.Request, a authed) {
+	enclave, tunnel := r.PathValue("enclave"), r.PathValue("tunnel")
+	if len(r.URL.Query()) != 0 {
+		writeError(w, http.StatusBadRequest, "bad_request", "Aucun paramètre admis.")
+		return
+	}
+	for _, ref := range []string{enclave, tunnel} {
+		if _, _, ok := tunnelrules.ParseRef(ref); ref != "" && !ok {
+			writeError(w, http.StatusBadRequest, "bad_request",
+				"Désignation attendue : identifiant numérique ou UUID.")
+			return
+		}
+	}
+	resp := automaticResponse{Parents: []tunnelapply.Parent{}}
+	found := enclave == ""
+	if s.Automatic != nil {
+		resp.Parents, found = s.Automatic.Automatic(enclave, tunnel)
+	}
+	if !found {
+		writeError(w, http.StatusNotFound, "not_found", "Enclave ou tunnel inconnu.")
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
 }

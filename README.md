@@ -25,6 +25,11 @@ Le démon tourne sans privilège et refuse de démarrer en root. Il n'écoute qu
 | `DELETE /v0/session` | déconnexion |
 | `GET /v0/whoami` | compte, second facteur utilisé, expiration |
 | `GET /v0/status` | version, flavor, heure (synchronisation du noyau, ADR-0030), résolveur DNS (validation DNSSEC, ADR-0031) |
+| `GET /v0/automatic` | objets automatiques (alias et règles en lecture seule), regroupés par parent (ADR-0034) |
+| `GET /v0/enclaves/{enclave}/automatic` | ceux d'une Enclave |
+| `GET /v0/enclaves/{enclave}/tunnels/{tunnel}/automatic` | ceux d'un tunnel |
+
+**Double notation** (ADR-0034, révision du 2026-12-24, § 1) : un objet se désigne par son identifiant numérique ou par son UUID, au choix. `/v0/enclaves/2/tunnels/42` et `/v0/enclaves/<uuid>/tunnels/<uuid>` sont la même ressource ; les réponses et l'audit portent les deux.
 
 **Règles de connexion** :
 - Les échecs reçoivent tous la même réponse (401), avec un délai plancher de 1,5 s : on ne peut savoir ni le motif ni si le compte existe. Le motif réel va à l'audit.
@@ -46,24 +51,44 @@ Seule voie réseau vers l'API (ADR-0025 § 5). Il ne déchiffre rien, ne garde a
 
 ## tunnelrules : règles de pare-feu automatiques par tunnel (ADR-0034)
 
-Paquet `internal/tunnelrules`. Il dérive, de l'intention d'un tunnel, ses règles pf automatiques. Il ne fait que calculer : texte de chaque ancre, arguments de `pfctl`, objets de la section « Automatiques ». L'application revient à un helper privilégié, à écrire.
+Paquet `internal/tunnelrules`. Il dérive, de l'intention d'un tunnel, ses règles pf automatiques. Il ne fait que calculer : texte de chaque ancre, arguments de `pfctl`, objets de la section « Automatiques ». L'application revient à `internal/tunnelapply` et au helper privilégié `cloison-pfd` (voir plus bas).
 
-- **Côté Enclave, sur le chiffré** : une ancre par tunnel, `cloison/<enclave>/tunnel/<uuid>`, appelée par `rdr-anchor` et `anchor "cloison/<enclave>/tunnel/*"` avant les règles saisies. Chargement atomique : `pfctl -a <ancre> -f -`.
-- **Alias des sources** : table `tun_<nom>`, nom réduit à `[a-z0-9_]`, 31 caractères au plus. Trop long, ou en collision dans l'Enclave, le nom reçoit 6 chiffres hexadécimaux du SHA-256 de l'UUID. Mise à jour sans rechargement : `pfctl -a <ancre> -t <alias> -T replace …`.
+- **Côté Enclave, sur le chiffré** : une ancre par tunnel, `cloison/enclaves/<id>/tunnels/<id>`, appelée par `rdr-anchor` et `anchor "cloison/enclaves/<id>/tunnels/*"` avant les règles saisies. Chargement atomique : `pfctl -a <ancre> -f -`.
+- **Identifiants** : l'Enclave et le tunnel portent chacun un identifiant numérique incrémental (`system` 0, `mgmt` 1, `edge` 2, ADR-0025) et un UUID. Seuls les identifiants numériques entrent dans les chemins d'ancre ; l'UUID sert au nom haché des alias, aux objets et à l'audit. Un tunnel sans identifiant, ou deux tunnels de même identifiant, sont refusés.
+- **Alias des sources** : table `tun_<nom>`, nom réduit à `[a-z0-9_]`, 31 caractères au plus. Trop long, ou en collision dans l'Enclave, le nom reçoit 6 chiffres hexadécimaux du SHA-256 de l'UUID. Mise à jour sans rechargement : `pfctl -a <ancre> -t <alias> -T replace -f -`, un préfixe par ligne.
 - **Ouvertures** :
   - UDP : ESP, UDP 500 et 4500 ;
   - TCP : 4500, et en option un Port Forward (`rdr` du port choisi vers 4500, filtré par la même règle 4500) ;
   - sortant vers le pair pour un tunnel de site à site seulement.
 - **Mode ANY** (`remote: ["*"]`), nomade seulement : `max-src-states`, `max-pkt-rate` et, en TCP, `max-src-conn`, `max-src-conn-rate` avec une table `overload` (`ovl_<nom>`) rejetée et journalisée, purgée par `pfctl -T expire`. Valeurs par défaut **proposées**, dans `DefaultLimits`.
-- **Sonde** : echo-request vers `203.0.113.254` (surchargeable par Enclave), débit limité, dans l'ancre `cloison/<enclave>/perimeter/default/sonde/<uuid>` du Perimeter `default`.
+- **Sonde** : echo-request vers `203.0.113.254` (surchargeable par Enclave), débit limité, dans l'ancre `cloison/enclaves/<id>/perimeters/<id>/probes/<id du tunnel>`, sous le Perimeter `default`. Le segment `probes` est **proposé**.
 - **Refus à la déclaration** : ANY de site à site, `*` mêlé à d'autres sources, route par défaut, famille d'adresses différente de la terminaison, nom DNS non résolu, Port Forward en UDP, vers 4500 ou sur un port déjà pris, UUID ou nom d'Enclave invalides.
 - **Injection** : le nom affiché du tunnel n'entre jamais dans le texte pf. Seuls l'UUID validé, des adresses analysées et des noms de table réduits y figurent.
+- **Longueur des ancres** : `pfctl -a` n'admet que 63 caractères pour le chemin entier (relevé sur FreeBSD 15.2), et un UUID en prend 36. Les chemins en identifiants numériques tiennent en 52 caractères avec des identifiants de cinq chiffres ; au-delà de 63, la déclaration est refusée. Le nom de l'Enclave n'entre plus dans le chemin.
+- **Nombre d'ancres** : pf en admet 512 par défaut, et chaque tunnel en prend deux. `AnchorLimit` calcule la limite à demander (`set limit anchors`) : 512 jusqu'à 240 tunnels, puis le multiple de 512 supérieur, jusqu'à 16 384 (8 176 tunnels). Au-delà, la déclaration est refusée (ADR-0034, révision du 2026-12-24, § 3).
 
 Les fichiers de référence de `internal/tunnelrules/testdata/` couvrent quatre cas : UDP de site à site, UDP nomade ANY, TCP nomade ANY avec Port Forward 443, TCP de site à site en IPv6. On les régénère avec `go test ./internal/tunnelrules -run TestGolden -update`. Il faut ensuite les relire, puis vérifier leur syntaxe sur un FreeBSD de test, module pf chargé, filtrage désactivé :
 
 ```
 pfctl -n -a cloison/edge/tunnel/test -f internal/tunnelrules/testdata/<fichier>.pf
 ```
+
+## Application des règles automatiques (ADR-0034)
+
+Trois paquets, sans privilège. Seul `cloison-pfd` (dépôt helpers) touche à pf, et il refuse tout ce que le générateur n'écrit pas.
+
+- **`internal/pfd`** : client de `cloison-pfd` sur son socket Unix. Une requête par connexion : `CHECK` (analyse par `pfctl -n`), `LOAD` (chargement atomique d'une ancre), `FLUSH`, `REPLACE` (contenu d'un alias), `EXPIRE` (purge d'une table overload), `LIMIT anchors`.
+- **`internal/peerdns`** : résolution des pairs désignés par un nom DNS. La bibliothèque standard ne rend pas la durée de vie d'une réponse : le paquet porte un client réduit aux requêtes A et AAAA, en UDP puis en TCP si la réponse est tronquée. Il interroge le résolveur de la plateforme (ADR-0031), qui valide DNSSEC ; il ne valide rien lui-même.
+- **`internal/tunnelapply`** : le `Manager` d'une Enclave.
+  - `Apply` reçoit les tunnels déclarés. Il résout les noms, fait générer les règles, les fait toutes analyser par `pfctl -n`, puis charge les ancres nouvelles ou modifiées et vide celles des tunnels disparus. Une déclaration incohérente est refusée et rien n'est appliqué : nom qui ne se résout pas, adresse résolue que le générateur refuse, règles que `pfctl` n'accepte pas, trop de tunnels.
+  - `Run` tient les alias à jour : chaque nom est résolu de nouveau à l'expiration de sa durée de vie, dans la famille de la terminaison (IPv4 ou IPv6), et l'alias est remplacé sans recharger les règles. Il purge aussi les tables overload, chaque minute.
+  - **Durée de vie** : bornée entre 30 s et 1 h. **Échec de résolution** : les adresses connues restent dans l'alias, sans durée maximale ; un nouvel essai suit après 30 s, délai doublé à chaque échec jusqu'à 10 min ; un `NXDOMAIN` est traité comme une panne (ADR-0034, révision du 2026-12-24, § 4 et § 5).
+  - **Alerte** : au troisième échec consécutif d'un nom (valeur **proposée**, `AlertAfter`), une alerte `tunnel.alias.stale` est émise, une seule par panne : niveau `LOG_ALERT`, champ `level=alert`, distincte des lignes d'information `tunnel.alias.resolve_failed` de chaque essai. La fin de la panne donne `tunnel.alias.recovered`.
+  - **Limite des ancres** : relevée par `LIMIT anchors` avant le premier chargement qui la dépasse, jamais abaissée, redemandée à chaque `Apply`.
+  - **Audit** : `tunnel.rules.loaded`, `.flushed`, `.refused`, `.failed` ; `tunnel.alias.resolved`, `.updated`, `.address` (une ligne par adresse ajoutée ou retirée), `.resolve_failed`, `.stale`, `.recovered` ; `pf.limit.anchors`. Chaque ligne désigne l'Enclave et le tunnel sous leurs deux notations : `enclave_id`, `enclave_uuid`, `parent_id`, `parent_uuid`.
+  - `Automatic` rend les objets automatiques par parent, pour les routes `…/automatic` ; l'Enclave et le tunnel s'y désignent par identifiant numérique ou par UUID.
+
+`cloison-apid` n'instancie pas encore le `Manager` : il n'y a pas encore de déclaration de tunnels dans l'API. `GET /v0/automatic` rend donc une liste vide, et les routes par Enclave répondent 404.
 
 ## Contrôles
 
@@ -78,6 +103,22 @@ pfctl -n -a cloison/edge/tunnel/test -f internal/tunnelrules/testdata/<fichier>.
   ```
   E2E_HELPERS=/chemin/helpers E2E_APID=/chemin/cloison-apid go test -tags e2e -count=1 ./test/e2e
   ```
+
+  Les règles automatiques ont leur propre test, avec le vrai `cloison-pfd` et le vrai pf (module chargé, filtrage non activé, ancres sous `cloison/enclaves/64999` seulement) :
+
+  ```
+  E2E_HELPERS=/chemin/helpers go test -tags e2e -count=1 -run TestPfd ./test/e2e
+  ```
+
+## Reste à faire pour les règles automatiques
+
+- **Déclaration des tunnels dans l'API**, puis câblage du `Manager` dans `cloison-apid` (socket de `cloison-pfd`, résolveur).
+- **Une instance de pf par Enclave** (jail VNET) : un `cloison-pfd` par Enclave, ou un rattachement à la jail. La sonde vit dans le Perimeter `default`.
+- **Points d'appel** (`anchor`, `rdr-anchor`) dans le jeu de règles principal de l'image (dépôt build), et `set limit anchors` repris dans `pf.conf` si la limite a été relevée.
+- **Reprise après redémarrage** : l'état du `Manager` est en mémoire. Au démarrage, tout est rechargé, mais l'ancre d'un tunnel supprimé pendant l'arrêt n'est pas vidée (il faudra lister les ancres), et les dernières adresses connues d'un nom ne sont pas gardées (à conserver, ADR-0034, révision du 2026-12-24, § 6, pour ne pas bloquer un tunnel pendant une panne DNS).
+- **Attribution des identifiants numériques** (incrémentaux, jamais réutilisés) : elle revient au magasin d'objets de l'API, à écrire ; le générateur et le `Manager` les reçoivent.
+- **Résolveur** : `peerdns.Stub` interroge `127.0.0.1:53` par défaut ; l'accès de l'API, dans `system`, au résolveur de `mgmt` reste à définir.
+- **Mesure des limites du mode ANY** sur le banc, et plafond de débit nomade (tâche future de l'ADR).
 
 ## Reste à faire pour #19
 

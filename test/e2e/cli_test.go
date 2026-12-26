@@ -29,8 +29,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Cloison-OS/cloisonos/internal/pki"
 	"github.com/Cloison-OS/cloisonos/internal/relay"
-	"github.com/Cloison-OS/cloisonos/internal/tlscert"
 )
 
 // mgmtAddr renvoie une interface du banc qui porte une adresse IPv4 des plages
@@ -59,18 +59,30 @@ type cliRun struct {
 	elapsed     time.Duration
 }
 
-// bench lance la CLI sous l'utilisateur nobody, avec un répertoire de
+// cliBench lance la CLI sous l'utilisateur nobody, avec un répertoire de
 // configuration à lui (XDG_CONFIG_HOME) pour son fichier de session.
+//
+// Le certificat de l'API ne porte que localhost (-hosts) : la CLI joint le relais
+// par l'adresse d'administration et vérifie le nom localhost (-server-name).
 type cliBench struct {
-	addr, fingerprint, cfg string
-	uid, gid               int
+	addr, cfg   string
+	fingerprint string // empreinte de la racine, forme de la console
+	ca          string // fichier de la racine : -ca au lieu de -fingerprint si non vide
+	server      string // -server-name
+	uid, gid    int
 }
 
 // cli lance bin ; les identifiants éventuels passent par l'entrée standard :
 // rien de secret en argument ni dans l'environnement.
 func (b *cliBench) cli(t *testing.T, bin, input string, args ...string) cliRun {
 	t.Helper()
-	cmd := exec.Command(bin, append([]string{"-api", b.addr, "-fingerprint", b.fingerprint}, args...)...)
+	trust := []string{"-api", b.addr, "-server-name", b.server}
+	if b.ca != "" {
+		trust = append(trust, "-ca", b.ca)
+	} else {
+		trust = append(trust, "-fingerprint", b.fingerprint)
+	}
+	cmd := exec.Command(bin, append(trust, args...)...)
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "XDG_CONFIG_HOME=" + b.cfg}
 	cmd.Dir = "/"
 	cmd.Stdin = strings.NewReader(input)
@@ -90,9 +102,11 @@ func (b *cliBench) cli(t *testing.T, bin, input string, args ...string) cliRun {
 	return r
 }
 
-// sessionFile renvoie le fichier de session attendu pour l'appliance du banc.
-func (b *cliBench) sessionFile() string {
-	return filepath.Join(b.cfg, "cloison", "session-"+strings.ToLower(strings.ReplaceAll(b.fingerprint, ":", ""))+".json")
+// sessionFiles renvoie les fichiers de session du poste (un par API, nommés par
+// un condensat de la racine, de l'adresse et du nom vérifié).
+func (b *cliBench) sessionFiles() []string {
+	m, _ := filepath.Glob(filepath.Join(b.cfg, "cloison", "session-*.json"))
+	return m
 }
 
 func TestCLIThroughRelay(t *testing.T) {
@@ -135,13 +149,28 @@ func TestCLIThroughRelay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := &cliBench{addr: addr, fingerprint: e.fingerprint, cfg: filepath.Join(e.dir, "config-nobody")}
+	b := &cliBench{addr: addr, fingerprint: pki.Fingerprint(e.root.Raw), server: "localhost",
+		cfg: filepath.Join(e.dir, "config-nobody")}
 	b.uid, _ = strconv.Atoi(nobody.Uid)
 	b.gid, _ = strconv.Atoi(nobody.Gid)
 	if err := os.Mkdir(b.cfg, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	_ = os.Chown(b.cfg, b.uid, b.gid)
+	// Racine fournie à la CLI (-ca), copiée de <data>/root.crt, comme par un profil.
+	rootFile := filepath.Join(b.cfg, "root.crt")
+	pemBytes, err := os.ReadFile(filepath.Join(e.dir, "api", "root.crt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rootFile, pemBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Vérification standard pour les appels du test sans la CLI : chaîne jusqu'à la
+	// racine, nom localhost.
+	verified := func(min, max uint16) *tls.Config {
+		return &tls.Config{MinVersion: min, MaxVersion: max, RootCAs: e.roots, ServerName: "localhost"}
+	}
 
 	// run : binaire de test, identifiants sur l'entrée standard (-stdin).
 	run := func(t *testing.T, input string, args ...string) cliRun {
@@ -153,13 +182,7 @@ func TestCLIThroughRelay(t *testing.T) {
 	bearer := func(t *testing.T, token string) int {
 		t.Helper()
 		hc := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{DisableKeepAlives: true,
-			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS13, InsecureSkipVerify: true, // épinglage ci-dessous
-				VerifyConnection: func(cs tls.ConnectionState) error {
-					if tlscert.Fingerprint(cs.PeerCertificates[0].Raw) != e.fingerprint {
-						return errors.New("empreinte inattendue")
-					}
-					return nil
-				}}}}
+			TLSClientConfig: verified(tls.VersionTLS13, 0)}}
 		req, _ := http.NewRequest("GET", "https://"+addr+"/v0/whoami", nil)
 		req.Header.Set("Authorization", "Bearer "+token)
 		resp, err := hc.Do(req)
@@ -198,27 +221,23 @@ func TestCLIThroughRelay(t *testing.T) {
 		if len(out) != 2 || out[0] != ru.Uid || out[1] != ru.Uid {
 			t.Fatalf("identité du relais : %v", out)
 		}
-		// La clé TLS n'est lisible que par l'utilisateur de l'API.
-		key := filepath.Join(e.dir, "api", "api.key")
-		fi, err := os.Stat(key)
+		// Cache scellé (clés de la PKI et du certificat de l'API) et KEK locale : à
+		// l'utilisateur de l'API seul, hors de portée du relais.
 		au, _ := user.Lookup(apiUser)
-		if err != nil || fi.Mode().Perm() != 0o600 || strconv.Itoa(int(fi.Sys().(*syscall.Stat_t).Uid)) != au.Uid {
-			t.Fatalf("droits de la clé TLS : %v %v", fi.Mode(), err)
-		}
-		if exec.Command("su", "-m", relayer, "-c", "cat "+key).Run() == nil {
-			t.Fatal("clé TLS lisible par l'utilisateur du relais")
+		for _, f := range []string{filepath.Join("seal-local", "kek"), filepath.Join("seal", "keystore.json")} {
+			path := filepath.Join(e.dir, "api", f)
+			fi, err := os.Stat(path)
+			if err != nil || fi.Mode().Perm()&0o077 != 0 || strconv.Itoa(int(fi.Sys().(*syscall.Stat_t).Uid)) != au.Uid {
+				t.Fatalf("droits de %s : %v", f, err)
+			}
+			if exec.Command("su", "-m", relayer, "-c", "cat "+path).Run() == nil {
+				t.Fatalf("%s lisible par l'utilisateur du relais", f)
+			}
 		}
 	})
 	t.Run("TLS 1.2 refusé à travers le relais", func(t *testing.T) {
 		pinned := func(min, max uint16) error {
-			c, err := tls.DialWithDialer(&net.Dialer{Timeout: 10 * time.Second}, "tcp", addr, &tls.Config{
-				MinVersion: min, MaxVersion: max, InsecureSkipVerify: true, // épinglage ci-dessous
-				VerifyConnection: func(cs tls.ConnectionState) error {
-					if tlscert.Fingerprint(cs.PeerCertificates[0].Raw) != e.fingerprint {
-						return errors.New("empreinte inattendue")
-					}
-					return nil
-				}})
+			c, err := tls.DialWithDialer(&net.Dialer{Timeout: 10 * time.Second}, "tcp", addr, verified(min, max))
 			if err == nil {
 				c.Close()
 			}
@@ -228,7 +247,7 @@ func TestCLIThroughRelay(t *testing.T) {
 		if err := pinned(tls.VersionTLS12, tls.VersionTLS12); err == nil || !strings.Contains(err.Error(), "protocol version") {
 			t.Fatalf("TLS 1.2 : %v", err)
 		}
-		// Le certificat vu à travers le relais est bien celui de l'API.
+		// Le certificat vu à travers le relais est bien celui de l'API, émis par la racine.
 		if err := pinned(tls.VersionTLS13, 0); err != nil {
 			t.Fatalf("TLS 1.3 : %v", err)
 		}
@@ -253,7 +272,7 @@ func TestCLIThroughRelay(t *testing.T) {
 		if r.code != 1 || !strings.Contains(r.errOut, "l'entrée n'est pas un terminal") || strings.Contains(r.errOut, "Phrase de passe") {
 			t.Fatalf("identifiants lus hors terminal par le binaire livré : code %d", r.code)
 		}
-		if _, err := os.Lstat(b.sessionFile()); err == nil {
+		if len(b.sessionFiles()) != 0 {
 			t.Fatal("session ouverte par le binaire livré hors terminal")
 		}
 	})
@@ -265,12 +284,24 @@ func TestCLIThroughRelay(t *testing.T) {
 			b.fingerprint = "FF" + good[2:]
 		}
 		r := run(t, creds(e.pass[alice], e.recovery[alice][9]), "-user", alice, "login")
-		if r.code != 1 || !strings.Contains(r.errOut, "empreinte du certificat de l'API inattendue") ||
-			!strings.Contains(r.errOut, good) {
+		if r.code != 1 || !strings.Contains(r.errOut, "racine de l'appliance inattendue") ||
+			!strings.Contains(r.errOut, "Présentée : "+good) {
 			t.Fatalf("code %d", r.code)
 		}
-		if _, err := os.Lstat(b.sessionFile()); err == nil {
+		if len(b.sessionFiles()) != 0 {
 			t.Fatal("fichier de session écrit malgré l'empreinte inattendue")
+		}
+	})
+	t.Run("nom absent du certificat", func(t *testing.T) {
+		defer func() { b.server = "localhost" }()
+		// L'adresse d'administration n'est pas un nom du certificat (-hosts localhost).
+		b.server = ""
+		r := run(t, creds(e.pass[alice], e.recovery[alice][9]), "-user", alice, "login")
+		if r.code != 1 || !strings.Contains(r.errOut, "ne porte pas le nom « "+ip.String()+" »") {
+			t.Fatalf("code %d", r.code)
+		}
+		if len(b.sessionFiles()) != 0 {
+			t.Fatal("fichier de session écrit malgré un nom absent du certificat")
 		}
 	})
 	t.Run("login, whoami, status, logout", func(t *testing.T) {
@@ -283,7 +314,11 @@ func TestCLIThroughRelay(t *testing.T) {
 		}
 		// Fichier de session : à l'utilisateur, 0600 dans un répertoire 0700, le
 		// jeton et son expiration seulement.
-		file := b.sessionFile()
+		files := b.sessionFiles()
+		if len(files) != 1 {
+			t.Fatalf("%d fichiers de session", len(files))
+		}
+		file := files[0]
 		fi, err := os.Lstat(file)
 		if err != nil || fi.Mode() != 0o600 || int(fi.Sys().(*syscall.Stat_t).Uid) != b.uid {
 			t.Fatalf("fichier de session : %v", err)
@@ -314,6 +349,14 @@ func TestCLIThroughRelay(t *testing.T) {
 			if !strings.Contains(r.out, want) {
 				t.Errorf("status sans %q", want)
 			}
+		}
+
+		// Racine fournie par fichier au lieu de l'empreinte : même API, même session.
+		b.ca = rootFile
+		r = run(t, "", "whoami")
+		b.ca = ""
+		if r.code != 0 || r.errOut != "" || !strings.Contains(r.out, "Compte         : "+alice) {
+			t.Fatalf("whoami avec -ca : code %d", r.code)
 		}
 
 		// Droits élargis : la CLI refuse de lire, et n'envoie rien.

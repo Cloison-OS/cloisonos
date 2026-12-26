@@ -69,6 +69,7 @@ type cliBench struct {
 	fingerprint string // empreinte de la racine, forme de la console
 	ca          string // fichier de la racine : -ca au lieu de -fingerprint si non vide
 	server      string // -server-name
+	noPin       bool   // ni -fingerprint ni -ca : racine enregistrée seule
 	uid, gid    int
 }
 
@@ -77,9 +78,10 @@ type cliBench struct {
 func (b *cliBench) cli(t *testing.T, bin, input string, args ...string) cliRun {
 	t.Helper()
 	trust := []string{"-api", b.addr, "-server-name", b.server}
-	if b.ca != "" {
+	switch {
+	case b.ca != "":
 		trust = append(trust, "-ca", b.ca)
-	} else {
+	case !b.noPin:
 		trust = append(trust, "-fingerprint", b.fingerprint)
 	}
 	cmd := exec.Command(bin, append(trust, args...)...)
@@ -306,8 +308,20 @@ func TestCLIThroughRelay(t *testing.T) {
 	})
 	t.Run("login, whoami, status, logout", func(t *testing.T) {
 		r := run(t, creds(e.pass[alice], totpCode(e.secret[alice], time.Now())), "-user", alice, "login")
-		if r.code != 0 || !strings.Contains(r.errOut, "Session ouverte pour "+alice) {
+		if r.code != 0 || !strings.Contains(r.errOut, "Session ouverte pour "+alice) ||
+			!strings.Contains(r.errOut, "Racine de l'appliance enregistrée pour localhost (empreinte "+b.fingerprint+")") {
 			t.Fatalf("login : code %d", r.code)
+		}
+		// Racine enregistrée : 0600, à l'utilisateur, identique à root.crt.
+		roots, _ := filepath.Glob(filepath.Join(b.cfg, "cloison", "root-*.pem"))
+		if len(roots) != 1 {
+			t.Fatalf("%d racines enregistrées", len(roots))
+		}
+		if fi, err := os.Lstat(roots[0]); err != nil || fi.Mode() != 0o600 || int(fi.Sys().(*syscall.Stat_t).Uid) != b.uid {
+			t.Fatalf("racine enregistrée : %v", err)
+		}
+		if raw, _ := os.ReadFile(roots[0]); !bytes.Equal(raw, pemBytes) {
+			t.Fatal("racine enregistrée différente de root.crt")
 		}
 		if r.elapsed < 1500*time.Millisecond {
 			t.Errorf("connexion en %v, sous le plancher", r.elapsed)
@@ -351,6 +365,25 @@ func TestCLIThroughRelay(t *testing.T) {
 			}
 		}
 
+		// Racine enregistrée seule, sans -fingerprint : même API, même session.
+		b.noPin = true
+		r = run(t, "", "whoami")
+		b.noPin = false
+		if r.code != 0 || r.errOut != "" || !strings.Contains(r.out, "Compte         : "+alice) {
+			t.Fatalf("whoami avec la racine enregistrée : code %d", r.code)
+		}
+		// Autre empreinte que la racine enregistrée : refus, rien de remplacé.
+		good := b.fingerprint
+		b.fingerprint = "00" + good[2:]
+		if strings.HasPrefix(good, "00") {
+			b.fingerprint = "FF" + good[2:]
+		}
+		r = run(t, "", "whoami")
+		b.fingerprint = good
+		if r.code != 1 || !strings.Contains(r.errOut, "diffère de celle enregistrée") || r.out != "" {
+			t.Fatalf("autre empreinte : code %d", r.code)
+		}
+
 		// Racine fournie par fichier au lieu de l'empreinte : même API, même session.
 		b.ca = rootFile
 		r = run(t, "", "whoami")
@@ -378,6 +411,9 @@ func TestCLIThroughRelay(t *testing.T) {
 		}
 		if code := bearer(t, kept["token"]); code != 401 {
 			t.Fatalf("jeton accepté après logout : %d", code)
+		}
+		if _, err := os.Lstat(roots[0]); err != nil {
+			t.Fatal("racine oubliée par logout")
 		}
 		// Plus de session : whoami redemande les identifiants (entrée vide : échec).
 		if r = run(t, "", "whoami"); r.code != 1 || r.out != "" {
@@ -425,6 +461,21 @@ func TestCLIThroughRelay(t *testing.T) {
 		r := run(t, creds(e.pass[alice], e.recovery[alice][2]), "-user", alice, "login")
 		if r.code != 1 || !strings.Contains(r.errOut, "Trop d'essais.") || !strings.Contains(r.errOut, "Nouvel essai possible dans ") {
 			t.Fatalf("code %d, limitation attendue", r.code)
+		}
+	})
+	t.Run("forget-root", func(t *testing.T) {
+		b.noPin = true
+		defer func() { b.noPin = false }()
+		r := run(t, "", "forget-root")
+		if r.code != 0 || !strings.Contains(r.errOut, "Racine oubliée pour https://"+addr) {
+			t.Fatalf("forget-root : code %d", r.code)
+		}
+		if roots, _ := filepath.Glob(filepath.Join(b.cfg, "cloison", "root-*.pem")); len(roots) != 0 || len(b.sessionFiles()) != 0 {
+			t.Fatal("racine ou session restée après forget-root")
+		}
+		// Premier contact de nouveau : l'empreinte est exigée.
+		if r = run(t, "", "whoami"); r.code != 2 || !strings.Contains(r.errOut, "aucune racine enregistrée pour cette API") {
+			t.Fatalf("whoami après forget-root : code %d", r.code)
 		}
 	})
 	t.Run("audit sans secret", func(t *testing.T) {

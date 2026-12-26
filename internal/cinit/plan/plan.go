@@ -230,6 +230,9 @@ var (
 	accountRe    = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,31}$`)
 )
 
+// ValidEnclaveName dit si s a la forme d'un nom d'Enclave (réservés compris).
+func ValidEnclaveName(s string) bool { return enclaveRe.MatchString(s) }
+
 // ValidInstanceID dit si s peut servir d'identifiant d'instance.
 func ValidInstanceID(s string) bool { return instanceIDRe.MatchString(s) }
 

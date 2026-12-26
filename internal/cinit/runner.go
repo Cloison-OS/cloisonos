@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 // Package cinit est le cœur de cloison-init, l'agent d'initialisation compatible
-// cloud-init de CloisonOS (ADR-0014). Il tourne une fois par instance, en deux
-// étapes :
+// cloud-init de CloisonOS (ADR-0014). Il n'intervient qu'au démarrage initial de
+// l'appliance : une fois l'initialisation faite, il ne rejoue plus rien, même si
+// le datasource change. Le seul rejeu est une réinitialisation demandée depuis la
+// console, qui efface les disques (voir Initialized). Deux étapes :
 //
 //   - l'étape locale, avant le réseau : lecture du datasource (NoCloud ou
 //     ConfigDrive, sans réseau), analyse dans un processus sans privilège,
@@ -67,6 +69,23 @@ type Runner struct {
 	RunCmdTimeout  time.Duration
 }
 
+// Niveau de journalisation des commandes bootcmd et runcmd.
+//
+// Par défaut, le texte des commandes n'est jamais journalisé : il peut porter un
+// secret. Seuls le rang, le code de sortie et la durée le sont. À terme, ce
+// niveau sera un réglage de l'utilisateur final (suivi des actions pour un RSSI
+// ou un SIEM, jusqu'à un enregistrement de session) ; ce défaut restera celui
+// recommandé. Il n'y a aujourd'hui qu'un niveau, fixé ici.
+type commandAudit int
+
+const (
+	// commandAuditStatus : rang, code de sortie et durée, jamais le texte.
+	commandAuditStatus commandAudit = iota
+)
+
+// defaultCommandAudit est le niveau appliqué, non réglable pour l'instant.
+const defaultCommandAudit = commandAuditStatus
+
 // ErrRefused : l'initialisation a été refusée ou a échoué en partie ; le détail
 // est au journal et sur la console.
 var ErrRefused = errors.New("initialisation refusée ou incomplète (voir le journal)")
@@ -84,15 +103,18 @@ func (r *Runner) journal() *Journal {
 
 func (r *Runner) path(name string) string { return filepath.Join(r.StateDir, name) }
 
-// Local exécute l'étape locale. Elle ne refait rien pour une instance déjà
-// traitée : tout ce qu'elle applique est persistant (fichiers rc.conf.d, fichiers
-// d'état), rien n'est à réappliquer à chaque démarrage.
+// Local exécute l'étape locale. cloison-init n'intervient qu'au démarrage
+// initial : dès qu'un plan a été appliqué (state.json), plus rien n'est rejoué.
+// Un datasource dont l'identifiant d'instance a changé depuis (VM clonée, seed
+// modifié) donne une alerte, et rien n'est appliqué. Tout ce qui est appliqué
+// est persistant (fichiers rc.conf.d, fichiers d'état) : rien n'est à
+// réappliquer à chaque démarrage.
 func (r *Runner) Local(ctx context.Context) error {
 	if err := ensureStateDir(r.StateDir); err != nil {
 		return err
 	}
 	j := r.journal()
-	flavor, why := ReadFlavor(r.FlavorFile)
+	flavor, why := readFlavor(r.FlavorFile)
 	started := []string{"stage", "local", "version", r.Version, "flavor", flavor, "sandbox", SandboxKind}
 	if why != "" {
 		started = append(started, "flavor_reason", why)
@@ -105,11 +127,11 @@ func (r *Runner) Local(ctx context.Context) error {
 	found, err := r.Source.Read(ctx)
 	switch {
 	case errors.Is(err, source.ErrNotFound):
-		if st.InstanceID != "" && st.LocalDone != "" {
+		if st.initialized() {
 			j.Event("instance.unchanged", "instance", st.InstanceID, "datasource", "none")
 			return nil
 		}
-		// Premier démarrage sans datasource : attribution et réseau par défaut.
+		// Démarrage initial sans datasource : attribution et réseau par défaut.
 		j.Event("datasource.none")
 		p = &plan.Plan{InstanceID: plan.NoneInstanceID}
 	case err != nil:
@@ -127,20 +149,33 @@ func (r *Runner) Local(ctx context.Context) error {
 			return r.refuseDatasource(j, st)
 		}
 		if p.InstanceID == "" {
-			replay(j, p.Events)
+			if !st.initialized() {
+				replay(j, p.Events)
+			}
 			return r.refuseDatasource(j, st)
 		}
 	}
-	if p.InstanceID == st.InstanceID && st.LocalDone != "" {
-		j.Event("instance.unchanged", "instance", st.InstanceID, "datasource", datasource)
+	if st.initialized() {
+		if p.InstanceID == st.InstanceID {
+			j.Event("instance.unchanged", "instance", st.InstanceID, "datasource", datasource)
+			return nil
+		}
+		// Déjà initialisée : un autre identifiant d'instance n'est pas rejoué. Le
+		// seul rejeu est la réinitialisation demandée depuis la console.
+		j.Alert("instance.ignored", "instance", p.InstanceID, "initialized", st.InstanceID,
+			"datasource", datasource, "reason", "already_initialized")
 		return nil
 	}
-	j.Event("instance.new", "instance", p.InstanceID, "previous", st.InstanceID, "datasource", datasource)
+	j.Event("instance.new", "instance", p.InstanceID, "datasource", datasource)
 	replay(j, p.Events)
 
 	ok := r.applyLocal(ctx, j, p, flavor)
 
-	st = State{InstanceID: p.InstanceID, Datasource: datasource, Flavor: flavor, LocalDone: r.now().UTC().Format(time.RFC3339)}
+	st = State{InstanceID: p.InstanceID, Datasource: datasource, Flavor: flavor, Result: "ok",
+		LocalDone: r.now().UTC().Format(time.RFC3339)}
+	if !ok {
+		st.Result = "partial"
+	}
 	if err := saveState(r.StateDir, st); err != nil {
 		j.Alert("state.failed", "reason", "write_failed")
 		return err
@@ -166,7 +201,7 @@ func (r *Runner) consoleWriter() io.Writer {
 // repli silencieux. L'instance n'est pas enregistrée, l'essai reprend au
 // démarrage suivant.
 func (r *Runner) refuseDatasource(j *Journal, st State) error {
-	if st.InstanceID != "" && st.LocalDone != "" {
+	if st.initialized() {
 		j.Event("instance.unchanged", "instance", st.InstanceID, "datasource", "refused")
 		return ErrRefused
 	}
@@ -263,12 +298,9 @@ func (r *Runner) applyLocal(ctx context.Context, j *Journal, p *plan.Plan, flavo
 	if af.Mode != ModeRefused && af.Mode != ifsel.ModeNone && !hasMgmt {
 		j.Alert("interfaces.no_mgmt", "mode", af.Mode)
 	}
-	if err := writeJSON(r.path(interfacesFile), af, 0o600); err != nil {
-		j.Alert("interfaces.failed", "reason", "write_failed")
-		ok = false
-	}
 
-	// 2. Réseau de l'hôte.
+	// 2. Réseau de l'hôte, puis route par défaut de chaque Enclave.
+	var hosts []*hostInterface
 	switch {
 	case p.Network != nil && p.Network.Disabled:
 		j.Event("network.unmanaged")
@@ -279,12 +311,34 @@ func (r *Runner) applyLocal(ctx context.Context, j *Journal, p *plan.Plan, flavo
 			nw, ok = &plan.Network{}, false
 		}
 		files := renderNetwork(p.InstanceID, nw, af.Interfaces, all, j)
+		hosts = files.hosts
 		for name, content := range map[string]string{"network": files.network, "routing": files.routing} {
 			if err := r.writeRc(name, content); err != nil {
 				j.Alert("network.failed", "file", name, "reason", "write_failed")
 				ok = false
 			}
 		}
+	}
+	var names []string
+	if p.Cloison != nil {
+		for _, e := range p.Cloison.Enclaves {
+			names = append(names, e.Name)
+		}
+	}
+	for _, a := range af.Interfaces {
+		names = append(names, a.Enclave)
+	}
+	af.Enclaves = enclaveRoutes(hosts, names)
+	for _, e := range af.Enclaves {
+		kv := []string{"enclave", e.Name, "default_route", e.DefaultRoute}
+		if e.DefaultRoute == RouteGateway {
+			kv = append(kv, "interface", e.Interface, "gateway4", e.Gateway4, "gateway6", e.Gateway6, "dhcp4", strconv.FormatBool(e.DHCP4))
+		}
+		j.Event("enclave.route", kv...)
+	}
+	if err := writeJSON(r.path(interfacesFile), af, 0o600); err != nil {
+		j.Alert("interfaces.failed", "reason", "write_failed")
+		ok = false
 	}
 
 	// 3. Nom d'hôte.
@@ -361,9 +415,9 @@ func ifselCode(err error) string {
 	return "invalid"
 }
 
-// runCommands exécute une liste de commandes. Le texte des commandes n'est jamais
-// journalisé (il peut porter un secret) : seuls le rang, le code de sortie et la
-// durée le sont. Une commande en échec n'arrête pas les suivantes.
+// runCommands exécute une liste de commandes et les journalise au niveau
+// defaultCommandAudit : rang, code de sortie et durée, jamais le texte. Une
+// commande en échec n'arrête pas les suivantes.
 func (r *Runner) runCommands(ctx context.Context, j *Journal, kind string, cmds []plan.Command, instance string, timeout time.Duration) bool {
 	if len(cmds) == 0 {
 		return true
@@ -388,8 +442,7 @@ func (r *Runner) runCommands(ctx context.Context, j *Journal, kind string, cmds 
 		fmt.Fprintf(out, "--- %s %d (instance %s)\n", kind, i, instance)
 		start := time.Now()
 		status, err := runCommand(ctx, c, instance, timeout, out)
-		kv := []string{"kind", kind, "index", strconv.Itoa(i), "status", strconv.Itoa(status),
-			"duration_ms", strconv.FormatInt(time.Since(start).Milliseconds(), 10)}
+		kv := commandFields(defaultCommandAudit, kind, i, status, time.Since(start))
 		switch {
 		case err != nil:
 			j.Alert("command.failed", append(kv, "reason", "not_run_or_timeout")...)
@@ -402,6 +455,18 @@ func (r *Runner) runCommands(ctx context.Context, j *Journal, kind string, cmds 
 		}
 	}
 	return ok
+}
+
+// commandFields rend les champs d'audit d'une commande exécutée, selon le niveau.
+// Au seul niveau actuel (commandAuditStatus), aucun champ ne porte le texte de la
+// commande ; un niveau plus bavard ajoutera ses champs ici.
+func commandFields(level commandAudit, kind string, index, status int, d time.Duration) []string {
+	kv := []string{"kind", kind, "index", strconv.Itoa(index), "status", strconv.Itoa(status),
+		"duration_ms", strconv.FormatInt(d.Milliseconds(), 10)}
+	switch level {
+	case commandAuditStatus:
+	}
+	return kv
 }
 
 // Final exécute l'étape finale : rejeu du journal, runcmd de l'instance (une
@@ -419,13 +484,13 @@ func (r *Runner) Final(ctx context.Context) error {
 		j.Event("audit.replayed", "count", strconv.Itoa(n))
 	}
 	st := loadState(r.StateDir)
-	if st.InstanceID == "" || st.LocalDone == "" {
+	if !st.initialized() {
 		j.Alert("init.completed", "stage", "final", "result", "no_instance")
 		return ErrRefused
 	}
 	ok := true
 	if st.FinalDone == "" {
-		flavor, _ := ReadFlavor(r.FlavorFile)
+		flavor, _ := readFlavor(r.FlavorFile)
 		var fp finalPlan
 		err := readJSON(r.path(finalFile), &fp)
 		switch {
@@ -513,8 +578,9 @@ func (r *Runner) LeaseCheck(ifname, address string) error {
 	if mgmtnet.Allowed(addr) {
 		return nil
 	}
-	var af AssignmentFile
-	if err := readJSON(r.path(interfacesFile), &af); err != nil || af.Version != 1 {
+	// Relu à chaque bail : l'attribution peut avoir été réécrite depuis l'initialisation.
+	af, err := LoadAssignments(r.StateDir)
+	if err != nil {
 		j.Alert("network.lease.refused", "interface", ifname, "address", addr.String(), "reason", "assignment_unknown")
 		return ErrRefused
 	}

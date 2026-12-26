@@ -83,3 +83,16 @@ func TestSourceCachesDNS(t *testing.T) {
 		t.Fatalf("sonde DNS appelée %d fois", calls)
 	}
 }
+
+func TestSourceFlavorOverridesOSRelease(t *testing.T) {
+	dir := t.TempDir()
+	osr := filepath.Join(dir, "os-release")
+	_ = os.WriteFile(osr, []byte("NAME=\"CloisonOS\"\nVARIANT=\"Flex\"\n"), 0o644)
+	s := &Source{OSRelease: osr, Flavor: "Locked",
+		ProbeFunc: func(context.Context, string, string) DNSResult { return DNSResult{} },
+		SyncFunc:  func() (bool, bool) { return false, false }}
+	// La flavor en vigueur (fichier de flavor) l'emporte sur l'affichage d'os-release.
+	if st := s.Get(context.Background()); st.Flavor != "Locked" || st.Product != "CloisonOS" {
+		t.Fatalf("%+v", st)
+	}
+}

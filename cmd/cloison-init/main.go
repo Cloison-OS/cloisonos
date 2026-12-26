@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 // cloison-init : agent d'initialisation de CloisonOS, compatible cloud-init
-// (ADR-0014, cloisonos#8). Lancé par rc à chaque démarrage, il n'agit qu'une fois
-// par instance.
+// (ADR-0014, cloisonos#8). Lancé par rc à chaque démarrage, il n'intervient qu'au
+// démarrage initial de l'appliance : une fois l'initialisation faite, il ne
+// rejoue plus rien. Le seul rejeu est une réinitialisation demandée depuis la
+// console, qui efface les disques.
 //
 //	cloison-init local                      avant le réseau : datasource, interfaces, réseau, nom d'hôte
 //	cloison-init final                      après le réseau : journal, runcmd, déclaration cloison:
@@ -28,6 +30,7 @@ import (
 	"github.com/Cloison-OS/cloisonos/internal/cinit/ifsel"
 	"github.com/Cloison-OS/cloisonos/internal/cinit/plan"
 	"github.com/Cloison-OS/cloisonos/internal/cinit/source"
+	"github.com/Cloison-OS/cloisonos/internal/flavor"
 )
 
 // version est fixée à la compilation (-ldflags "-X main.version=…").
@@ -47,12 +50,12 @@ func run(args []string) int {
 	}
 	fs := flag.NewFlagSet("cloison-init", flag.ContinueOnError)
 	var (
-		stateDir  = fs.String("state", cinit.DefaultStateDir, "répertoire d'état (0700)")
-		rcConfDir = fs.String("rcconf", cinit.DefaultRcConfDir, "répertoire rc.conf.d")
-		flavor    = fs.String("flavor", cinit.DefaultFlavorFile, "fichier de flavor (Flex ou Locked ; Locked s'il est absent)")
-		devDir    = fs.String("dev", "/dev", "répertoire des périphériques")
-		outputLog = fs.String("output", cinit.DefaultOutputLog, "sortie de bootcmd et runcmd")
-		apiSocket = fs.String("api", cinit.DefaultAPISocket, "socket de l'API")
+		stateDir   = fs.String("state", cinit.DefaultStateDir, "répertoire d'état (0700)")
+		rcConfDir  = fs.String("rcconf", cinit.DefaultRcConfDir, "répertoire rc.conf.d")
+		flavorFile = fs.String("flavor", flavor.DefaultFile, "fichier de flavor (Flex ou Locked ; Locked s'il est absent)")
+		devDir     = fs.String("dev", "/dev", "répertoire des périphériques")
+		outputLog  = fs.String("output", cinit.DefaultOutputLog, "sortie de bootcmd et runcmd")
+		apiSocket  = fs.String("api", cinit.DefaultAPISocket, "socket de l'API")
 	)
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -80,7 +83,7 @@ func run(args []string) int {
 		Version:    version,
 		StateDir:   *stateDir,
 		RcConfDir:  *rcConfDir,
-		FlavorFile: *flavor,
+		FlavorFile: *flavorFile,
 		OutputLog:  *outputLog,
 		Source: &source.Volumes{
 			DevDir:     *devDir,

@@ -22,14 +22,16 @@ var secretKeys = map[string]bool{
 //
 //	cloison:
 //	  enclaves:
-//	    edge:
+//	    - name: edge
 //	      interfaces:
 //	        - byOrder: 0
 //	      tunnels:
 //	        - name: ipsec-lyon
 //	          profile: fortinet-fortigate-route@7.4
 //
-// enclaves s'écrit aussi comme une liste d'entrées portant « name » (ADR-0014).
+// enclaves est une liste d'objets désignés par « name », seule forme admise
+// (référentiel unique des objets, ADR-0038) : la forme indexée par le nom est
+// refusée.
 func parseCloison(n *yaml.Node, p *Plan, ev *events) {
 	d, err := readCloison(n)
 	if err == nil {
@@ -63,29 +65,18 @@ func readCloison(n *yaml.Node) (*Declaration, *Error) {
 			if isNull(e.val) {
 				continue
 			}
-			switch e.val.Kind {
-			case yaml.MappingNode:
-				encl, _ := pairs(e.val)
-				for _, en := range encl {
-					enclave, err := readEnclave(en.key, en.val, false)
-					if err != nil {
-						return nil, err
-					}
-					d.Enclaves = append(d.Enclaves, *enclave)
-				}
-			case yaml.SequenceNode:
-				for _, it := range e.val.Content {
-					enclave, err := readEnclave("", it, true)
-					if err != nil {
-						return nil, err
-					}
-					d.Enclaves = append(d.Enclaves, *enclave)
-				}
-			default:
-				return nil, fail("enclaves_invalid", e.val)
+			if e.val.Kind != yaml.SequenceNode {
+				return nil, fail("enclaves_not_a_list", e.val)
 			}
-			if len(d.Enclaves) > MaxEnclaves {
+			if len(e.val.Content) > MaxEnclaves {
 				return nil, fail("too_many_enclaves", e.val)
+			}
+			for _, it := range e.val.Content {
+				enclave, err := readEnclave(it)
+				if err != nil {
+					return nil, err
+				}
+				d.Enclaves = append(d.Enclaves, *enclave)
 			}
 		default:
 			return nil, unknownKey(e)
@@ -101,27 +92,24 @@ func unknownKey(e pair) *Error {
 	return fail("unknown_key", e.knode)
 }
 
-func readEnclave(name string, n *yaml.Node, named bool) (*Enclave, *Error) {
-	enc := &Enclave{Name: name}
+func readEnclave(n *yaml.Node) (*Enclave, *Error) {
+	enc := &Enclave{}
 	if isNull(n) {
-		if named {
-			return nil, fail("enclave_invalid", n)
-		}
-		return enc, nil
+		return nil, fail("enclave_invalid", n)
 	}
 	kv, err := pairs(n)
 	if err != nil {
-		return nil, err
+		return nil, fail("enclave_invalid", n)
 	}
 	for _, e := range kv {
-		switch {
-		case e.key == "name" && named:
+		switch e.key {
+		case "name":
 			s, ok := str(e.val)
 			if !ok {
 				return nil, fail("enclave_name_invalid", e.val)
 			}
 			enc.Name = s
-		case e.key == "interfaces":
+		case "interfaces":
 			list, err := items(e.val)
 			if err != nil {
 				return nil, fail("interfaces_invalid", e.val)
@@ -136,7 +124,7 @@ func readEnclave(name string, n *yaml.Node, named bool) (*Enclave, *Error) {
 				}
 				enc.Interfaces = append(enc.Interfaces, sel)
 			}
-		case e.key == "tunnels":
+		case "tunnels":
 			list, err := items(e.val)
 			if err != nil {
 				return nil, fail("tunnels_invalid", e.val)

@@ -272,20 +272,20 @@ func TestCloison(t *testing.T) {
 	ud := `#cloud-config
 cloison:
   enclaves:
-    edge:
+    - name: edge
       interfaces:
         - byOrder: 0
       tunnels:
         - name: ipsec-lyon
           profile: fortinet-fortigate-route@7.4
-    mgmt:
+    - name: mgmt
       interfaces:
         - byMAC: 52:54:00:AB:cd:01
         - byName: vtnet2
-    agences:
+    - name: agences
       interfaces:
         - byAddress: 172.16.0.0/12
-    system:
+    - name: system
 `
 	p := parseNoCloud(t, ud, "")
 	if p.Cloison == nil || p.CloisonRefused != "" {
@@ -303,39 +303,40 @@ cloison:
 	if !has(p, "cloison.validated", "enclaves", "4", "interfaces", "4", "tunnels", "1") {
 		t.Fatalf("événements = %+v", p.Events)
 	}
-
-	// Forme en liste (ADR-0014).
-	p = parseNoCloud(t, "#cloud-config\ncloison:\n  enclaves:\n    - name: agences\n      tunnels:\n        - name: ipsec-lyon\n          profile: fortinet-fortigate-route@7.4\n", "")
-	if p.Cloison == nil || p.Cloison.Enclaves[0].Name != "agences" || p.Cloison.TunnelCount() != 1 {
-		t.Fatalf("forme en liste : %+v %s", p.Cloison, p.CloisonRefused)
-	}
-	if p := parseNoCloud(t, "#cloud-config\ncloison:\n", ""); p.Cloison == nil || len(p.Cloison.Enclaves) != 0 {
-		t.Fatalf("déclaration vide : %+v", p)
+	for _, empty := range []string{"cloison:\n", "cloison: {}\n", "cloison:\n  enclaves:\n", "cloison:\n  enclaves: []\n"} {
+		if p := parseNoCloud(t, "#cloud-config\n"+empty, ""); p.Cloison == nil || len(p.Cloison.Enclaves) != 0 {
+			t.Fatalf("déclaration vide %q : %+v", empty, p)
+		}
 	}
 
 	refused := map[string]string{
-		"cloison: texte\n":                                                                                        "not_a_mapping",
-		"cloison:\n  perimeters: {}\n":                                                                            "unknown_key",
-		"cloison:\n  enclaves: texte\n":                                                                           "enclaves_invalid",
-		"cloison:\n  enclaves:\n    Edge: {}\n":                                                                   "enclave_name_invalid",
-		"cloison:\n  enclaves:\n    default: {}\n":                                                                "enclave_name_invalid",
-		"cloison:\n  enclaves:\n    - {name: a}\n    - {name: a}\n":                                               "enclave_duplicate",
-		"cloison:\n  enclaves:\n    - {interfaces: []}\n":                                                         "enclave_name_invalid",
-		"cloison:\n  enclaves:\n    system:\n      interfaces: [{byOrder: 0}]\n":                                  "system_has_no_network",
-		"cloison:\n  enclaves:\n    edge:\n      psk: hunter2\n":                                                  "secret_refused",
-		"cloison:\n  enclaves:\n    edge:\n      autre: 1\n":                                                      "unknown_key",
-		"cloison:\n  enclaves:\n    edge:\n      interfaces: {byOrder: 0}\n":                                      "interfaces_invalid",
-		"cloison:\n  enclaves:\n    edge:\n      interfaces: [{byOrder: -1}]\n":                                   "selector_order_invalid",
-		"cloison:\n  enclaves:\n    edge:\n      interfaces: [{byOrder: 256}]\n":                                  "selector_order_invalid",
-		"cloison:\n  enclaves:\n    edge:\n      interfaces: [{byOrder: 0, byName: vtnet0}]\n":                    "selector_invalid",
-		"cloison:\n  enclaves:\n    edge:\n      interfaces: [{byName: 'vtnet0; reboot'}]\n":                      "selector_name_invalid",
-		"cloison:\n  enclaves:\n    edge:\n      interfaces: [{byMAC: '52:54:00'}]\n":                             "selector_mac_invalid",
-		"cloison:\n  enclaves:\n    edge:\n      interfaces: [{byAddress: 10.0.0.1/8}]\n":                         "selector_address_invalid",
-		"cloison:\n  enclaves:\n    edge:\n      interfaces: [{byDriver: vtnet}]\n":                               "selector_kind_invalid",
-		"cloison:\n  enclaves:\n    edge:\n      tunnels: [{name: t1}]\n":                                         "tunnel_profile_invalid",
-		"cloison:\n  enclaves:\n    edge:\n      tunnels: [{name: 'T 1', profile: p@1}]\n":                        "tunnel_name_invalid",
-		"cloison:\n  enclaves:\n    edge:\n      tunnels: [{name: t1, profile: p@1, psk: hunter2}]\n":             "secret_refused",
-		"cloison:\n  enclaves:\n    edge:\n      tunnels: [{name: t1, profile: p@1}, {name: t1, profile: p@1}]\n": "tunnel_duplicate",
+		"cloison: texte\n":              "not_a_mapping",
+		"cloison:\n  perimeters: {}\n":  "unknown_key",
+		"cloison:\n  enclaves: texte\n": "enclaves_not_a_list",
+		// Forme indexée par le nom : retirée, une seule forme (liste d'objets avec name).
+		"cloison:\n  enclaves:\n    edge:\n      interfaces: [{byOrder: 0}]\n":                                       "enclaves_not_a_list",
+		"cloison:\n  enclaves:\n    - edge\n":                                                                        "enclave_invalid",
+		"cloison:\n  enclaves:\n    - ~\n":                                                                           "enclave_invalid",
+		"cloison:\n  enclaves:\n    - {name: Edge}\n":                                                                "enclave_name_invalid",
+		"cloison:\n  enclaves:\n    - {name: default}\n":                                                             "enclave_name_invalid",
+		"cloison:\n  enclaves:\n    - {name: [a]}\n":                                                                 "enclave_name_invalid",
+		"cloison:\n  enclaves:\n    - {name: a}\n    - {name: a}\n":                                                  "enclave_duplicate",
+		"cloison:\n  enclaves:\n    - {interfaces: []}\n":                                                            "enclave_name_invalid",
+		"cloison:\n  enclaves:\n    - {name: system, interfaces: [{byOrder: 0}]}\n":                                  "system_has_no_network",
+		"cloison:\n  enclaves:\n    - {name: edge, psk: hunter2}\n":                                                  "secret_refused",
+		"cloison:\n  enclaves:\n    - {name: edge, autre: 1}\n":                                                      "unknown_key",
+		"cloison:\n  enclaves:\n    - {name: edge, interfaces: {byOrder: 0}}\n":                                      "interfaces_invalid",
+		"cloison:\n  enclaves:\n    - {name: edge, interfaces: [{byOrder: -1}]}\n":                                   "selector_order_invalid",
+		"cloison:\n  enclaves:\n    - {name: edge, interfaces: [{byOrder: 256}]}\n":                                  "selector_order_invalid",
+		"cloison:\n  enclaves:\n    - {name: edge, interfaces: [{byOrder: 0, byName: vtnet0}]}\n":                    "selector_invalid",
+		"cloison:\n  enclaves:\n    - {name: edge, interfaces: [{byName: 'vtnet0; reboot'}]}\n":                      "selector_name_invalid",
+		"cloison:\n  enclaves:\n    - {name: edge, interfaces: [{byMAC: '52:54:00'}]}\n":                             "selector_mac_invalid",
+		"cloison:\n  enclaves:\n    - {name: edge, interfaces: [{byAddress: 10.0.0.1/8}]}\n":                         "selector_address_invalid",
+		"cloison:\n  enclaves:\n    - {name: edge, interfaces: [{byDriver: vtnet}]}\n":                               "selector_kind_invalid",
+		"cloison:\n  enclaves:\n    - {name: edge, tunnels: [{name: t1}]}\n":                                         "tunnel_profile_invalid",
+		"cloison:\n  enclaves:\n    - {name: edge, tunnels: [{name: 'T 1', profile: p@1}]}\n":                        "tunnel_name_invalid",
+		"cloison:\n  enclaves:\n    - {name: edge, tunnels: [{name: t1, profile: p@1, psk: hunter2}]}\n":             "secret_refused",
+		"cloison:\n  enclaves:\n    - {name: edge, tunnels: [{name: t1, profile: p@1}, {name: t1, profile: p@1}]}\n": "tunnel_duplicate",
 	}
 	for decl, want := range refused {
 		p := parseNoCloud(t, "#cloud-config\n"+decl, "")
@@ -574,7 +575,7 @@ func TestValidateRejectsForgedPlan(t *testing.T) {
 }
 
 func TestPlanJSONRoundTrip(t *testing.T) {
-	p := parseNoCloud(t, "#cloud-config\nhostname: h\nwrite_files:\n  - path: /tmp/a\n    content: abc\nruncmd:\n  - [a, b]\ncloison:\n  enclaves:\n    edge:\n      interfaces: [{byOrder: 0}]\n",
+	p := parseNoCloud(t, "#cloud-config\nhostname: h\nwrite_files:\n  - path: /tmp/a\n    content: abc\nruncmd:\n  - [a, b]\ncloison:\n  enclaves:\n    - name: edge\n      interfaces: [{byOrder: 0}]\n",
 		"version: 2\nethernets:\n  vtnet0: {dhcp4: true}\n")
 	b, err := json.Marshal(p)
 	if err != nil {

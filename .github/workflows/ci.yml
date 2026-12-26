@@ -35,14 +35,23 @@ jobs:
           out=$(gofmt -l .)
           if [ -n "$out" ]; then echo "À reformater :"; echo "$out"; exit 1; fi
 
-      # Dépendances : liste admise, vérifiées et vendorisées. go.yaml.in/yaml/v3 (analyse YAML
-      # de cloison-init) est hors de golang.org/x : toute autre dépendance fait échouer la CI.
-      - name: Dépendances (liste admise, vendorisées)
+      # Dépendances : chaque module est admis au cas par cas, par son nom, après validation.
+      # Aucun préfixe n'est admis en général, pas même golang.org/x/. Tout module absent de
+      # la liste, dépendance transitive comprise, fait échouer la CI.
+      - name: Dépendances (liste explicite des modules admis, vendorisées)
         run: |
           go mod verify
           go mod vendor
           if [ -n "$(git status --porcelain -- go.mod go.sum vendor)" ]; then echo "vendor/ non à jour (go mod vendor)"; git status --short; exit 1; fi
-          if grep '^# ' vendor/modules.txt | grep -v -E '^# (golang\.org/x/|go\.yaml\.in/yaml/v3 )'; then echo "Dépendance hors de la liste admise"; exit 1; fi
+          allowed="go.yaml.in/yaml/v3 golang.org/x/crypto golang.org/x/sys"
+          bad=0
+          for m in $(grep '^# ' vendor/modules.txt | cut -d' ' -f2); do
+            case " $allowed " in
+              *" $m "*) ;;
+              *) echo "Dépendance non admise : $m"; bad=1 ;;
+            esac
+          done
+          exit "$bad"
 
       - name: Vet (Linux et FreeBSD, test e2e compris)
         run: |

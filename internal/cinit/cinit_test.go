@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -196,15 +198,16 @@ runcmd:
   - exit 3
 cloison:
   enclaves:
-    edge:
+    - name: edge
       interfaces:
         - byOrder: 0
       tunnels:
         - name: ipsec-lyon
           profile: fortinet-fortigate-route@7.4
-    mgmt:
+    - name: mgmt
       interfaces:
         - byMAC: 52:54:00:00:00:02
+    - name: agences
 `
 
 const seedNet = `network:
@@ -268,6 +271,20 @@ func TestLocalAndFinalFlex(t *testing.T) {
 		af.Interfaces[1].Name != "vtnet1" || af.Interfaces[1].Enclave != "mgmt" || af.Interfaces[1].Selector.Kind != ifsel.ByMAC {
 		t.Errorf("attribution = %+v", af)
 	}
+	// Route par défaut de chaque Enclave, pour le jalon Enclaves : system sans route,
+	// mgmt par sa passerelle, edge par son bail DHCP, toute autre Enclave par edge.
+	wantRoutes := []EnclaveRoute{
+		{Name: "system", DefaultRoute: RouteNone},
+		{Name: "mgmt", DefaultRoute: RouteGateway, Interface: "vtnet1", Gateway4: "10.0.3.2"},
+		{Name: "edge", DefaultRoute: RouteGateway, Interface: "vtnet0", DHCP4: true},
+		{Name: "agences", DefaultRoute: RouteEdge},
+	}
+	if !reflect.DeepEqual(af.Enclaves, wantRoutes) {
+		t.Errorf("routes par Enclave = %+v", af.Enclaves)
+	}
+	if !Initialized(e.r.StateDir) {
+		t.Error("appliance non marquée initialisée")
+	}
 	var pd PendingDeclaration
 	if err := json.Unmarshal([]byte(e.read("state/cloison-pending.json")), &pd); err != nil {
 		t.Fatal(err)
@@ -294,12 +311,16 @@ func TestLocalAndFinalFlex(t *testing.T) {
 	for _, want := range [][]string{
 		{"event=init.started", "stage=local", "flavor=Flex"},
 		{"event=datasource.found", "kind=nocloud"},
-		{"event=instance.new", "instance=iid-essai-01"},
+		{"event=instance.new", "instance=iid-essai-01", "datasource=nocloud"},
 		{"event=key.refused", "key=ssh_authorized_keys", "reason=credential", "level=alert"},
 		{"event=key.refused", "key=password", "reason=credential"},
 		{"event=key.ignored", "key=packages", "reason=unsupported"},
 		{"event=cloison.validated", "tunnels=1"},
-		{"event=cloison.stored", "enclaves=2"},
+		{"event=cloison.stored", "enclaves=3"},
+		{"event=enclave.route", "enclave=system", "default_route=none"},
+		{"event=enclave.route", "enclave=mgmt", "default_route=gateway", "gateway4=10.0.3.2"},
+		{"event=enclave.route", "enclave=edge", "default_route=gateway", "dhcp4=true"},
+		{"event=enclave.route", "enclave=agences", "default_route=edge"},
 		{"event=interface.assigned", "interface=vtnet0", "enclave=edge", "selector=byOrder:0", "source=declared"},
 		{"event=interface.assigned", "interface=vtnet1", "enclave=mgmt", "selector=byMAC:52:54:00:00:00:02"},
 		{"event=network.address.refused", "interface=vtnet1", "address=192.0.2.7/24", "reason=not_private_range", "level=alert"},
@@ -349,7 +370,7 @@ func TestLocalAndFinalFlex(t *testing.T) {
 		{"event=audit.replayed"},
 		{"event=command.executed", "kind=runcmd", "index=0", "status=0"},
 		{"event=command.failed", "kind=runcmd", "index=1", "status=3", "level=alert"},
-		{"event=cloison.pending", "enclaves=2", "tunnels=1", "reason=api_route_missing"},
+		{"event=cloison.pending", "enclaves=3", "tunnels=1", "reason=api_route_missing"},
 		{"event=init.completed", "stage=final", "result=partial"},
 	} {
 		if !contains(sys, want...) {
@@ -375,18 +396,52 @@ func TestLocalAndFinalFlex(t *testing.T) {
 		t.Error("étape finale rejouée, ou déclaration non présentée")
 	}
 
-	// Nouvelle instance : tout est traité de nouveau.
+	// Autre identifiant d'instance (VM clonée, seed modifié) : cloison-init
+	// n'intervient qu'au démarrage initial. Alerte, et rien n'est appliqué.
+	before := map[string]string{}
+	for _, f := range []string{"rc.conf.d/network", "rc.conf.d/routing", "rc.conf.d/hostname", "state/interfaces.json", "state/state.json", "state/cloison-pending.json"} {
+		before[f] = e.read(f)
+	}
 	in := seed(e.root)
 	in.MetaData = []byte("instance-id: iid-essai-02\n")
-	in.UserData, in.NetworkConfig = nil, nil
+	in.UserData = []byte("#cloud-config\nhostname: autre\nbootcmd:\n  - echo rejoue > " + e.root + "/out/bootcmd\n")
+	in.NetworkConfig = nil
 	e.r.Source = &fakeSource{in: in}
 	e.r.Syslog = nil
 	if err := e.r.Local(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if !contains(e.pending(), "event=instance.new", "instance=iid-essai-02", "previous=iid-essai-01") ||
-		e.exists("state/cloison-pending.json") {
-		t.Error("nouvelle instance mal traitée")
+	if !contains(e.pending(), "event=instance.ignored", "instance=iid-essai-02", "initialized=iid-essai-01", "reason=already_initialized", "level=alert") {
+		t.Errorf("changement d'instance non signalé : %v", e.pending())
+	}
+	if contains(e.pending(), "event=instance.new") || contains(e.pending(), "event=hostname.applied") || e.exists("out/bootcmd") {
+		t.Error("instance rejouée alors que l'appliance est initialisée")
+	}
+	for f, want := range before {
+		if e.read(f) != want {
+			t.Errorf("%s modifié par un changement d'instance", f)
+		}
+	}
+	e.r.Syslog = &audit.Memory{}
+	if err := e.r.Final(context.Background()); err != nil || e.exists("out/runcmd") {
+		t.Errorf("étape finale après un changement d'instance : %v", err)
+	}
+
+	// Réinitialisation (retour usine, hors cloison-init) : l'état effacé, le
+	// démarrage suivant redevient un démarrage initial.
+	if err := os.RemoveAll(e.r.StateDir); err != nil {
+		t.Fatal(err)
+	}
+	if Initialized(e.r.StateDir) {
+		t.Fatal("état effacé mais appliance dite initialisée")
+	}
+	e.r.Syslog = nil
+	if err := e.r.Local(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !contains(e.pending(), "event=instance.new", "instance=iid-essai-02") || !strings.HasSuffix(e.read("rc.conf.d/hostname"), "hostname=\"autre\"\n") ||
+		strings.TrimSpace(e.read("out/bootcmd")) != "rejoue" || e.exists("state/cloison-pending.json") {
+		t.Error("démarrage initial non rejoué après la réinitialisation")
 	}
 	if got := e.read("rc.conf.d/network"); !strings.Contains(got, "ifconfig_vtnet0=\"SYNCDHCP\"\nifconfig_vtnet1=\"SYNCDHCP\"\n") {
 		t.Errorf("réseau par défaut =\n%s", got)
@@ -403,7 +458,7 @@ func (a *applierOK) Apply(_ context.Context, _ string, d *plan.Declaration) erro
 
 func TestFinalAppliesDeclaration(t *testing.T) {
 	e := newEnv(t, Flex, twoIfs, &plan.Input{Kind: plan.KindNoCloud, MetaData: []byte(seedMeta),
-		UserData: []byte("#cloud-config\ncloison:\n  enclaves:\n    agences:\n      tunnels:\n        - {name: t1, profile: p@1}\n")})
+		UserData: []byte("#cloud-config\ncloison:\n  enclaves:\n    - name: agences\n      tunnels:\n        - {name: t1, profile: p@1}\n")})
 	if err := e.r.Local(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -520,13 +575,13 @@ func TestRefusals(t *testing.T) {
 			&plan.Input{Kind: plan.KindNoCloud, MetaData: meta},
 			[]string{"event=interfaces.refused", "reason=byorder_mixed_drivers", "level=alert"}, nil},
 		{"byAddress", twoIfs, &plan.Input{Kind: plan.KindNoCloud, MetaData: meta,
-			UserData: []byte("#cloud-config\ncloison:\n  enclaves:\n    mgmt:\n      interfaces: [{byAddress: 172.16.0.0/12}]\n")},
+			UserData: []byte("#cloud-config\ncloison:\n  enclaves:\n    - name: mgmt\n      interfaces: [{byAddress: 172.16.0.0/12}]\n")},
 			[]string{"event=interfaces.refused", "reason=byaddress_unsupported"}, nil},
 		{"sélecteur sans correspondance", twoIfs, &plan.Input{Kind: plan.KindNoCloud, MetaData: meta,
-			UserData: []byte("#cloud-config\ncloison:\n  enclaves:\n    mgmt:\n      interfaces: [{byName: ix0}]\n")},
+			UserData: []byte("#cloud-config\ncloison:\n  enclaves:\n    - name: mgmt\n      interfaces: [{byName: ix0}]\n")},
 			[]string{"event=interfaces.refused", "reason=selector_no_match"}, nil},
 		{"déclaration invalide", twoIfs, &plan.Input{Kind: plan.KindNoCloud, MetaData: meta,
-			UserData: []byte("#cloud-config\ncloison:\n  enclaves:\n    mgmt:\n      psk: x\n")},
+			UserData: []byte("#cloud-config\ncloison:\n  enclaves:\n    - name: mgmt\n      psk: x\n")},
 			[]string{"event=interfaces.refused", "reason=secret_refused"}, nil},
 		{"réseau invalide", twoIfs, &plan.Input{Kind: plan.KindNoCloud, MetaData: meta, NetworkConfig: []byte("version: 2\nbonds: {b: {}}\n")},
 			[]string{"event=network.refused", "reason=device_type_unsupported"}, nil},
@@ -649,50 +704,72 @@ func TestLeaseCheck(t *testing.T) {
 	if !contains(e.pending(), "event=network.lease.refused", "interface=vtnet1", "address=203.0.113.5", "reason=not_private_range", "level=alert") {
 		t.Errorf("refus de bail non journalisé : %v", e.pending())
 	}
-}
 
-func TestFlavorFile(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "flavor")
-	check := func(want, wantReason string) {
-		t.Helper()
-		if compiledLocked {
-			want, wantReason = Locked, "compiled"
-		}
-		if got, reason := ReadFlavor(path); got != want || reason != wantReason {
-			t.Errorf("flavor = %s (%s), attendu %s (%s)", got, reason, want, wantReason)
-		}
+	// Réattribution par un autre outil (console) : le fichier est relu à chaque
+	// bail, sans sélecteur ni champs connus de cloison-init seul.
+	rewritten := `{"version":1,"instance_id":"iid-datasource-none","mode":"declared","ecrit_par":"console",
+	  "interfaces":[{"name":"vtnet0","mac":"52:54:00:00:00:01","enclave":"mgmt","source":"console"},
+	                {"name":"vtnet1","enclave":"edge","source":"console","selector":null,"champ_futur":true}],
+	  "unassigned":[]}`
+	if err := os.WriteFile(filepath.Join(e.r.StateDir, interfacesFile), []byte(rewritten), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	check(Locked, "file_absent")
-	for content, want := range map[string][2]string{
-		"Flex\n": {Flex, ""}, "Flex": {Flex, ""}, "Locked\n": {Locked, ""}, "flex\n": {Locked, "file_invalid"},
-		"": {Locked, "file_invalid"}, "Flex\nLocked\n": {Locked, "file_invalid"}, strings.Repeat("x", 100): {Locked, "file_invalid"},
-	} {
-		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+	af, err := LoadAssignments(e.r.StateDir)
+	if err != nil || len(af.Interfaces) != 2 || af.Interfaces[0].Source != "console" || af.Interfaces[0].Enclave != "mgmt" {
+		t.Fatalf("attribution réécrite : %+v %v", af, err)
+	}
+	if err := e.r.LeaseCheck("vtnet0", "203.0.113.5"); !errors.Is(err, ErrRefused) {
+		t.Errorf("vtnet0 est devenue mgmt : bail public admis (%v)", err)
+	}
+	if err := e.r.LeaseCheck("vtnet1", "203.0.113.5"); err != nil {
+		t.Errorf("vtnet1 est devenue edge : bail public refusé (%v)", err)
+	}
+	// Fichier réécrit de travers : aucune confiance, seuls les baux privés passent.
+	for _, bad := range []string{`{"version":2,"interfaces":[]}`, `{"version":1,"interfaces":[{"name":"vtnet0; reboot","enclave":"mgmt"}]}`,
+		`{"version":1,"interfaces":[{"name":"vtnet0","enclave":"system"}]}`,
+		`{"version":1,"interfaces":[{"name":"vtnet0","enclave":"mgmt"},{"name":"vtnet0","enclave":"edge"}]}`, `{`} {
+		if err := os.WriteFile(filepath.Join(e.r.StateDir, interfacesFile), []byte(bad), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		check(want[0], want[1])
+		if _, err := LoadAssignments(e.r.StateDir); err == nil {
+			t.Errorf("attribution %q acceptée", bad)
+		}
+		if err := e.r.LeaseCheck("vtnet1", "203.0.113.5"); !errors.Is(err, ErrRefused) {
+			t.Errorf("attribution %q : bail public admis", bad)
+		}
+		if err := e.r.LeaseCheck("vtnet1", "10.0.3.15"); err != nil {
+			t.Errorf("attribution %q : bail privé refusé", bad)
+		}
 	}
-	// Fichier que d'autres peuvent écrire : pas de confiance.
-	if err := os.WriteFile(path, []byte("Flex\n"), 0o644); err != nil {
-		t.Fatal(err)
+}
+
+func TestEnclaveRoutes(t *testing.T) {
+	g := func(s string) netip.Addr { return netip.MustParseAddr(s) }
+	hosts := []*hostInterface{
+		{name: "vtnet0", enclave: "edge", gw4: g("203.0.113.1"), gw6: g("fe80::1")},
+		{name: "vtnet3", enclave: "edge", gw4: g("198.51.100.1")},
+		{name: "vtnet1", enclave: "mgmt", dhcp4: true},
+		{name: "vtnet2", enclave: "agences", gw4: g("10.9.0.1")},
 	}
-	if err := os.Chmod(path, 0o666); err != nil {
-		t.Fatal(err)
+	got := enclaveRoutes(hosts, []string{"agences", "edge", "dmz", "agences"})
+	want := []EnclaveRoute{
+		{Name: "system", DefaultRoute: RouteNone},
+		{Name: "mgmt", DefaultRoute: RouteGateway, Interface: "vtnet1", DHCP4: true},
+		{Name: "edge", DefaultRoute: RouteGateway, Interface: "vtnet0", Gateway4: "203.0.113.1", Gateway6: "fe80::1%vtnet0"},
+		// Une Enclave autre que system, mgmt et edge sort par edge, même si son
+		// interface déclare une passerelle.
+		{Name: "agences", DefaultRoute: RouteEdge},
+		{Name: "dmz", DefaultRoute: RouteEdge},
 	}
-	check(Locked, "file_untrusted")
-	// Lien symbolique : refusé.
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("routes = %+v", got)
 	}
-	real := filepath.Join(dir, "reel")
-	if err := os.WriteFile(real, []byte("Flex\n"), 0o644); err != nil {
-		t.Fatal(err)
+	// Sans interface : mgmt et edge existent, sans route.
+	got = enclaveRoutes(nil, nil)
+	want = []EnclaveRoute{{Name: "system", DefaultRoute: RouteNone}, {Name: "mgmt", DefaultRoute: RouteNone}, {Name: "edge", DefaultRoute: RouteNone}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("routes sans interface = %+v", got)
 	}
-	if err := os.Symlink(real, path); err != nil {
-		t.Fatal(err)
-	}
-	check(Locked, "file_unreadable")
 }
 
 func TestRenderNetworkGatewaysAndRoutes(t *testing.T) {

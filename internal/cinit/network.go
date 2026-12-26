@@ -18,10 +18,12 @@ import (
 // En-tête des fichiers rc.conf.d écrits par cloison-init.
 const rcHeader = "# Écrit par cloison-init pour l'instance %s : ne pas modifier.\n"
 
-// rcFiles porte le contenu des fichiers rc.conf.d du réseau de l'hôte.
+// rcFiles porte le contenu des fichiers rc.conf.d du réseau de l'hôte, et les
+// interfaces configurées (pour la route par défaut de chaque Enclave).
 type rcFiles struct {
 	network string // /etc/rc.conf.d/network, lu par netif et dhclient
 	routing string // /etc/rc.conf.d/routing, lu par routing
+	hosts   []*hostInterface
 }
 
 // hostInterface est la configuration d'une interface de l'hôte.
@@ -44,7 +46,8 @@ type hostInterface struct {
 //
 // Étape intermédiaire : les Enclaves n'existent pas encore dans l'image, toutes
 // les interfaces sont configurées sur l'hôte, qui n'a qu'une route par défaut par
-// famille (celle de edge d'abord).
+// famille (celle de edge d'abord). La cible est une route par défaut par Enclave
+// (enclaveRoutes), écrite dans interfaces.json pour le jalon Enclaves.
 func renderNetwork(instance string, nw *plan.Network, assigned []ifsel.Assignment, all []ifsel.Interface, j audit.Logger) rcFiles {
 	enclaveOf := make(map[string]string)
 	for _, a := range assigned {
@@ -191,7 +194,48 @@ func renderNetwork(instance string, nw *plan.Network, assigned []ifsel.Assignmen
 	if n := len(names4) + len(names6); n > 0 {
 		j.Event("network.routes.applied", "count", strconv.Itoa(n))
 	}
-	return rcFiles{network: net.String(), routing: rt.String()}
+	return rcFiles{network: net.String(), routing: rt.String(), hosts: hosts}
+}
+
+// enclaveRoutes rend la route par défaut de chaque Enclave, pour interfaces.json :
+// system n'en a pas, mgmt et edge sortent par la passerelle de leur interface,
+// toute autre Enclave sort par edge. names liste les Enclaves déclarées ou
+// rattachées, en plus des trois Enclaves créées d'office.
+func enclaveRoutes(hosts []*hostInterface, names []string) []EnclaveRoute {
+	out := []EnclaveRoute{{Name: ifsel.System, DefaultRoute: RouteNone}}
+	for _, name := range []string{ifsel.Mgmt, ifsel.Edge} {
+		r := EnclaveRoute{Name: name, DefaultRoute: RouteNone}
+		for _, h := range hosts {
+			if h.enclave != name {
+				continue
+			}
+			// La première interface qui porte une passerelle ou un bail DHCP fixe la route.
+			if r.Gateway4 == "" && !r.DHCP4 && (h.gw4.IsValid() || h.dhcp4) {
+				r.Interface, r.DHCP4 = h.name, h.dhcp4
+				if h.gw4.IsValid() {
+					r.Gateway4 = h.gw4.String()
+				}
+			}
+			if r.Gateway6 == "" && h.gw6.IsValid() {
+				r.Gateway6 = scoped(h.gw6, h.name)
+				if r.Interface == "" {
+					r.Interface = h.name
+				}
+			}
+		}
+		if r.Gateway4 != "" || r.Gateway6 != "" || r.DHCP4 {
+			r.DefaultRoute = RouteGateway
+		}
+		out = append(out, r)
+	}
+	seen := map[string]bool{ifsel.System: true, ifsel.Mgmt: true, ifsel.Edge: true}
+	for _, n := range names {
+		if !seen[n] {
+			seen[n] = true
+			out = append(out, EnclaveRoute{Name: n, DefaultRoute: RouteEdge})
+		}
+	}
+	return out
 }
 
 // writeInterface écrit les variables rc d'une interface. Les alias sont numérotés

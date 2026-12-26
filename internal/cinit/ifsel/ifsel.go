@@ -66,11 +66,20 @@ func (s Selector) MarshalJSON() ([]byte, error) {
 	case ByAddress:
 		return json.Marshal(map[string]string{ByAddress: s.Address})
 	}
+	if s == (Selector{}) {
+		return []byte("null"), nil
+	}
 	return nil, errors.New("sélecteur invalide")
 }
 
 // UnmarshalJSON lit la forme à une clé ; la valeur est contrôlée par Validate.
+// null donne un sélecteur vide : une attribution faite par un autre outil que
+// cloison-init (console) peut ne pas en porter.
 func (s *Selector) UnmarshalJSON(b []byte) error {
+	if string(b) == "null" {
+		*s = Selector{}
+		return nil
+	}
 	var m map[string]json.RawMessage
 	if err := json.Unmarshal(b, &m); err != nil || len(m) != 1 {
 		return errors.New("sélecteur invalide")
@@ -149,7 +158,9 @@ type Assignment struct {
 	Interface
 	Enclave  string   `json:"enclave"`
 	Selector Selector `json:"selector"`
-	// Source : « default » (aucune déclaration) ou « declared » (namespace cloison:).
+	// Source : « default » (aucune déclaration) ou « declared » (namespace cloison:)
+	// quand cloison-init écrit l'attribution ; un autre outil y met son propre nom
+	// (« console » pour une réattribution depuis la console).
 	Source string `json:"source"`
 }
 

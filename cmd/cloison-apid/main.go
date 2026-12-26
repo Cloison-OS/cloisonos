@@ -44,22 +44,23 @@ const defaultDataDir = "/var/db/cloison/api"
 
 func main() {
 	var (
-		sock      = flag.String("socket", "/var/run/cloison/api/api.sock", "socket Unix d'écoute (répertoire propre, monté seul dans mgmt)")
-		sockGroup = flag.String("socket-group", "", "groupe du socket (celui du relais)")
-		authdSock = flag.String("authd", "/var/run/cloison/authd.sock", "socket de cloison-authd")
-		dataDir   = flag.String("data", "", "répertoire d'état de l'API, 0700 (défaut : "+defaultDataDir+")")
-		localKEK  = flag.String("local-kek", "", "clé du facteur KEK locale, Flex seulement (défaut : <data>/seal-local/kek)")
-		rootOut   = flag.String("root-cert", "", "racine publique de l'appliance, PEM (défaut : <data>/root.crt)")
-		certPath  = flag.String("cert", "", "obsolète (certificat provisoire) : son répertoire sert de -data si -data est vide")
-		keyPath   = flag.String("key", "", "obsolète : la clé provisoire en clair qu'il désigne est supprimée")
-		hosts     = flag.String("hosts", "", "noms, adresses et plages de l'appliance, séparés par des virgules (certificat de l'API, contraintes de noms)")
-		ttl       = flag.Duration("session-ttl", session.DefaultTTL, "durée d'une session (60 min au plus)")
-		floor     = flag.Duration("login-floor", 1500*time.Millisecond, "durée minimale d'une réponse de connexion")
-		osRelease = flag.String("os-release", "/var/run/os-release", "fichier os-release")
-		dnsServer = flag.String("dns-server", "127.0.0.1:53", "résolveur local sondé par status")
-		dnsProbe  = flag.String("dns-probe", "fdn.fr", "nom résolu par la sonde DNS")
-		webDir    = flag.String("web", "", "répertoire de l'interface web (vide : aucune)")
-		showVer   = flag.Bool("version", false, "affiche la version")
+		sock       = flag.String("socket", "/var/run/cloison/api/api.sock", "socket Unix d'écoute (répertoire propre, monté seul dans mgmt)")
+		sockGroup  = flag.String("socket-group", "", "groupe du socket (celui du relais)")
+		authdSock  = flag.String("authd", "/var/run/cloison/authd.sock", "socket de cloison-authd")
+		dataDir    = flag.String("data", "", "répertoire d'état de l'API, 0700 (défaut : "+defaultDataDir+")")
+		localKEK   = flag.String("local-kek", "", "clé du facteur KEK locale, Flex seulement (défaut : <data>/seal-local/kek)")
+		rootOut    = flag.String("root-cert", "", "racine publique de l'appliance, PEM (défaut : <data>/root.crt)")
+		certPath   = flag.String("cert", "", "obsolète (certificat provisoire) : son répertoire sert de -data si -data est vide")
+		keyPath    = flag.String("key", "", "obsolète : la clé provisoire en clair qu'il désigne est supprimée")
+		hosts      = flag.String("hosts", "", "noms, adresses et plages de l'appliance, séparés par des virgules (certificat de l'API, contraintes de noms)")
+		ttl        = flag.Duration("session-ttl", session.DefaultTTL, "durée d'une session (60 min au plus)")
+		floor      = flag.Duration("login-floor", 1500*time.Millisecond, "durée minimale d'une réponse de connexion")
+		osRelease  = flag.String("os-release", "/var/run/os-release", "fichier os-release")
+		flavorFile = flag.String("flavor", flavor.DefaultFile, "fichier de flavor (Flex ou Locked ; Locked s'il est absent ou douteux)")
+		dnsServer  = flag.String("dns-server", "127.0.0.1:53", "résolveur local sondé par status")
+		dnsProbe   = flag.String("dns-probe", "fdn.fr", "nom résolu par la sonde DNS")
+		webDir     = flag.String("web", "", "répertoire de l'interface web (vide : aucune)")
+		showVer    = flag.Bool("version", false, "affiche la version")
 	)
 	flag.Parse()
 	if *showVer {
@@ -103,7 +104,11 @@ func main() {
 	if *rootOut == "" {
 		*rootOut = filepath.Join(dir, "root.crt")
 	}
-	fl := flavor.Effective(osVariant(*osRelease))
+	// Une seule source de flavor, le fichier posé par l'image ; Locked au moindre doute.
+	fl, flReason := flavor.Read(*flavorFile)
+	if flReason != "" {
+		log.Printf("flavor %s (%s : %s)", fl, *flavorFile, flReason)
+	}
 	sealed, err := openSeal(filepath.Join(dir, "seal"), *localKEK, fl, aud)
 	if err != nil {
 		log.Fatalf("cache scellé : %v", err)
@@ -148,7 +153,7 @@ func main() {
 		Sessions:  store,
 		PerOrigin: ratelimit.New(10, 5*time.Minute),
 		PerUser:   ratelimit.New(10, 5*time.Minute),
-		Status:    &status.Source{OSRelease: *osRelease, DNSServer: *dnsServer, DNSProbe: *dnsProbe},
+		Status:    &status.Source{OSRelease: *osRelease, Flavor: string(fl), DNSServer: *dnsServer, DNSProbe: *dnsProbe},
 		Audit:     aud,
 		Floor:     *floor,
 	}
@@ -234,14 +239,4 @@ func splitList(s string) []string {
 		}
 	}
 	return out
-}
-
-// osVariant lit la variante (Flex, Locked) d'os-release ; vide si illisible.
-func osVariant(path string) string {
-	f, err := os.Open(path)
-	if err != nil {
-		return ""
-	}
-	defer f.Close()
-	return status.ParseOSRelease(f)["VARIANT"]
 }

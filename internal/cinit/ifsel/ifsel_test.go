@@ -161,8 +161,16 @@ func TestSelectorJSON(t *testing.T) {
 			t.Errorf("%s accepté", bad)
 		}
 	}
-	if _, err := json.Marshal(Selector{}); err == nil {
-		t.Error("sélecteur vide écrit")
+	// Sélecteur vide (attribution sans sélecteur, faite depuis la console) : null.
+	if b, err := json.Marshal(Selector{}); err != nil || string(b) != "null" {
+		t.Errorf("sélecteur vide : %s %v", b, err)
+	}
+	s := Selector{Kind: ByOrder, Order: 2}
+	if err := json.Unmarshal([]byte("null"), &s); err != nil || s != (Selector{}) {
+		t.Errorf("null : %+v %v", s, err)
+	}
+	if _, err := json.Marshal(Selector{Kind: "byMagic"}); err == nil {
+		t.Error("sélecteur invalide écrit")
 	}
 }
 

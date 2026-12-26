@@ -7,7 +7,12 @@
 // FreeBSD de test (builder du banc, CI), jamais sur l'appliance :
 //
 //	E2E_HELPERS=/chemin/helpers (compilé) E2E_APID=/chemin/cloison-apid \
+//	  E2E_RELAYD=/chemin/cloison-relayd E2E_CLI=/chemin/cloison \
 //	  go test -tags e2e -count=1 -v ./test/e2e
+//
+// E2E_RELAYD et E2E_CLI servent au parcours de la CLI à travers le relais
+// (cli_test.go, cloisonos#24) ; sans eux, ce parcours est sauté. E2E_CLI est un
+// binaire de test (go build -tags e2e ./cmd/cloison).
 //
 // Comptes, phrases de passe, graines TOTP et codes de secours de test sont
 // générés ici, gardés en mémoire, jamais affichés ; tout est supprimé à la fin.
@@ -50,6 +55,7 @@ import (
 const (
 	group   = "cloison-admin"
 	apiUser = "zte2eapi"
+	relayer = "zte2erelay" // utilisateur du relais ; son groupe est celui du socket de l'API
 	alice   = "zte2ealice" // membre de cloison-admin
 	bob     = "zte2ebob"   // hors du groupe (comme le compte initial)
 	pamSvc  = "cloison-api-e2e"
@@ -62,6 +68,7 @@ type env struct {
 	secret             map[string]string
 	recovery           map[string][]string
 	roots              *x509.CertPool // racine de l'appliance, seule ancre de confiance
+	root               *x509.Certificate
 	created            []func()
 }
 
@@ -169,10 +176,14 @@ func setup(t *testing.T) *env {
 
 	run(t, "", "pw", "groupadd", group)
 	e.created = append(e.created, func() { _ = exec.Command("pw", "groupdel", group).Run() })
-	for _, u := range []string{apiUser, alice, bob} {
+	for _, u := range []string{relayer, apiUser, alice, bob} {
 		args := []string{"useradd", u, "-m", "-s", "/usr/sbin/nologin"}
-		if u == alice {
+		switch u {
+		case alice:
 			args = append(args, "-G", group)
+		case apiUser:
+			// Membre du groupe du relais, pour lui ouvrir le socket de l'API.
+			args = append(args, "-G", relayer)
 		}
 		run(t, "", "pw", args...)
 		u := u
@@ -209,15 +220,10 @@ func setup(t *testing.T) *env {
 	au, _ := user.Lookup(apiUser)
 	uid, _ := strconv.Atoi(au.Uid)
 	gid, _ := strconv.Atoi(au.Gid)
+	ru, _ := user.Lookup(relayer)
+	relayGid, _ := strconv.Atoi(ru.Gid)
 	authdSock := filepath.Join(e.dir, "authd.sock")
-	start := func(cmd *exec.Cmd) {
-		cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
-		if err := cmd.Start(); err != nil {
-			t.Fatal(err)
-		}
-		e.created = append(e.created, func() { _ = cmd.Process.Signal(syscall.SIGTERM); _ = cmd.Wait() })
-	}
-	start(exec.Command(filepath.Join(e.helpers, "cloison_authd/cloison-authd"),
+	e.start(t, exec.Command(filepath.Join(e.helpers, "cloison_authd/cloison-authd"),
 		"-u", apiUser, "-s", authdSock, "-p", pamSvc))
 
 	apiDir := filepath.Join(e.dir, "api")
@@ -234,16 +240,20 @@ func setup(t *testing.T) *env {
 	if err := os.WriteFile(flavorFile, []byte("Flex\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	apid := exec.Command(e.apid, "-socket", filepath.Join(runDir, "api.sock"), "-authd", authdSock,
+	apid := exec.Command(e.apid, "-socket", filepath.Join(runDir, "api.sock"), "-socket-group", relayer, "-authd", authdSock,
 		"-data", apiDir, "-flavor", flavorFile,
 		"-hosts", "localhost", "-os-release", "/var/run/os-release")
-	apid.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid)}}
-	start(apid)
+	apid.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid),
+		Groups: []uint32{uint32(gid), uint32(relayGid)}}}
+	e.start(t, apid)
 	for i := 0; i < 100; i++ {
 		if _, err := os.Stat(filepath.Join(runDir, "api.sock")); err == nil {
 			break
 		}
 		time.Sleep(100 * time.Millisecond)
+	}
+	if _, err := os.Stat(filepath.Join(runDir, "api.sock")); err != nil {
+		t.Fatal("cloison-apid n'a pas ouvert son socket")
 	}
 	// Racine publique écrite par l'API ; sa clé reste dans le cache scellé.
 	pemBytes, err := os.ReadFile(filepath.Join(apiDir, "root.crt"))
@@ -256,9 +266,19 @@ func setup(t *testing.T) *env {
 		t.Fatal(err)
 	}
 	t.Logf("empreinte de la racine : %s", pki.Fingerprint(root.Raw))
-	e.roots = x509.NewCertPool()
+	e.root, e.roots = root, x509.NewCertPool()
 	e.roots.AddCert(root)
 	return e
+}
+
+// start lance un démon du banc ; il est arrêté à la fin du test.
+func (e *env) start(t *testing.T, cmd *exec.Cmd) {
+	t.Helper()
+	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	e.created = append(e.created, func() { _ = cmd.Process.Signal(syscall.SIGTERM); _ = cmd.Wait() })
 }
 
 // client renvoie un client HTTP qui passe par le socket, comme le relais : en-tête
@@ -281,8 +301,9 @@ func (e *env) client(origin string, minTLS uint16, maxTLS uint16) *http.Client {
 				// Vérification standard : chaîne jusqu'à la racine et nom d'hôte (A23 § 7).
 				RootCAs: e.roots, ServerName: "localhost",
 				VerifyConnection: func(cs tls.ConnectionState) error {
-					if len(cs.PeerCertificates) != 2 {
-						return fmt.Errorf("chaîne de %d certificats, feuille et intermédiaire attendus", len(cs.PeerCertificates))
+					// Racine en dernier : la CLI l'en tire par son empreinte.
+					if len(cs.PeerCertificates) != 3 || !cs.PeerCertificates[2].Equal(e.root) {
+						return fmt.Errorf("chaîne de %d certificats, feuille, intermédiaire et racine attendus", len(cs.PeerCertificates))
 					}
 					return nil
 				},

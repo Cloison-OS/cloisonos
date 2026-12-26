@@ -71,6 +71,9 @@ jobs:
             go test ./internal/cinit/plan -run '^$' -fuzz "^$f\$" -fuzztime 20s
           done
 
+      - name: Tests de la CLI en binaire de test (étiquette e2e)
+        run: go test -race -count=1 -tags e2e ./internal/cli
+
       - name: Compilation statique pour FreeBSD
         env:
           CGO_ENABLED: "0"
@@ -82,3 +85,12 @@ jobs:
           go build -trimpath -ldflags "-s -w -X main.version=${GITHUB_SHA::12}" -o cloison-init ./cmd/cloison-init
           go build -trimpath -tags locked -ldflags "-s -w -X main.version=${GITHUB_SHA::12}" -o cloison-init-locked ./cmd/cloison-init
           GOOS=freebsd go test -tags e2e -c -o e2e.test ./test/e2e
+
+      - name: Compilation de la CLI (Linux, FreeBSD, macOS, Windows)
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          for target in linux/amd64 freebsd/amd64 darwin/arm64 windows/amd64; do
+            GOOS=${target%/*} GOARCH=${target#*/} go build -trimpath \
+              -ldflags "-s -w -X main.version=${GITHUB_SHA::12}" -o /dev/null ./cmd/cloison
+          done

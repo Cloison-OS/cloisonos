@@ -4,4 +4,7 @@
 /cloison-relayd
 /cloison-init
 /cloison-init-locked
+/cloison
+/cloison.exe
+/cloison-e2e
 /e2e.test

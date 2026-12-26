@@ -2,4 +2,6 @@
 # Binaires compilés
 /cloison-apid
 /cloison-relayd
+/cloison-init
+/cloison-init-locked
 /e2e.test

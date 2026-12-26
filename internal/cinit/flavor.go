@@ -7,16 +7,23 @@ import (
 	"os"
 	"strings"
 	"syscall"
+
+	"github.com/Cloison-OS/cloisonos/internal/flavor"
 )
 
 // Flavors de CloisonOS (ADR-0010).
 const (
-	Flex   = "Flex"
-	Locked = "Locked"
+	Flex   = string(flavor.Flex)
+	Locked = string(flavor.Locked)
 )
 
+// compiledLocked : binaire compilé avec l'étiquette « locked » (paquet flavor).
+const compiledLocked = flavor.Compiled == flavor.Locked
+
 // DefaultFlavorFile est le fichier de flavor posé par l'image : une ligne, « Flex »
-// ou « Locked ».
+// ou « Locked ». cloison-init ne lit pas os-release comme les autres binaires
+// (paquet flavor) : /var/run/os-release est généré après le réseau, trop tard pour
+// l'étape locale.
 const DefaultFlavorFile = "/etc/cloison/flavor"
 
 // ReadFlavor rend la flavor en vigueur et, si elle n'est pas lue telle quelle dans

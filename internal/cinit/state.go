@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"syscall"
 
+	"github.com/Cloison-OS/cloisonos/internal/atomicfile"
 	"github.com/Cloison-OS/cloisonos/internal/cinit/ifsel"
 	"github.com/Cloison-OS/cloisonos/internal/cinit/plan"
 )
@@ -70,38 +71,11 @@ type finalPlan struct {
 	RunCmd     []plan.Command `json:"runcmd"`
 }
 
-// writeAtomic écrit un fichier par un fichier temporaire du même répertoire puis
-// un renommage : jamais de fichier à moitié écrit, et un lien symbolique placé à
-// la destination est remplacé, pas suivi.
+// writeAtomic écrit un fichier d'un seul coup (paquet atomicfile) : jamais de
+// fichier à moitié écrit, et un lien symbolique placé à la destination est
+// remplacé, pas suivi.
 func writeAtomic(path string, data []byte, mode os.FileMode) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
-	if err != nil {
-		return err
-	}
-	name := tmp.Name()
-	fail := func(err error) error {
-		tmp.Close()
-		os.Remove(name)
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		return fail(err)
-	}
-	if err := tmp.Chmod(mode); err != nil {
-		return fail(err)
-	}
-	if err := tmp.Sync(); err != nil {
-		return fail(err)
-	}
-	if err := tmp.Close(); err != nil {
-		os.Remove(name)
-		return err
-	}
-	if err := os.Rename(name, path); err != nil {
-		os.Remove(name)
-		return err
-	}
-	return nil
+	return atomicfile.Write(path, data, mode)
 }
 
 func writeJSON(path string, v any, mode os.FileMode) error {

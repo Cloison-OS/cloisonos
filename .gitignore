@@ -2,4 +2,6 @@
 # Binaires compilés
 /cloison-apid
 /cloison-relayd
+/cloison
+/cloison.exe
 /e2e.test

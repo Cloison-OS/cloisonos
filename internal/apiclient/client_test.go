@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package apiclient
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Cloison-OS/cloisonos/internal/pki"
+	"github.com/Cloison-OS/cloisonos/internal/seal"
+)
+
+// authority crée une autorité d'appliance de test, scellée par un facteur
+// opérateur (admis dans les deux flavors).
+func authority(t *testing.T, names ...string) *pki.Authority {
+	t.Helper()
+	dir := t.TempDir()
+	f, err := seal.NewOperatorFactor([]byte("banc"), seal.Argon2Params{Time: 2, Memory: 19 * 1024, Threads: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := seal.Create(filepath.Join(dir, "seal"), f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	a, err := pki.Init(s, names, pki.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+// server décrit un serveur de test : chaîne servie et racine.
+type server struct {
+	addr string
+	root *x509.Certificate
+	pin  [sha256.Size]byte
+}
+
+// serve lance un serveur TLS au certificat émis par la mini-PKI pour 127.0.0.1 et
+// localhost. withRoot : la chaîne servie se termine par la racine, comme celle de
+// cloison-apid.
+func serve(t *testing.T, h http.Handler, maxVersion uint16, withRoot bool) server {
+	t.Helper()
+	a := authority(t, "127.0.0.1", "localhost")
+	cert, err := a.GenerateServer([]string{"127.0.0.1", "localhost"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if withRoot {
+		cert.Certificate = append(cert.Certificate, a.Root().Raw)
+	}
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert},
+		MinVersion: tls.VersionTLS12, MaxVersion: maxVersion})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second, ErrorLog: log.New(io.Discard, "", 0)}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	return server{addr: ln.Addr().String(), root: a.Root(), pin: sha256.Sum256(a.Root().Raw)}
+}
+
+func pinOnly(s server) Trust { return Trust{Pin: &s.pin} }
+
+func TestParseFingerprint(t *testing.T) {
+	want := sha256.Sum256([]byte("x"))
+	text := FormatFingerprint(want)
+	for _, s := range []string{text, strings.ToLower(text), strings.ReplaceAll(text, ":", ""), "  " + text + "\n"} {
+		got, err := ParseFingerprint(s)
+		if err != nil || got != want {
+			t.Errorf("%q : %v", s, err)
+		}
+	}
+	for _, s := range []string{"", "AA:BB", text + ":00", strings.Replace(text, text[:2], "ZZ", 1)} {
+		if _, err := ParseFingerprint(s); err == nil {
+			t.Errorf("%q acceptée", s)
+		}
+	}
+}
+
+func TestNewAddress(t *testing.T) {
+	pin := Trust{Pin: &[sha256.Size]byte{}}
+	for addr, want := range map[string][2]string{
+		"10.0.3.15":      {"https://10.0.3.15:443", "10.0.3.15"},
+		"10.0.3.15:8443": {"https://10.0.3.15:8443", "10.0.3.15"},
+		"fd00::1":        {"https://[fd00::1]:443", "fd00::1"},
+		"[fd00::1]:8443": {"https://[fd00::1]:8443", "fd00::1"},
+		"routeur.lan":    {"https://routeur.lan:443", "routeur.lan"},
+	} {
+		c, err := New(addr, pin, time.Second)
+		if err != nil || c.base != want[0] || c.server != want[1] {
+			t.Errorf("%s : %+v, %v", addr, c, err)
+		}
+	}
+	for _, addr := range []string{"", "https://10.0.3.15", "admin@10.0.3.15", "10.0.3.15/v0"} {
+		if _, err := New(addr, pin, time.Second); err == nil {
+			t.Errorf("%q acceptée", addr)
+		}
+	}
+	if c, err := New("10.0.3.15", Trust{Pin: pin.Pin, Server: "api.cloison.internal"}, time.Second); err != nil || c.server != "api.cloison.internal" {
+		t.Errorf("nom imposé : %+v, %v", c, err)
+	}
+	if _, err := New("10.0.3.15", Trust{Pin: pin.Pin, Server: "a/b"}, time.Second); err == nil {
+		t.Error("nom invalide accepté")
+	}
+	if _, err := New("10.0.3.15", Trust{}, time.Second); err == nil {
+		t.Error("client sans ancre accepté")
+	}
+}
+
+func TestTrustRoot(t *testing.T) {
+	a := authority(t, "127.0.0.1")
+	root, err := ParseRoot(a.RootPEM())
+	if err != nil || !root.Equal(a.Root()) {
+		t.Fatalf("ParseRoot : %v", err)
+	}
+	fp := RootFingerprint(root)
+	if fp != sha256.Sum256(a.Root().Raw) || FormatFingerprint(fp) != a.RootFingerprint() {
+		t.Fatal("empreinte de la racine différente de celle de la console")
+	}
+	if _, err := New("127.0.0.1", Trust{Root: root, Pin: &fp}, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	other := fp
+	other[3] ^= 1
+	var pe *PinError
+	if _, err := New("127.0.0.1", Trust{Root: root, Pin: &other}, time.Second); !errors.As(err, &pe) || pe.Got != fp {
+		t.Fatalf("racine et empreinte discordantes acceptées : %v", err)
+	}
+	// Un intermédiaire ou une feuille ne sont pas des racines.
+	inter := a.Intermediate("services")
+	if _, err := New("127.0.0.1", Trust{Root: inter}, time.Second); err == nil {
+		t.Fatal("intermédiaire accepté comme racine")
+	}
+	for _, bad := range []string{"", "pas du PEM", string(a.RootPEM()) + string(a.RootPEM())} {
+		if _, err := ParseRoot([]byte(bad)); err == nil {
+			t.Errorf("%.20q accepté", bad)
+		}
+	}
+}
+
+func exchangeMux(t *testing.T) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v0/session", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Content-Type") != "application/json" {
+			t.Errorf("Content-Type %q", r.Header.Get("Content-Type"))
+		}
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"token":"jeton","expires_at":"2026-12-24T10:15:00Z","second_factor":"totp"}`))
+	})
+	mux.HandleFunc("GET /v0/whoami", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer jeton" {
+			w.Header().Set("Retry-After", "42")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":"too_many_attempts","message":"Trop d'essais."}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"user":"alice","second_factor":"totp","expires_at":"2026-12-24T10:15:00Z"}`))
+	})
+	mux.HandleFunc("GET /v0/status", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://198.51.100.1/v0/status", http.StatusTemporaryRedirect)
+	})
+	return mux
+}
+
+// Empreinte seule (racine tirée de la chaîne) ou racine fournie : même échange.
+func TestVerifiedExchange(t *testing.T) {
+	srv := serve(t, exchangeMux(t), 0, true)
+	for name, trust := range map[string]Trust{
+		"empreinte":      pinOnly(srv),
+		"racine fournie": {Root: srv.root},
+		"nom imposé":     {Pin: &srv.pin, Server: "localhost"},
+	} {
+		c, err := New(srv.addr, trust, 5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := context.Background()
+		s, err := c.Login(ctx, "alice", "bonne", "123456")
+		if err != nil || s.Token != "jeton" || s.SecondFactor != "totp" || s.ExpiresAt.IsZero() {
+			t.Fatalf("%s : %+v %v", name, s, err)
+		}
+		if !c.root.Equal(srv.root) {
+			t.Fatalf("%s : racine retenue différente", name)
+		}
+		w, raw, err := c.Whoami(ctx, s.Token)
+		if err != nil || w.User != "alice" || len(raw) == 0 {
+			t.Fatalf("%s : %+v %v", name, w, err)
+		}
+		var ae *Error
+		if _, _, err := c.Whoami(ctx, "autre"); !errors.As(err, &ae) || ae.Status != 429 ||
+			ae.Kind != "too_many_attempts" || ae.RetryAfter != 42*time.Second {
+			t.Fatalf("%s : %v", name, err)
+		}
+		// Aucune redirection suivie : le jeton ne part que vers l'API vérifiée.
+		if _, _, err := c.Status(ctx, s.Token); !errors.As(err, &ae) || ae.Status != http.StatusTemporaryRedirect {
+			t.Fatalf("%s : %v", name, err)
+		}
+	}
+}
+
+func counting(hits *atomic.Int32) http.Handler {
+	return http.HandlerFunc(func(http.ResponseWriter, *http.Request) { hits.Add(1) })
+}
+
+func TestPinMismatch(t *testing.T) {
+	var hits atomic.Int32
+	srv := serve(t, counting(&hits), 0, true)
+	other := srv.pin
+	other[0] ^= 1
+	c, _ := New(srv.addr, Trust{Pin: &other}, 5*time.Second)
+	_, err := c.Login(context.Background(), "alice", "bonne", "123456")
+	var pe *PinError
+	if !errors.Is(err, ErrPin) || !errors.As(err, &pe) || !pe.Presented || pe.Got != srv.pin {
+		t.Fatalf("%v", err)
+	}
+	if hits.Load() != 0 {
+		t.Fatal("requête envoyée malgré l'empreinte inattendue")
+	}
+}
+
+// Serveur qui ne présente pas sa racine : l'empreinte seule ne suffit pas, la
+// racine fournie, si.
+func TestRootNotPresented(t *testing.T) {
+	var hits atomic.Int32
+	srv := serve(t, counting(&hits), 0, false)
+	c, _ := New(srv.addr, pinOnly(srv), 5*time.Second)
+	_, _, err := c.Status(context.Background(), "jeton")
+	var pe *PinError
+	if !errors.As(err, &pe) || pe.Presented || hits.Load() != 0 {
+		t.Fatalf("%v", err)
+	}
+	c, _ = New(srv.addr, Trust{Root: srv.root}, 5*time.Second)
+	if _, _, err := c.Status(context.Background(), "jeton"); err == nil || hits.Load() != 1 {
+		t.Fatalf("racine fournie : %v, %d requêtes", err, hits.Load())
+	}
+}
+
+// Une autre autorité, même présentée entière, n'est pas celle épinglée ; la racine
+// fournie ne valide pas non plus le certificat d'une autre autorité.
+func TestOtherAuthority(t *testing.T) {
+	var hits atomic.Int32
+	srv := serve(t, counting(&hits), 0, true)
+	mine := authority(t, "127.0.0.1")
+	fp := RootFingerprint(mine.Root())
+	for _, trust := range []Trust{{Pin: &fp}, {Root: mine.Root()}} {
+		c, _ := New(srv.addr, trust, 5*time.Second)
+		if _, err := c.Login(context.Background(), "alice", "bonne", "123456"); err == nil {
+			t.Fatal("certificat d'une autre autorité accepté")
+		}
+	}
+	if hits.Load() != 0 {
+		t.Fatal("requête envoyée à une autre autorité")
+	}
+}
+
+// Le nom vérifié doit figurer dans le certificat : bonne racine, mauvais nom, refus.
+func TestHostnameChecked(t *testing.T) {
+	var hits atomic.Int32
+	srv := serve(t, counting(&hits), 0, true)
+	for _, trust := range []Trust{
+		{Pin: &srv.pin, Server: "autre.example"},
+		{Root: srv.root, Server: "192.0.2.1"},
+	} {
+		c, _ := New(srv.addr, trust, 5*time.Second)
+		_, _, err := c.Status(context.Background(), "jeton")
+		var he x509.HostnameError
+		if !errors.As(err, &he) {
+			t.Fatalf("%s : %v", trust.Server, err)
+		}
+	}
+	if hits.Load() != 0 {
+		t.Fatal("requête envoyée malgré un nom absent du certificat")
+	}
+}
+
+func TestTLS12Refused(t *testing.T) {
+	var hits atomic.Int32
+	srv := serve(t, counting(&hits), tls.VersionTLS12, true)
+	for _, trust := range []Trust{pinOnly(srv), {Root: srv.root}} {
+		c, _ := New(srv.addr, trust, 5*time.Second)
+		if _, _, err := c.Status(context.Background(), "jeton"); err == nil {
+			t.Fatal("serveur limité à TLS 1.2 accepté")
+		}
+	}
+	if hits.Load() != 0 {
+		t.Fatal("requête envoyée en TLS 1.2")
+	}
+}
+
+func TestPlainTextRefused(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.NotFoundHandler(), ReadHeaderTimeout: time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+	c, _ := New(ln.Addr().String(), Trust{Pin: &[sha256.Size]byte{}}, 5*time.Second)
+	if _, _, err := c.Status(context.Background(), "jeton"); err == nil {
+		t.Fatal("serveur en clair accepté")
+	}
+}

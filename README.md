@@ -17,7 +17,7 @@ Le démon tourne sans privilège et refuse de démarrer en root. Il n'écoute qu
   - échange de clés X25519MLKEM768, P-384, P-256.
 
   Les suites sont imposées par le module **FIPS 140-3** de Go, inscrit dans le binaire (`godebug fips140=on` dans `go.mod`). Le démon refuse de démarrer si on le désactive au lancement.
-- **Certificat** : émis par la mini-PKI de l'appliance (intermédiaire « services », 90 jours, renouvelé à chaud au dernier tiers de sa vie, voir plus bas). L'API sert la chaîne complète (feuille et intermédiaire). Elle journalise à la console l'**empreinte SHA-256 de la racine**, que la CLI épinglera, et écrit la racine publique dans `<data>/root.crt`.
+- **Certificat** : émis par la mini-PKI de l'appliance (intermédiaire « services », 90 jours, renouvelé à chaud au dernier tiers de sa vie, voir plus bas). L'API sert la chaîne complète : feuille, intermédiaire et racine, dont la CLI tire la racine par son empreinte (voir la CLI plus bas). Elle journalise à la console l'**empreinte SHA-256 de la racine**, que la CLI épinglera, et écrit la racine publique dans `<data>/root.crt`.
   - `-data` (défaut `/var/db/cloison/api`, 0700) : cache scellé (`seal/`), clé du facteur KEK locale (`seal-local/kek`, ou `-local-kek`) et racine publique (ou `-root-cert`). Les anciennes options `-cert` et `-key` sont obsolètes : le répertoire de `-cert` sert de `-data` si `-data` est absent, et la clé provisoire en clair désignée par `-key` est supprimée.
   - `-hosts` : noms, adresses et plages de l'appliance. Ils forment les contraintes de noms de l'intermédiaire « services » (avec `cloison.internal`) et les noms du certificat de l'API (`api.cloison.internal` si vide). S'ils changent, l'intermédiaire est recertifié et le certificat réémis.
   - **Flavor** : la KEK locale n'est admise qu'en Flex. Un binaire compilé avec l'étiquette `locked`, ou un `os-release` en `VARIANT=Locked`, refuse de démarrer tant que les autres facteurs ne sont pas câblés.
@@ -52,6 +52,39 @@ Seule voie réseau vers l'API (ADR-0025 § 5). Il ne déchiffre rien, ne garde a
 - **Sources** : une origine hors des plages est coupée immédiatement (RST), avant tout contact avec l'API. Les refus sont comptés par motif et journalisés une fois par minute, pour ne pas inonder le journal.
 - **Limites** : 256 connexions simultanées (4096 au plus), 32 par origine, 2 min d'inactivité mesurée sur les deux sens (10 min au plus), 15 min de durée de vie (1 h au plus).
 - **Transmission** : en-tête PROXY v2 (adresse du client), puis copie des octets dans les deux sens, avec demi-fermeture.
+
+## cloison : CLI minimale (#21)
+
+La CLI tourne sur le poste de l'administrateur (Linux, FreeBSD, macOS, Windows) et joint l'API par le relais de `mgmt`. Lecture seule : aucune commande de configuration. Décisions : [ADR-0018](https://github.com/Cloison-OS/docs/blob/main/docs/decisions/ADR-0018-authentication.md), révisions du 2026-12-24 et du 2026-12-26 ; [ADR-0026](https://github.com/Cloison-OS/docs/blob/main/docs/decisions/ADR-0026-secret-generation-mini-pki.md), révision du 2026-12-25, point 7.
+
+```
+export CLOISON_API=10.0.3.15
+cloison -fingerprint AA:BB:… login   # premier contact : la racine est enregistrée
+cloison whoami                       # ensuite, la racine enregistrée suffit
+cloison status
+cloison logout                       # révoque le jeton côté API, puis supprime son fichier
+cloison forget-root                  # oublie la racine enregistrée (et la session locale)
+```
+
+- **Racine épinglée** : le TLS se termine dans l'API. L'administrateur donne l'empreinte SHA-256 de la **racine** de l'appliance, affichée à la console par `cloison-apid` (`-fingerprint` ou `CLOISON_FINGERPRINT`), ou la racine elle-même (`-ca` ou `CLOISON_CA` : le fichier `<data>/root.crt` de l'appliance, ou celui d'un profil). Le certificat de l'API est ensuite vérifié par la vérification standard de TLS de Go : chaîne jusqu'à cette racine seule (pas les racines du système) et **nom d'hôte**. Sans ancre, la CLI ne tente aucune connexion. Il n'y a pas de confiance au premier usage : la première ancre vient toujours de l'administrateur.
+  - **Racine enregistrée** : après la première connexion vérifiée, la CLI enregistre la racine dans le répertoire des sessions (`root-<clé>.pem`, mêmes droits et mêmes refus que les sessions). La clé est un SHA-256 de l'adresse et du nom vérifié. Les commandes suivantes s'en servent seule (`RootCAs`), en une poignée de main, sans `-fingerprint`. Si `-fingerprint` ou `-ca` est donné et diffère de la racine enregistrée, la CLI refuse et ne remplace rien. `cloison forget-root` oublie la racine, et la session locale qui lui est liée ; on reprend ensuite avec `-fingerprint` ou `-ca`. `logout` garde la racine.
+  - **Obtention de la racine avec l'empreinte seule** : `cloison-apid` sert sa chaîne complète, racine comprise (feuille, intermédiaire « services », racine ; la RFC 8446 § 4.4.2 l'admet). Au premier contact, la CLI ouvre d'abord une poignée de main vérifiée contre un ensemble de racines vide : elle échoue toujours, avant toute donnée applicative, et `crypto/tls` rend la chaîne présentée. La CLI n'en retient qu'une autorité auto-signée dont l'empreinte est celle saisie, puis rouvre une connexion vérifiée normalement. Aucun contournement de la vérification (`InsecureSkipVerify`) n'existe dans le code.
+  - **Nom vérifié** : l'hôte de `-api` par défaut. Si l'API est jointe par une adresse que son certificat ne porte pas (par défaut il ne porte que `api.cloison.internal`, ou les noms de `-hosts`), `-server-name` (ou `CLOISON_SERVER_NAME`) indique le nom à vérifier.
+  - Si les empreintes diffèrent, ou si le certificat n'est pas émis par la racine, ou ne porte pas le nom, rien n'est envoyé.
+- **TLS** : profil de l'ADR-0009, comme l'API (TLS 1.3 seul, module FIPS 140-3 de Go). Aucun mandataire, aucune redirection suivie.
+- **Saisie** : compte (`-user`, `CLOISON_USER`, ou demandé), phrase de passe, puis code TOTP ou code de secours, sans écho, **sur un terminal seulement**. La lecture hors terminal (`-stdin`) n'est compilée que dans les binaires de test (étiquette `e2e`) ; `cloison version` la signale alors.
+- **Session dans un fichier** : `cloison login` range le jeton (15 min par défaut) dans un fichier propre à l'utilisateur. `whoami` et `status` le réutilisent ; ils ne redemandent les identifiants que si le jeton manque, a expiré ou est refusé par l'API. Chaque commande rend la main : pas d'invite gardée, comme les outils équivalents.
+  - **Contenu** : le jeton et son expiration, rien d'autre. Jamais de phrase de passe ni de code.
+  - **Emplacement** : un fichier par API, `session-<clé>.json`. La clé est un SHA-256 de l'empreinte de la racine, de l'adresse et du nom vérifié : les nœuds d'un cluster partagent la racine mais pas leurs sessions, et un jeton n'est rendu qu'à l'API qui l'a émis.
+
+    | Système | Répertoire |
+    |---|---|
+    | Linux, FreeBSD | `$XDG_CONFIG_HOME/cloison/`, à défaut `~/.config/cloison/` |
+    | macOS | `~/Library/Application Support/cloison/` |
+    | Windows | `%LocalAppData%\cloison\` (profil local, pas le profil itinérant) |
+  - **Droits** : fichier en 0600, répertoire en 0700, écriture atomique. La CLI refuse de lire comme d'écrire si le fichier ou son répertoire est accessible à d'autres, n'appartient pas à l'utilisateur ou est un lien symbolique ; elle ne corrige rien d'elle-même. Sous Windows, la protection est celle des ACL du profil ; elle n'est pas contrôlée.
+  - **`logout`** : révoque le jeton côté API, puis supprime le fichier. Si l'API est injoignable, le fichier est supprimé quand même et la CLI le dit : le jeton expire alors de lui-même.
+- **Sorties** : invites et messages sur la sortie d'erreur ; `-json` rend la réponse brute de l'API sur la sortie standard. Le jeton n'est jamais affiché.
 
 ## tunnelrules : règles de pare-feu automatiques par tunnel (ADR-0034)
 
@@ -127,7 +160,8 @@ ECDSA P-384 et SHA-384 seulement. Clés et état dans le cache scellé (`pki.sta
   - dépendances limitées à `golang.org/x`, vérifiées et vendorisées (`go mod vendor` sans écart) ;
   - `go vet` pour Linux et FreeBSD, flavor Locked comprise ;
   - `go test -race`, puis les tests avec l'étiquette `locked` ;
-  - compilation statique pour FreeBSD.
+  - compilation statique pour FreeBSD ;
+  - compilation de la CLI pour Linux, FreeBSD, macOS et Windows.
 - Bout en bout ([test/e2e](test/e2e/e2e_test.go)) : en root sur un FreeBSD de test (builder du banc), jamais sur l'appliance. Le test utilise le vrai `cloison-authd`, PAM, `pam_cloison_totp` et de vrais comptes, puis supprime tout :
 
   ```
@@ -152,7 +186,6 @@ ECDSA P-384 et SHA-384 seulement. Clés et état dans le cache scellé (`pki.sta
 
 ## Reste à faire pour la mini-PKI (#37)
 
-- **CLI** (#34) : épingler l'empreinte de la racine et vérifier chaîne et nom d'hôte (ADR-0018, révision du 2026-12-24).
 - **Image** (dépôt build) : passer `-data` au lieu de `-cert` et `-key` dans le script rc, et dédier un dataset à la clé locale.
 - **Déverrouillage** : facteur opérateur au démarrage (API, console), mode dégradé servi par l'intermédiaire « déverrouillage », TPM, pair, Transit ; rotation de la KEK à chaque version de l'OS et après restauration.
 - **Émissions par l'API** (Certificates Administrators), publication de la CRL pour charon, rotation de clé des intermédiaires, racine signée par une PKI d'entreprise (A23 § 8).

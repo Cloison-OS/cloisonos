@@ -49,8 +49,9 @@ func TestCertSource(t *testing.T) {
 		t.Fatal("PKI non créée")
 	}
 	c, _ := cs.getCertificate(nil)
-	if len(c.Certificate) != 2 {
-		t.Fatalf("chaîne de %d certificats", len(c.Certificate))
+	// Feuille, intermédiaire, racine : la CLI tire la racine de la chaîne.
+	if len(c.Certificate) != 3 || !bytes.Equal(c.Certificate[2], cs.ca.Root().Raw) {
+		t.Fatalf("chaîne de %d certificats, racine en dernier attendue", len(c.Certificate))
 	}
 	roots, inters := x509.NewCertPool(), x509.NewCertPool()
 	roots.AddCert(cs.ca.Root())

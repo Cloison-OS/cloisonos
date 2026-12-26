@@ -1,0 +1,687 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+// Package cli porte la CLI cloison minimale (squelette v0, cloisonos#21) :
+// login, whoami, status, logout. Lecture seule, aucune commande de configuration.
+//
+// Session (ADR-0018, révision du 2026-12-24) : « cloison login » ouvre la session
+// et range son jeton dans un fichier propre à l'utilisateur (paquet tokenstore) ;
+// « whoami » et « status » le réutilisent, et ne redemandent les identifiants que
+// s'il manque, a expiré ou est refusé ; « logout » révoque le jeton côté API puis
+// supprime le fichier. Chaque commande rend la main, comme le font les outils
+// équivalents : pas d'invite gardée.
+//
+// Confiance (ADR-0026, révision du 2026-12-25, point 7) : l'empreinte SHA-256 de
+// la racine de l'appliance, lue à la console (-fingerprint), ou la racine
+// elle-même (-ca, fichier root.crt ou profil) ; le certificat de l'API est
+// vérifié par la vérification standard de TLS, nom d'hôte compris.
+//
+// Les identifiants ne se lisent que sur un terminal, sans écho. La lecture hors
+// terminal (-stdin) n'existe que dans les binaires de test (étiquette e2e).
+package cli
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/Cloison-OS/cloisonos/internal/apiclient"
+	"github.com/Cloison-OS/cloisonos/internal/tokenstore"
+)
+
+// Codes de sortie.
+const (
+	ExitOK        = 0
+	ExitFailure   = 1
+	ExitUsage     = 2
+	ExitInterrupt = 130
+)
+
+// maxLine borne une ligne saisie (la phrase de passe est bornée à 256 par l'API).
+const maxLine = 1024
+
+// Env regroupe ce que la CLI reçoit du système ; les tests le remplacent.
+type Env struct {
+	Args    []string // sans le nom du programme
+	Getenv  func(string) string
+	Stdin   io.Reader
+	Stdout  io.Writer
+	Stderr  io.Writer // invites et messages : la sortie standard reste exploitable
+	Version string
+	// NoEcho coupe l'écho du terminal d'entrée et renvoie la fonction qui le
+	// rétablit ; nil si l'entrée n'est pas un terminal.
+	NoEcho func() (restore func(), err error)
+	// Signals reçoit les demandes d'arrêt (SIGINT, SIGTERM, SIGHUP).
+	Signals <-chan os.Signal
+	Now     func() time.Time
+	// TokenDir : répertoire des sessions ; vide, celui de l'utilisateur
+	// (tokenstore.DefaultDir).
+	TokenDir string
+}
+
+const usage = `Usage : cloison [options] <commande>
+
+Commandes :
+  login     ouvre une session (compte, phrase de passe, TOTP ou code de secours)
+  whoami    compte, second facteur et expiration de la session
+  status    état de l'appliance, en lecture seule
+  logout    révoque la session et supprime son jeton
+  forget-root
+            oublie la racine enregistrée pour cette API (et sa session locale)
+  version   version de la CLI
+
+Le jeton de session (15 min par défaut) est gardé dans un fichier propre à
+l'utilisateur, en 0600 ; ni phrase de passe ni code n'y sont écrits.
+
+Confiance : au premier contact, l'empreinte SHA-256 de la racine de
+l'appliance, affichée à sa console (-fingerprint), ou la racine elle-même
+(-ca root.crt). Le certificat de l'API est vérifié jusqu'à cette racine, nom
+d'hôte compris ; la racine est alors enregistrée pour cette adresse et ce nom,
+et sert seule aux commandes suivantes. Une autre racine est refusée : pour la
+remplacer, « cloison forget-root », puis -fingerprint ou -ca.
+
+Options :
+`
+
+var errInterrupted = errors.New("interrompu")
+
+type lineResult struct {
+	s   string
+	err error
+}
+
+type app struct {
+	Env
+	client  *apiclient.Client
+	store   tokenstore.Store
+	key     [sha256.Size]byte // racine, adresse et nom de l'API : une session par API
+	rootKey [sha256.Size]byte // adresse et nom de l'API : sa racine enregistrée
+	user    string
+	json    bool
+	stdin   bool
+	timeout time.Duration
+
+	req chan struct{}
+	res chan lineResult
+}
+
+// Run exécute la CLI et renvoie son code de sortie.
+func Run(e Env) int {
+	if e.Now == nil {
+		e.Now = time.Now
+	}
+	if e.Getenv == nil {
+		e.Getenv = func(string) string { return "" }
+	}
+	a := &app{Env: e, req: make(chan struct{}), res: make(chan lineResult)}
+
+	fs := flag.NewFlagSet("cloison", flag.ContinueOnError)
+	fs.SetOutput(e.Stderr)
+	fs.Usage = func() { fmt.Fprint(e.Stderr, usage); fs.PrintDefaults() }
+	var (
+		api     = fs.String("api", e.Getenv("CLOISON_API"), "adresse de l'API, « hôte » ou « hôte:port » (ou CLOISON_API)")
+		pin     = fs.String("fingerprint", e.Getenv("CLOISON_FINGERPRINT"), "empreinte SHA-256 de la racine de l'appliance, lue sur la console (ou CLOISON_FINGERPRINT)")
+		caFile  = fs.String("ca", e.Getenv("CLOISON_CA"), "racine de l'appliance en PEM (root.crt, profil), au lieu de -fingerprint ou avec lui (ou CLOISON_CA)")
+		server  = fs.String("server-name", e.Getenv("CLOISON_SERVER_NAME"), "nom vérifié dans le certificat de l'API, si -api n'en est pas un (ou CLOISON_SERVER_NAME)")
+		user    = fs.String("user", e.Getenv("CLOISON_USER"), "compte local (ou CLOISON_USER ; demandé sinon)")
+		asJSON  = fs.Bool("json", false, "réponses de whoami et status en JSON")
+		timeout = fs.Duration("timeout", 30*time.Second, "délai d'une requête")
+	)
+	if stdinCompiled {
+		fs.BoolVar(&a.stdin, "stdin", false, "binaire de test : lit phrase de passe et code sur l'entrée standard hors terminal")
+	}
+	if err := fs.Parse(e.Args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return ExitOK
+		}
+		return ExitUsage
+	}
+	a.json, a.timeout, a.user = *asJSON, *timeout, *user
+	if fs.NArg() != 1 {
+		fs.Usage()
+		return ExitUsage
+	}
+	cmd := fs.Arg(0)
+	switch cmd {
+	case "version":
+		fmt.Fprintln(e.Stdout, "cloison", e.Version+buildNote)
+		return ExitOK
+	case "help":
+		fs.Usage()
+		return ExitOK
+	case "login", "whoami", "status", "logout", "forget-root":
+	default:
+		fmt.Fprintf(e.Stderr, "cloison : commande inconnue : %s\n\n", clean(cmd))
+		fs.Usage()
+		return ExitUsage
+	}
+
+	if *api == "" {
+		fmt.Fprintln(e.Stderr, "cloison : -api est obligatoire (ou CLOISON_API).")
+		return ExitUsage
+	}
+	if *timeout <= 0 || *timeout > 5*time.Minute {
+		fmt.Fprintln(e.Stderr, "cloison : -timeout hors de ]0, 5 min]")
+		return ExitUsage
+	}
+	ep, err := apiclient.ParseEndpoint(*api, *server)
+	if err != nil {
+		fmt.Fprintln(e.Stderr, "cloison :", err)
+		return ExitUsage
+	}
+	trust := apiclient.Trust{Server: *server}
+	if *pin != "" {
+		fp, err := apiclient.ParseFingerprint(*pin)
+		if err != nil {
+			fmt.Fprintln(e.Stderr, "cloison :", err)
+			return ExitUsage
+		}
+		trust.Pin = &fp
+	}
+	if *caFile != "" {
+		if trust.Root, err = readRoot(*caFile); err != nil {
+			fmt.Fprintln(e.Stderr, "cloison :", clean(err.Error()))
+			return ExitUsage
+		}
+	}
+	a.store.Dir = e.TokenDir
+	if a.store.Dir == "" {
+		if a.store.Dir, err = tokenstore.DefaultDir(); err != nil {
+			fmt.Fprintln(e.Stderr, "cloison : répertoire des sessions introuvable :", err)
+			return ExitFailure
+		}
+	}
+	a.rootKey = rootKey(ep)
+	stored, err := a.storedRoot()
+	if cmd == "forget-root" {
+		return a.cmdForgetRoot(ep, stored, err)
+	}
+	if err != nil {
+		return a.fail(err)
+	}
+	switch {
+	case stored != nil:
+		// La racine enregistrée fait foi ; une ancre donnée doit lui être identique.
+		fp := apiclient.RootFingerprint(stored)
+		if (trust.Root != nil && !trust.Root.Equal(stored)) || (trust.Pin != nil && *trust.Pin != fp) {
+			fmt.Fprintf(e.Stderr, "cloison : la racine donnée diffère de celle enregistrée pour %s (nom vérifié : %s).\n"+
+				"  Enregistrée : %s\n"+
+				"  Rien n'est remplacé. Si l'appliance a vraiment changé de racine (vérifiez à sa console),\n"+
+				"  lancez « cloison forget-root », puis reprenez avec -fingerprint ou -ca.\n",
+				clean(ep.Base), clean(ep.Server), apiclient.FormatFingerprint(fp))
+			return ExitFailure
+		}
+		trust.Root, trust.Pin = stored, nil
+	case trust.Pin == nil && trust.Root == nil:
+		fmt.Fprintln(e.Stderr, "cloison : aucune racine enregistrée pour cette API : -fingerprint (ou -ca) est obligatoire\n"+
+			"au premier contact (ou CLOISON_FINGERPRINT, CLOISON_CA). L'empreinte de la racine de l'appliance\n"+
+			"se lit sur sa console ; sans elle, aucune connexion n'est tentée.")
+		return ExitUsage
+	}
+	if a.client, err = apiclient.New(*api, trust, *timeout); err != nil {
+		fmt.Fprintln(e.Stderr, "cloison :", describe(err))
+		return ExitUsage
+	}
+	a.key = sessionKey(a.client)
+
+	go a.reader()
+	var code int
+	switch cmd {
+	case "login":
+		code = a.cmdLogin()
+	case "logout":
+		code = a.cmdLogout()
+	default:
+		code = a.cmdRead(cmd)
+	}
+	if stored == nil && a.client.Verified() {
+		a.saveRoot()
+	}
+	return code
+}
+
+// rootKey nomme le fichier de la racine enregistrée : adresse et nom vérifié.
+func rootKey(ep apiclient.Endpoint) [sha256.Size]byte {
+	return sha256.Sum256([]byte("cloison/root/v1\x00" + ep.Base + "\x00" + ep.Server))
+}
+
+// errBadRoot : fichier de racine enregistrée illisible comme racine.
+var errBadRoot = errors.New("racine enregistrée illisible")
+
+// storedRoot renvoie la racine enregistrée pour cette API, ou nil. Un fichier
+// présent mais illisible comme racine est refusé, pas remplacé.
+func (a *app) storedRoot() (*x509.Certificate, error) {
+	raw, ok, err := a.store.LoadRoot(a.rootKey)
+	if !ok || err != nil {
+		return nil, err
+	}
+	c, err := apiclient.ParseRoot(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%w (%s) : %v ; « cloison forget-root » l'oublie", errBadRoot, a.store.RootPath(a.rootKey), err)
+	}
+	return c, nil
+}
+
+// saveRoot enregistre la racine après une première connexion vérifiée.
+func (a *app) saveRoot() {
+	root := a.client.Root()
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: root.Raw})
+	if err := a.store.SaveRoot(a.rootKey, pemBytes); err != nil {
+		fmt.Fprintln(a.Stderr, "cloison : racine non enregistrée :", describe(err))
+		return
+	}
+	fmt.Fprintf(a.Stderr, "Racine de l'appliance enregistrée pour %s (empreinte %s) : -fingerprint n'est plus nécessaire.\n",
+		clean(a.client.Server()), apiclient.FormatFingerprint(apiclient.RootFingerprint(root)))
+}
+
+// cmdForgetRoot oublie la racine enregistrée, et la session locale qui lui est
+// liée (son jeton n'est pas révoqué : il expire de lui-même).
+func (a *app) cmdForgetRoot(ep apiclient.Endpoint, stored *x509.Certificate, err error) int {
+	switch {
+	case errors.Is(err, errBadRoot):
+		// Illisible : pas d'empreinte, donc pas de session à retrouver.
+		if err := a.store.DeleteRoot(a.rootKey); err != nil {
+			return a.fail(err)
+		}
+		fmt.Fprintf(a.Stderr, "Racine enregistrée illisible oubliée pour %s (nom vérifié : %s).\n", clean(ep.Base), clean(ep.Server))
+		return ExitOK
+	case err != nil:
+		return a.fail(err) // droits trop larges : rien n'est touché
+	case stored == nil:
+		fmt.Fprintln(a.Stderr, "Aucune racine enregistrée pour cette API.")
+		return ExitOK
+	}
+	fp := apiclient.RootFingerprint(stored)
+	c, err := apiclient.New(ep.Addr, apiclient.Trust{Root: stored, Server: ep.Server}, a.timeout)
+	if err != nil {
+		return a.fail(err)
+	}
+	if err := a.store.Delete(sessionKey(c)); err != nil {
+		return a.fail(err)
+	}
+	if err := a.store.DeleteRoot(a.rootKey); err != nil {
+		return a.fail(err)
+	}
+	fmt.Fprintf(a.Stderr, "Racine oubliée pour %s (nom vérifié : %s, empreinte %s), avec la session locale éventuelle.\n",
+		clean(ep.Base), clean(ep.Server), apiclient.FormatFingerprint(fp))
+	return ExitOK
+}
+
+// readRoot lit la racine fournie par l'administrateur (-ca).
+func readRoot(path string) (*x509.Certificate, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("racine : %w", err)
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, maxRoot+1))
+	if err != nil {
+		return nil, fmt.Errorf("racine : %w", err)
+	}
+	if len(b) > maxRoot {
+		return nil, fmt.Errorf("racine : %s trop long", path)
+	}
+	return apiclient.ParseRoot(b)
+}
+
+// maxRoot borne le fichier de la racine.
+const maxRoot = 64 << 10
+
+// sessionKey nomme le fichier de session : racine, adresse et nom vérifié. Dans
+// un cluster, les nœuds partagent la racine mais pas leurs sessions ; un jeton
+// n'est ainsi rendu qu'à l'API qui l'a émis.
+func sessionKey(c *apiclient.Client) [sha256.Size]byte {
+	pin := c.Pin()
+	h := sha256.New()
+	h.Write([]byte("cloison/session/v1\x00"))
+	h.Write(pin[:])
+	h.Write([]byte("\x00" + c.Base() + "\x00" + c.Server()))
+	var k [sha256.Size]byte
+	h.Sum(k[:0])
+	return k
+}
+
+// reader lit l'entrée ligne par ligne, octet par octet (rien n'est lu au-delà de
+// la ligne demandée), à la demande de line.
+func (a *app) reader() {
+	buf := make([]byte, 0, 128)
+	one := make([]byte, 1)
+	for range a.req {
+		buf = buf[:0]
+		var err error
+		for {
+			var n int
+			n, err = a.Stdin.Read(one)
+			if n == 1 {
+				if one[0] == '\n' {
+					err = nil
+					break
+				}
+				if len(buf) >= maxLine {
+					err = errors.New("ligne trop longue")
+					break
+				}
+				buf = append(buf, one[0])
+			}
+			if err != nil {
+				if err == io.EOF && len(buf) > 0 {
+					err = nil
+				}
+				break
+			}
+		}
+		s := strings.TrimSuffix(string(buf), "\r")
+		clear(buf)
+		a.res <- lineResult{s, err}
+	}
+}
+
+// line affiche l'invite et lit une ligne ; secret coupe l'écho du terminal. Une
+// demande d'arrêt interrompt l'attente, écho rétabli.
+func (a *app) line(prompt string, secret bool) (string, error) {
+	fmt.Fprint(a.Stderr, prompt)
+	restore := func() {}
+	if secret && a.NoEcho != nil {
+		r, err := a.NoEcho()
+		if err != nil {
+			return "", fmt.Errorf("écho du terminal : %w", err)
+		}
+		// L'écho coupé, le retour à la ligne saisi n'est pas affiché.
+		restore = func() { r(); fmt.Fprintln(a.Stderr) }
+	}
+	defer restore()
+	a.req <- struct{}{}
+	select {
+	case r := <-a.res:
+		return r.s, r.err
+	case <-a.Signals:
+		return "", errInterrupted
+	}
+}
+
+func (a *app) ctx() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.Background(), a.timeout)
+}
+
+// stored renvoie la session gardée pour cette appliance, si elle vaut encore.
+func (a *app) stored() (tokenstore.Session, bool, error) {
+	return a.store.Load(a.key, a.Now())
+}
+
+// authenticate demande les identifiants, ouvre une session et range son jeton.
+func (a *app) authenticate() (tokenstore.Session, error) {
+	var none tokenstore.Session
+	if a.NoEcho == nil && !a.stdin {
+		return none, errors.New("l'entrée n'est pas un terminal : les identifiants ne se saisissent que sur un terminal, sans écho.")
+	}
+	user, err := a.user, error(nil)
+	if user == "" {
+		if user, err = a.line("Compte : ", false); err != nil {
+			return none, err
+		}
+	}
+	pass, err := a.line("Phrase de passe : ", true)
+	if err != nil {
+		return none, err
+	}
+	code, err := a.line("Code TOTP ou code de secours : ", true)
+	if err != nil {
+		return none, err
+	}
+	if user == "" || pass == "" || code == "" {
+		return none, errors.New("compte, phrase de passe et code sont tous requis.")
+	}
+	ctx, cancel := a.ctx()
+	sess, err := a.client.Login(ctx, user, pass, strings.TrimSpace(code))
+	cancel()
+	if err != nil {
+		return none, err
+	}
+	kept := tokenstore.Session{Token: sess.Token, ExpiresAt: sess.ExpiresAt}
+	if err := a.store.Save(a.key, kept); err != nil {
+		// Jeton impossible à garder : il est révoqué plutôt que laissé sans maître.
+		a.revoke(sess.Token)
+		return none, err
+	}
+	factor := "TOTP"
+	if sess.SecondFactor == "recovery" {
+		factor = "code de secours"
+	}
+	fmt.Fprintf(a.Stderr, "Session ouverte pour %s jusqu'à %s (%s). Second facteur : %s.\n",
+		clean(user), sess.ExpiresAt.Local().Format("15:04:05"), remaining(sess.ExpiresAt.Sub(a.Now())), factor)
+	if sess.RecoveryCodesLeft != nil {
+		fmt.Fprintf(a.Stderr, "Code de secours consommé : il en reste %d.\n", *sess.RecoveryCodesLeft)
+	}
+	return kept, nil
+}
+
+// revoke ferme une session côté API ; un jeton déjà refusé est déjà révoqué.
+func (a *app) revoke(token string) error {
+	ctx, cancel := a.ctx()
+	defer cancel()
+	err := a.client.Logout(ctx, token)
+	if refusedToken(err) {
+		return nil
+	}
+	return err
+}
+
+func refusedToken(err error) bool {
+	var ae *apiclient.Error
+	return errors.As(err, &ae) && ae.Status == 401
+}
+
+func (a *app) cmdLogin() int {
+	// Contrôle du stockage avant toute saisie ; une session encore valide est
+	// révoquée, pour ne pas laisser un jeton sans fichier.
+	old, ok, err := a.stored()
+	if err != nil {
+		return a.fail(err)
+	}
+	if _, err := a.authenticate(); err != nil {
+		return a.fail(err)
+	}
+	if ok {
+		_ = a.revoke(old.Token)
+	}
+	return ExitOK
+}
+
+// cmdRead : whoami ou status, avec la session gardée ; les identifiants ne sont
+// demandés que si elle manque, a expiré ou est refusée par l'API.
+func (a *app) cmdRead(cmd string) int {
+	sess, ok, err := a.stored()
+	if err != nil {
+		return a.fail(err)
+	}
+	if ok {
+		if err = a.exec(cmd, sess.Token); err == nil {
+			return ExitOK
+		}
+		if !refusedToken(err) {
+			return a.fail(err)
+		}
+		_ = a.store.Delete(a.key)
+		fmt.Fprintln(a.Stderr, "Session expirée ou fermée.")
+	}
+	if a.NoEcho == nil && !a.stdin {
+		fmt.Fprintln(a.Stderr, "cloison : aucune session ouverte. Lancez « cloison login » depuis un terminal.")
+		return ExitFailure
+	}
+	if sess, err = a.authenticate(); err != nil {
+		return a.fail(err)
+	}
+	if err := a.exec(cmd, sess.Token); err != nil {
+		return a.fail(err)
+	}
+	return ExitOK
+}
+
+// cmdLogout révoque le jeton côté API, puis supprime le fichier. Le fichier est
+// supprimé même si l'API est injoignable : le jeton ne reste alors nulle part
+// sur le poste, et expire de lui-même.
+func (a *app) cmdLogout() int {
+	sess, ok, err := a.stored()
+	if err != nil {
+		return a.fail(err)
+	}
+	if !ok {
+		fmt.Fprintln(a.Stderr, "Aucune session ouverte.")
+		return ExitOK
+	}
+	rerr := a.revoke(sess.Token)
+	if err := a.store.Delete(a.key); err != nil {
+		return a.fail(err)
+	}
+	if rerr != nil {
+		fmt.Fprintf(a.Stderr, "cloison : %s\nJeton supprimé du poste, mais pas révoqué côté API : il expire à %s.\n",
+			describe(rerr), sess.ExpiresAt.Local().Format("15:04:05"))
+		return ExitFailure
+	}
+	fmt.Fprintln(a.Stderr, "Session fermée.")
+	return ExitOK
+}
+
+// fail rend compte d'une erreur.
+func (a *app) fail(err error) int {
+	if errors.Is(err, errInterrupted) {
+		fmt.Fprintln(a.Stderr)
+		return ExitInterrupt
+	}
+	fmt.Fprintln(a.Stderr, "cloison :", describe(err))
+	return ExitFailure
+}
+
+func (a *app) exec(cmd, token string) error {
+	ctx, cancel := a.ctx()
+	defer cancel()
+	switch cmd {
+	case "whoami":
+		w, raw, err := a.client.Whoami(ctx, token)
+		if err != nil {
+			return err
+		}
+		if a.json {
+			return a.raw(raw)
+		}
+		factor := "TOTP"
+		if w.SecondFactor == "recovery" {
+			factor = "code de secours"
+		}
+		fmt.Fprintf(a.Stdout, "Compte         : %s\nSecond facteur : %s\n", clean(w.User), factor)
+		if w.RecoveryCodesLeft != nil {
+			fmt.Fprintf(a.Stdout, "Codes restants : %d\n", *w.RecoveryCodesLeft)
+		}
+		fmt.Fprintf(a.Stdout, "Expiration     : %s (%s)\n", w.ExpiresAt.Local().Format("15:04:05"),
+			remaining(w.ExpiresAt.Sub(a.Now())))
+	case "status":
+		s, raw, err := a.client.Status(ctx, token)
+		if err != nil {
+			return err
+		}
+		if a.json {
+			return a.raw(raw)
+		}
+		fmt.Fprintf(a.Stdout, "Produit : %s %s (%s)\nFreeBSD : %s\nHeure   : %s, %s\nDNS     : %s (sonde : %s)\n",
+			orDash(s.Product), orDash(s.Version), orDash(s.Flavor), orDash(s.FreeBSD),
+			s.Time.UTC().Format(time.RFC3339), label(timeSync, s.TimeSync),
+			label(dnsState, s.DNS.State), orDash(s.DNS.Probe))
+	}
+	return nil
+}
+
+func (a *app) raw(b []byte) error {
+	_, err := fmt.Fprintln(a.Stdout, strings.TrimSpace(string(b)))
+	return err
+}
+
+var (
+	timeSync = map[string]string{"synchronized": "synchronisée", "unsynchronized": "non synchronisée",
+		"unknown": "synchronisation inconnue"}
+	dnsState = map[string]string{"validated": "réponse validée par DNSSEC", "unvalidated": "réponse non validée",
+		"failing": "résolveur en échec", "unreachable": "résolveur injoignable"}
+)
+
+func label(m map[string]string, v string) string {
+	if l, ok := m[v]; ok {
+		return l
+	}
+	return orDash(v)
+}
+
+func orDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return clean(s)
+}
+
+// clean neutralise les caractères de contrôle avant affichage sur le terminal.
+func clean(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < ' ' || r == 0x7f || (r >= 0x80 && r < 0xa0) {
+			return '?'
+		}
+		return r
+	}, s)
+}
+
+func remaining(d time.Duration) string {
+	if d <= 0 {
+		return "expirée"
+	}
+	if d < time.Minute {
+		return fmt.Sprintf("%d s", int(d.Seconds()))
+	}
+	return fmt.Sprintf("%d min", int(d.Round(time.Minute).Minutes()))
+}
+
+// describe traduit une erreur pour l'utilisateur.
+func describe(err error) string {
+	var pe *apiclient.PinError
+	var ae *apiclient.Error
+	var ve *tls.CertificateVerificationError
+	var he x509.HostnameError
+	var ue *url.Error
+	switch {
+	case errors.Is(err, tokenstore.ErrUnsafe):
+		return clean(err.Error()) + ".\n  Rien n'y est lu ni écrit. Corrigez ses droits ou supprimez-le, puis relancez « cloison login »."
+	case errors.As(err, &pe) && !pe.Presented:
+		return "l'API ne présente pas de racine dont vérifier l'empreinte.\n" +
+			"  Fournissez la racine de l'appliance par -ca (fichier root.crt de l'appliance ou profil)."
+	case errors.As(err, &pe):
+		return "racine de l'appliance inattendue.\n" +
+			"  Présentée : " + apiclient.FormatFingerprint(pe.Got) + "\n" +
+			"  Comparez-la à l'empreinte de la console de l'appliance ; si elles diffèrent, n'allez pas plus loin."
+	case errors.As(err, &he):
+		return "le certificat de l'API ne porte pas le nom « " + clean(he.Host) + " ».\n" +
+			"  Joignez l'API par un nom qu'il porte, ou indiquez ce nom par -server-name."
+	case errors.As(err, &ve):
+		return "certificat de l'API refusé : " + clean(ve.Err.Error()) + "\n" +
+			"  Il n'est pas émis par la racine enregistrée ou donnée, ou n'est pas valable : n'allez pas plus loin.\n" +
+			"  Si l'appliance a vraiment changé de racine (vérifiez à sa console), « cloison forget-root », puis -fingerprint."
+	case errors.As(err, &ae):
+		switch {
+		case ae.Kind == "invalid_token":
+			return "session expirée ou fermée."
+		case ae.Status == 429 && ae.RetryAfter > 0:
+			return fmt.Sprintf("%s Nouvel essai possible dans %d s.", clean(ae.Error()), int(ae.RetryAfter.Seconds()))
+		}
+		return clean(ae.Error())
+	case errors.As(err, &ue):
+		if ue.Timeout() {
+			return "API injoignable : délai dépassé."
+		}
+		return "API injoignable : " + clean(ue.Err.Error())
+	}
+	return clean(err.Error())
+}

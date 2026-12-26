@@ -69,6 +69,8 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, "cloison-init: doit être lancé par root (script rc)")
 		return 1
 	}
+	// Droits des fichiers et répertoires créés : indépendants de l'umask de l'appelant.
+	syscall.Umask(0o022)
 	exe, err := os.Executable()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "cloison-init:", err)

@@ -177,3 +177,43 @@ func TestDefaultDir(t *testing.T) {
 		t.Fatalf("%s", d)
 	}
 }
+
+// Racine enregistrée : mêmes droits et mêmes refus qu'une session ; delete ne
+// touche pas aux sessions.
+func TestRoot(t *testing.T) {
+	s := saved(t)
+	if _, ok, err := s.LoadRoot(keyA); ok || err != nil {
+		t.Fatalf("racine absente : %v %v", ok, err)
+	}
+	pemRoot := []byte("-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n")
+	if err := s.SaveRoot(keyA, pemRoot); err != nil {
+		t.Fatal(err)
+	}
+	if fi, _ := os.Stat(s.RootPath(keyA)); fi.Mode().Perm() != 0o600 || s.RootPath(keyA) == s.Path(keyA) {
+		t.Fatalf("racine en %v", fi.Mode().Perm())
+	}
+	if raw, ok, err := s.LoadRoot(keyA); !ok || err != nil || string(raw) != string(pemRoot) {
+		t.Fatalf("%q %v %v", raw, ok, err)
+	}
+	if _, ok, _ := s.LoadRoot(keyB); ok {
+		t.Fatal("racine rendue pour une autre API")
+	}
+	_ = os.Chmod(s.RootPath(keyA), 0o640)
+	if _, _, err := s.LoadRoot(keyA); !errors.Is(err, ErrUnsafe) {
+		t.Fatalf("racine en 0640 : %v", err)
+	}
+	_ = os.Chmod(s.Dir, 0o755)
+	if err := s.SaveRoot(keyB, pemRoot); !errors.Is(err, ErrUnsafe) {
+		t.Fatalf("répertoire en 0755 : %v", err)
+	}
+	_ = os.Chmod(s.Dir, 0o700)
+	if err := s.DeleteRoot(keyA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(s.RootPath(keyA)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	if _, ok, _ := s.Load(keyA, now); !ok {
+		t.Fatal("session supprimée avec la racine")
+	}
+}

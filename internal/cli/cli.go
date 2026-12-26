@@ -24,6 +24,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
@@ -74,14 +75,19 @@ Commandes :
   whoami    compte, second facteur et expiration de la session
   status    état de l'appliance, en lecture seule
   logout    révoque la session et supprime son jeton
+  forget-root
+            oublie la racine enregistrée pour cette API (et sa session locale)
   version   version de la CLI
 
 Le jeton de session (15 min par défaut) est gardé dans un fichier propre à
 l'utilisateur, en 0600 ; ni phrase de passe ni code n'y sont écrits.
 
-Confiance : l'empreinte SHA-256 de la racine de l'appliance, affichée à sa
-console (-fingerprint), ou la racine elle-même (-ca root.crt). Le certificat de
-l'API est vérifié jusqu'à cette racine, nom d'hôte compris.
+Confiance : au premier contact, l'empreinte SHA-256 de la racine de
+l'appliance, affichée à sa console (-fingerprint), ou la racine elle-même
+(-ca root.crt). Le certificat de l'API est vérifié jusqu'à cette racine, nom
+d'hôte compris ; la racine est alors enregistrée pour cette adresse et ce nom,
+et sert seule aux commandes suivantes. Une autre racine est refusée : pour la
+remplacer, « cloison forget-root », puis -fingerprint ou -ca.
 
 Options :
 `
@@ -98,6 +104,7 @@ type app struct {
 	client  *apiclient.Client
 	store   tokenstore.Store
 	key     [sha256.Size]byte // racine, adresse et nom de l'API : une session par API
+	rootKey [sha256.Size]byte // adresse et nom de l'API : sa racine enregistrée
 	user    string
 	json    bool
 	stdin   bool
@@ -151,20 +158,24 @@ func Run(e Env) int {
 	case "help":
 		fs.Usage()
 		return ExitOK
-	case "login", "whoami", "status", "logout":
+	case "login", "whoami", "status", "logout", "forget-root":
 	default:
 		fmt.Fprintf(e.Stderr, "cloison : commande inconnue : %s\n\n", clean(cmd))
 		fs.Usage()
 		return ExitUsage
 	}
 
-	if *api == "" || (*pin == "" && *caFile == "") {
-		fmt.Fprintln(e.Stderr, "cloison : -api et -fingerprint (ou -ca) sont obligatoires (ou CLOISON_API et CLOISON_FINGERPRINT).\n"+
-			"L'empreinte de la racine de l'appliance se lit sur sa console ; sans elle, aucune connexion n'est tentée.")
+	if *api == "" {
+		fmt.Fprintln(e.Stderr, "cloison : -api est obligatoire (ou CLOISON_API).")
 		return ExitUsage
 	}
 	if *timeout <= 0 || *timeout > 5*time.Minute {
 		fmt.Fprintln(e.Stderr, "cloison : -timeout hors de ]0, 5 min]")
+		return ExitUsage
+	}
+	ep, err := apiclient.ParseEndpoint(*api, *server)
+	if err != nil {
+		fmt.Fprintln(e.Stderr, "cloison :", err)
 		return ExitUsage
 	}
 	trust := apiclient.Trust{Server: *server}
@@ -176,18 +187,12 @@ func Run(e Env) int {
 		}
 		trust.Pin = &fp
 	}
-	var err error
 	if *caFile != "" {
 		if trust.Root, err = readRoot(*caFile); err != nil {
 			fmt.Fprintln(e.Stderr, "cloison :", clean(err.Error()))
 			return ExitUsage
 		}
 	}
-	if a.client, err = apiclient.New(*api, trust, *timeout); err != nil {
-		fmt.Fprintln(e.Stderr, "cloison :", describe(err))
-		return ExitUsage
-	}
-	a.key = sessionKey(a.client)
 	a.store.Dir = e.TokenDir
 	if a.store.Dir == "" {
 		if a.store.Dir, err = tokenstore.DefaultDir(); err != nil {
@@ -195,15 +200,120 @@ func Run(e Env) int {
 			return ExitFailure
 		}
 	}
+	a.rootKey = rootKey(ep)
+	stored, err := a.storedRoot()
+	if cmd == "forget-root" {
+		return a.cmdForgetRoot(ep, stored, err)
+	}
+	if err != nil {
+		return a.fail(err)
+	}
+	switch {
+	case stored != nil:
+		// La racine enregistrée fait foi ; une ancre donnée doit lui être identique.
+		fp := apiclient.RootFingerprint(stored)
+		if (trust.Root != nil && !trust.Root.Equal(stored)) || (trust.Pin != nil && *trust.Pin != fp) {
+			fmt.Fprintf(e.Stderr, "cloison : la racine donnée diffère de celle enregistrée pour %s (nom vérifié : %s).\n"+
+				"  Enregistrée : %s\n"+
+				"  Rien n'est remplacé. Si l'appliance a vraiment changé de racine (vérifiez à sa console),\n"+
+				"  lancez « cloison forget-root », puis reprenez avec -fingerprint ou -ca.\n",
+				clean(ep.Base), clean(ep.Server), apiclient.FormatFingerprint(fp))
+			return ExitFailure
+		}
+		trust.Root, trust.Pin = stored, nil
+	case trust.Pin == nil && trust.Root == nil:
+		fmt.Fprintln(e.Stderr, "cloison : aucune racine enregistrée pour cette API : -fingerprint (ou -ca) est obligatoire\n"+
+			"au premier contact (ou CLOISON_FINGERPRINT, CLOISON_CA). L'empreinte de la racine de l'appliance\n"+
+			"se lit sur sa console ; sans elle, aucune connexion n'est tentée.")
+		return ExitUsage
+	}
+	if a.client, err = apiclient.New(*api, trust, *timeout); err != nil {
+		fmt.Fprintln(e.Stderr, "cloison :", describe(err))
+		return ExitUsage
+	}
+	a.key = sessionKey(a.client)
 
 	go a.reader()
+	var code int
 	switch cmd {
 	case "login":
-		return a.cmdLogin()
+		code = a.cmdLogin()
 	case "logout":
-		return a.cmdLogout()
+		code = a.cmdLogout()
+	default:
+		code = a.cmdRead(cmd)
 	}
-	return a.cmdRead(cmd)
+	if stored == nil && a.client.Verified() {
+		a.saveRoot()
+	}
+	return code
+}
+
+// rootKey nomme le fichier de la racine enregistrée : adresse et nom vérifié.
+func rootKey(ep apiclient.Endpoint) [sha256.Size]byte {
+	return sha256.Sum256([]byte("cloison/root/v1\x00" + ep.Base + "\x00" + ep.Server))
+}
+
+// errBadRoot : fichier de racine enregistrée illisible comme racine.
+var errBadRoot = errors.New("racine enregistrée illisible")
+
+// storedRoot renvoie la racine enregistrée pour cette API, ou nil. Un fichier
+// présent mais illisible comme racine est refusé, pas remplacé.
+func (a *app) storedRoot() (*x509.Certificate, error) {
+	raw, ok, err := a.store.LoadRoot(a.rootKey)
+	if !ok || err != nil {
+		return nil, err
+	}
+	c, err := apiclient.ParseRoot(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%w (%s) : %v ; « cloison forget-root » l'oublie", errBadRoot, a.store.RootPath(a.rootKey), err)
+	}
+	return c, nil
+}
+
+// saveRoot enregistre la racine après une première connexion vérifiée.
+func (a *app) saveRoot() {
+	root := a.client.Root()
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: root.Raw})
+	if err := a.store.SaveRoot(a.rootKey, pemBytes); err != nil {
+		fmt.Fprintln(a.Stderr, "cloison : racine non enregistrée :", describe(err))
+		return
+	}
+	fmt.Fprintf(a.Stderr, "Racine de l'appliance enregistrée pour %s (empreinte %s) : -fingerprint n'est plus nécessaire.\n",
+		clean(a.client.Server()), apiclient.FormatFingerprint(apiclient.RootFingerprint(root)))
+}
+
+// cmdForgetRoot oublie la racine enregistrée, et la session locale qui lui est
+// liée (son jeton n'est pas révoqué : il expire de lui-même).
+func (a *app) cmdForgetRoot(ep apiclient.Endpoint, stored *x509.Certificate, err error) int {
+	switch {
+	case errors.Is(err, errBadRoot):
+		// Illisible : pas d'empreinte, donc pas de session à retrouver.
+		if err := a.store.DeleteRoot(a.rootKey); err != nil {
+			return a.fail(err)
+		}
+		fmt.Fprintf(a.Stderr, "Racine enregistrée illisible oubliée pour %s (nom vérifié : %s).\n", clean(ep.Base), clean(ep.Server))
+		return ExitOK
+	case err != nil:
+		return a.fail(err) // droits trop larges : rien n'est touché
+	case stored == nil:
+		fmt.Fprintln(a.Stderr, "Aucune racine enregistrée pour cette API.")
+		return ExitOK
+	}
+	fp := apiclient.RootFingerprint(stored)
+	c, err := apiclient.New(ep.Addr, apiclient.Trust{Root: stored, Server: ep.Server}, a.timeout)
+	if err != nil {
+		return a.fail(err)
+	}
+	if err := a.store.Delete(sessionKey(c)); err != nil {
+		return a.fail(err)
+	}
+	if err := a.store.DeleteRoot(a.rootKey); err != nil {
+		return a.fail(err)
+	}
+	fmt.Fprintf(a.Stderr, "Racine oubliée pour %s (nom vérifié : %s, empreinte %s), avec la session locale éventuelle.\n",
+		clean(ep.Base), clean(ep.Server), apiclient.FormatFingerprint(fp))
+	return ExitOK
 }
 
 // readRoot lit la racine fournie par l'administrateur (-ca).
@@ -557,7 +667,8 @@ func describe(err error) string {
 			"  Joignez l'API par un nom qu'il porte, ou indiquez ce nom par -server-name."
 	case errors.As(err, &ve):
 		return "certificat de l'API refusé : " + clean(ve.Err.Error()) + "\n" +
-			"  Il n'est pas émis par la racine épinglée, ou n'est pas valable : n'allez pas plus loin."
+			"  Il n'est pas émis par la racine enregistrée ou donnée, ou n'est pas valable : n'allez pas plus loin.\n" +
+			"  Si l'appliance a vraiment changé de racine (vérifiez à sa console), « cloison forget-root », puis -fingerprint."
 	case errors.As(err, &ae):
 		switch {
 		case ae.Kind == "invalid_token":

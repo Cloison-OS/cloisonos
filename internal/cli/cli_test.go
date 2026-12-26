@@ -11,6 +11,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -74,11 +75,13 @@ func (s *syncBuffer) String() string {
 // TLS et un certificat de la mini-PKI (chaîne servie jusqu'à la racine, comme
 // cloison-apid), avec un faux cloison-authd.
 type bench struct {
-	addr, pin string // pin : empreinte de la racine, forme de la console
-	ca        string // fichier de la racine (-ca au lieu de -fingerprint si non vide)
-	server    string // -server-name
-	rootFile  string // racine écrite par le banc, comme <data>/root.crt
-	stop      func() // arrête l'API
+	addr, pin string       // pin : empreinte de la racine, forme de la console
+	ca        string       // fichier de la racine (-ca au lieu de -fingerprint si non vide)
+	server    string       // -server-name
+	rootFile  string       // racine écrite par le banc, comme <data>/root.crt
+	stop      func()       // arrête l'API
+	noPin     bool         // ni -fingerprint ni -ca : racine enregistrée seule
+	conns     atomic.Int32 // connexions TCP reçues par l'API
 	auth      *fakeAuth
 	store     *session.Store
 	audit     *audit.Memory
@@ -136,9 +139,14 @@ func newBench(t *testing.T, ttl time.Duration) *bench {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Chaque commande ouvre d'abord une poignée de main refusée par la CLI (racine
-	// tirée de la chaîne) : le journal du serveur en est muet ici.
-	hs := &http.Server{Handler: srv.Handler(), ReadHeaderTimeout: 5 * time.Second, ErrorLog: log.New(io.Discard, "", 0)}
+	// Au premier contact, la CLI ouvre d'abord une poignée de main qu'elle refuse
+	// (racine tirée de la chaîne) : le journal du serveur en est muet ici.
+	hs := &http.Server{Handler: srv.Handler(), ReadHeaderTimeout: 5 * time.Second, ErrorLog: log.New(io.Discard, "", 0),
+		ConnState: func(_ net.Conn, st http.ConnState) {
+			if st == http.StateNew {
+				b.conns.Add(1)
+			}
+		}}
 	go func() { _ = hs.Serve(ln) }()
 	b.stop = func() { _ = hs.Close() }
 	t.Cleanup(b.stop)
@@ -164,9 +172,10 @@ func (b *bench) env(stdin io.Reader, out, errOut io.Writer, args ...string) Env 
 // trust : adresse et ancre de confiance passées à la CLI.
 func (b *bench) trust() []string {
 	args := []string{"-api", b.addr}
-	if b.ca != "" {
+	switch {
+	case b.ca != "":
 		args = append(args, "-ca", b.ca)
-	} else {
+	case !b.noPin:
 		args = append(args, "-fingerprint", b.pin)
 	}
 	if b.server != "" {
@@ -495,7 +504,7 @@ func TestRootFile(t *testing.T) {
 		other = "FF" + b.pin[2:]
 	}
 	calls := b.auth.calls.Load()
-	if r := b.run("", "-fingerprint", other, "whoami"); r.code != ExitUsage || !strings.Contains(r.errOut, "racine de l'appliance inattendue") {
+	if r := b.run("", "-fingerprint", other, "whoami"); r.code != ExitFailure || !strings.Contains(r.errOut, "diffère de celle enregistrée") {
 		t.Fatalf("-ca et -fingerprint discordants : code %d\n%s", r.code, r.errOut)
 	}
 	bad := filepath.Join(t.TempDir(), "root.crt")
@@ -535,8 +544,8 @@ func TestSessionBoundToAPI(t *testing.T) {
 	fp, _ := apiclient.ParseFingerprint(b.pin)
 	fp[0] ^= 1
 	b.pin = apiclient.FormatFingerprint(fp)
-	if r := b.run("", "whoami"); r.code != ExitFailure || !strings.Contains(r.errOut, "aucune session ouverte") {
-		t.Fatalf("autre racine : code %d\n%s", r.code, r.errOut)
+	if b.file(t) == first {
+		t.Fatal("même fichier pour deux racines")
 	}
 	b.pin = good
 	b.addr = strings.Replace(addr, "127.0.0.1", "localhost", 1)
@@ -571,8 +580,8 @@ func TestUsage(t *testing.T) {
 	}{
 		"sans commande":     {nil, "Usage : cloison", ExitUsage},
 		"commande inconnue": {[]string{"configure"}, "commande inconnue", ExitUsage},
-		"sans empreinte":    {[]string{"-api", b.addr, "login"}, "-api et -fingerprint (ou -ca) sont obligatoires", ExitUsage},
-		"sans adresse":      {[]string{"-fingerprint", b.pin, "logout"}, "-api et -fingerprint (ou -ca) sont obligatoires", ExitUsage},
+		"sans empreinte":    {[]string{"-api", b.addr, "login"}, "-fingerprint (ou -ca) est obligatoire", ExitUsage},
+		"sans adresse":      {[]string{"-fingerprint", b.pin, "logout"}, "-api est obligatoire", ExitUsage},
 		"racine absente":    {[]string{"-api", b.addr, "-ca", b.rootFile + ".absent", "login"}, "racine : ", ExitUsage},
 		"empreinte tronquée": {[]string{"-api", b.addr, "-fingerprint", b.pin[:20], "login"},
 			"empreinte invalide", ExitUsage},
@@ -660,5 +669,146 @@ func TestClean(t *testing.T) {
 	}
 	if got := sha256.Sum256(nil); apiclient.FormatFingerprint(got)[:5] != "E3:B0" {
 		t.Fatal("forme de l'empreinte")
+	}
+}
+
+// Racine enregistrée après la première vérification : les commandes suivantes
+// s'en servent seule, en une poignée de main ; logout la garde.
+func TestRootStored(t *testing.T) {
+	b := newBench(t, session.DefaultTTL)
+	before := b.conns.Load()
+	r := b.run(goodPass+"\n"+goodCode+"\n", "-user", "alice", "login")
+	if r.code != ExitOK || !strings.Contains(r.errOut, "Racine de l'appliance enregistrée pour 127.0.0.1 (empreinte "+b.pin+")") {
+		t.Fatalf("login : code %d\n%s", r.code, r.errOut)
+	}
+	if n := b.conns.Load() - before; n != 2 {
+		t.Fatalf("premier contact : %d connexions, 2 attendues", n)
+	}
+	files, _ := filepath.Glob(filepath.Join(b.dir, "root-*.pem"))
+	if len(files) != 1 {
+		t.Fatalf("%d racines enregistrées", len(files))
+	}
+	fi, err := os.Stat(files[0])
+	raw, _ := os.ReadFile(files[0])
+	pemRoot, _ := os.ReadFile(b.rootFile)
+	if err != nil || fi.Mode().Perm() != 0o600 || !bytes.Equal(raw, pemRoot) {
+		t.Fatalf("racine enregistrée : %v %v", fi.Mode(), err)
+	}
+	b.noPin = true
+	before = b.conns.Load()
+	if r := b.run("", "whoami"); r.code != ExitOK || r.errOut != "" || !strings.Contains(r.out, "alice") {
+		t.Fatalf("whoami sans empreinte : code %d\n%s", r.code, r.errOut)
+	}
+	if n := b.conns.Load() - before; n != 1 {
+		t.Fatalf("racine enregistrée : %d connexions, 1 attendue", n)
+	}
+	// Même empreinte ou même racine données : admises.
+	b.noPin = false
+	if r := b.run("", "whoami"); r.code != ExitOK || r.errOut != "" {
+		t.Fatalf("même empreinte : code %d\n%s", r.code, r.errOut)
+	}
+	if r := b.run("", "-ca", b.rootFile, "whoami"); r.code != ExitOK {
+		t.Fatalf("même racine : code %d\n%s", r.code, r.errOut)
+	}
+	if r := b.run("", "logout"); r.code != ExitOK {
+		t.Fatalf("logout : code %d\n%s", r.code, r.errOut)
+	}
+	if !exists(files[0]) {
+		t.Fatal("racine oubliée par logout")
+	}
+}
+
+// Une autre racine donnée n'en remplace jamais une enregistrée.
+func TestRootStoredMismatch(t *testing.T) {
+	b := newBench(t, session.DefaultTTL)
+	b.login(t)
+	files, _ := filepath.Glob(filepath.Join(b.dir, "root-*.pem"))
+	kept, _ := os.ReadFile(files[0])
+	other := newBench(t, session.DefaultTTL) // autre autorité
+	calls, conns := b.auth.calls.Load(), b.conns.Load()
+	for name, args := range map[string][]string{
+		"autre empreinte": {"-fingerprint", other.pin},
+		"autre racine":    {"-ca", other.rootFile},
+	} {
+		r := b.run(goodPass+"\n"+goodCode+"\n", append(args, "-user", "alice", "login")...)
+		if r.code != ExitFailure || !strings.Contains(r.errOut, "diffère de celle enregistrée") ||
+			!strings.Contains(r.errOut, "Enregistrée : "+b.pin) || !strings.Contains(r.errOut, "cloison forget-root") {
+			t.Fatalf("%s : code %d\n%s", name, r.code, r.errOut)
+		}
+	}
+	if raw, _ := os.ReadFile(files[0]); !bytes.Equal(raw, kept) || b.auth.calls.Load() != calls || b.conns.Load() != conns {
+		t.Fatal("racine remplacée, ou connexion tentée")
+	}
+}
+
+// L'API présente un certificat d'une autre autorité que la racine enregistrée
+// (appliance réinstallée, ou interception) : refus, rien d'envoyé.
+func TestRootStoredServerChanged(t *testing.T) {
+	b := newBench(t, session.DefaultTTL)
+	other := newBench(t, session.DefaultTTL)
+	b.login(t)
+	files, _ := filepath.Glob(filepath.Join(b.dir, "root-*.pem"))
+	pemOther, _ := os.ReadFile(other.rootFile)
+	if err := os.WriteFile(files[0], pemOther, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b.noPin = true
+	calls := b.auth.calls.Load()
+	r := b.run(goodPass+"\n"+goodCode+"\n", "-user", "alice", "login")
+	if r.code != ExitFailure || !strings.Contains(r.errOut, "certificat de l'API refusé") || !strings.Contains(r.errOut, "forget-root") {
+		t.Fatalf("code %d\n%s", r.code, r.errOut)
+	}
+	if b.auth.calls.Load() != calls {
+		t.Fatal("identifiants envoyés à une API d'une autre autorité")
+	}
+}
+
+// forget-root oublie la racine et la session locale ; le premier contact
+// redemande alors l'empreinte.
+func TestForgetRoot(t *testing.T) {
+	b := newBench(t, session.DefaultTTL)
+	b.noPin = true
+	if r := b.run("", "forget-root"); r.code != ExitOK || !strings.Contains(r.errOut, "Aucune racine enregistrée") {
+		t.Fatalf("sans racine : code %d\n%s", r.code, r.errOut)
+	}
+	b.noPin = false
+	b.login(t)
+	b.noPin = true
+	r := b.run("", "forget-root")
+	if r.code != ExitOK || !strings.Contains(r.errOut, "Racine oubliée pour https://"+b.addr) || !strings.Contains(r.errOut, b.pin) {
+		t.Fatalf("code %d\n%s", r.code, r.errOut)
+	}
+	if files, _ := filepath.Glob(filepath.Join(b.dir, "*")); len(files) != 0 || b.auth.calls.Load() != 1 {
+		t.Fatalf("restent %v", files)
+	}
+	if r := b.run("", "whoami"); r.code != ExitUsage || !strings.Contains(r.errOut, "aucune racine enregistrée pour cette API") {
+		t.Fatalf("après forget-root : code %d\n%s", r.code, r.errOut)
+	}
+}
+
+// Racine enregistrée aux droits trop larges, ou illisible : refus, rien d'envoyé.
+func TestRootStoredUnsafe(t *testing.T) {
+	b := newBench(t, session.DefaultTTL)
+	b.login(t)
+	files, _ := filepath.Glob(filepath.Join(b.dir, "root-*.pem"))
+	b.noPin = true
+	conns := b.conns.Load()
+	_ = os.Chmod(files[0], 0o644)
+	if r := b.run("", "whoami"); r.code != ExitFailure || !strings.Contains(r.errOut, "stockage de session refusé") {
+		t.Fatalf("0644 : code %d\n%s", r.code, r.errOut)
+	}
+	if r := b.run("", "forget-root"); r.code != ExitFailure || !exists(files[0]) {
+		t.Fatalf("forget-root malgré des droits trop larges : code %d\n%s", r.code, r.errOut)
+	}
+	_ = os.Chmod(files[0], 0o600)
+	_ = os.WriteFile(files[0], []byte("abîmée"), 0o600)
+	if r := b.run("", "whoami"); r.code != ExitFailure || !strings.Contains(r.errOut, "forget-root") {
+		t.Fatalf("illisible : code %d\n%s", r.code, r.errOut)
+	}
+	if b.conns.Load() != conns {
+		t.Fatal("connexion tentée malgré une racine enregistrée refusée")
+	}
+	if r := b.run("", "forget-root"); r.code != ExitOK || !strings.Contains(r.errOut, "illisible oubliée") || exists(files[0]) {
+		t.Fatalf("forget-root d'une racine illisible : code %d\n%s", r.code, r.errOut)
 	}
 }

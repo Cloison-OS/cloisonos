@@ -58,15 +58,17 @@ Seule voie réseau vers l'API (ADR-0025 § 5). Il ne déchiffre rien, ne garde a
 La CLI tourne sur le poste de l'administrateur (Linux, FreeBSD, macOS, Windows) et joint l'API par le relais de `mgmt`. Lecture seule : aucune commande de configuration. Décisions : [ADR-0018](https://github.com/Cloison-OS/docs/blob/main/docs/decisions/ADR-0018-authentication.md), révisions du 2026-12-24 et du 2026-12-26 ; [ADR-0026](https://github.com/Cloison-OS/docs/blob/main/docs/decisions/ADR-0026-secret-generation-mini-pki.md), révision du 2026-12-25, point 7.
 
 ```
-export CLOISON_API=10.0.3.15 CLOISON_FINGERPRINT=AA:BB:…
-cloison login      # compte, phrase de passe, TOTP ou code de secours
-cloison whoami
+export CLOISON_API=10.0.3.15
+cloison -fingerprint AA:BB:… login   # premier contact : la racine est enregistrée
+cloison whoami                       # ensuite, la racine enregistrée suffit
 cloison status
-cloison logout     # révoque le jeton côté API, puis supprime son fichier
+cloison logout                       # révoque le jeton côté API, puis supprime son fichier
+cloison forget-root                  # oublie la racine enregistrée (et la session locale)
 ```
 
-- **Racine épinglée** : le TLS se termine dans l'API. L'administrateur donne l'empreinte SHA-256 de la **racine** de l'appliance, affichée à la console par `cloison-apid` (`-fingerprint` ou `CLOISON_FINGERPRINT`), ou la racine elle-même (`-ca` ou `CLOISON_CA` : le fichier `<data>/root.crt` de l'appliance, ou celui d'un profil). Le certificat de l'API est ensuite vérifié par la vérification standard de TLS de Go : chaîne jusqu'à cette racine seule (pas les racines du système) et **nom d'hôte**. Sans ancre, la CLI ne tente aucune connexion. Il n'y a ni confiance au premier usage ni fichier d'hôtes connus.
-  - **Obtention de la racine avec l'empreinte seule** : `cloison-apid` sert sa chaîne complète, racine comprise (feuille, intermédiaire « services », racine ; la RFC 8446 § 4.4.2 l'admet). La CLI ouvre d'abord une poignée de main vérifiée contre un ensemble de racines vide : elle échoue toujours, avant toute donnée applicative, et `crypto/tls` rend la chaîne présentée. La CLI n'en retient qu'une autorité auto-signée dont l'empreinte est celle saisie, puis rouvre une connexion vérifiée normalement. Aucun contournement de la vérification (`InsecureSkipVerify`) n'existe dans le code.
+- **Racine épinglée** : le TLS se termine dans l'API. L'administrateur donne l'empreinte SHA-256 de la **racine** de l'appliance, affichée à la console par `cloison-apid` (`-fingerprint` ou `CLOISON_FINGERPRINT`), ou la racine elle-même (`-ca` ou `CLOISON_CA` : le fichier `<data>/root.crt` de l'appliance, ou celui d'un profil). Le certificat de l'API est ensuite vérifié par la vérification standard de TLS de Go : chaîne jusqu'à cette racine seule (pas les racines du système) et **nom d'hôte**. Sans ancre, la CLI ne tente aucune connexion. Il n'y a pas de confiance au premier usage : la première ancre vient toujours de l'administrateur.
+  - **Racine enregistrée** : après la première connexion vérifiée, la CLI enregistre la racine dans le répertoire des sessions (`root-<clé>.pem`, mêmes droits et mêmes refus que les sessions). La clé est un SHA-256 de l'adresse et du nom vérifié. Les commandes suivantes s'en servent seule (`RootCAs`), en une poignée de main, sans `-fingerprint`. Si `-fingerprint` ou `-ca` est donné et diffère de la racine enregistrée, la CLI refuse et ne remplace rien. `cloison forget-root` oublie la racine, et la session locale qui lui est liée ; on reprend ensuite avec `-fingerprint` ou `-ca`. `logout` garde la racine.
+  - **Obtention de la racine avec l'empreinte seule** : `cloison-apid` sert sa chaîne complète, racine comprise (feuille, intermédiaire « services », racine ; la RFC 8446 § 4.4.2 l'admet). Au premier contact, la CLI ouvre d'abord une poignée de main vérifiée contre un ensemble de racines vide : elle échoue toujours, avant toute donnée applicative, et `crypto/tls` rend la chaîne présentée. La CLI n'en retient qu'une autorité auto-signée dont l'empreinte est celle saisie, puis rouvre une connexion vérifiée normalement. Aucun contournement de la vérification (`InsecureSkipVerify`) n'existe dans le code.
   - **Nom vérifié** : l'hôte de `-api` par défaut. Si l'API est jointe par une adresse que son certificat ne porte pas (par défaut il ne porte que `api.cloison.internal`, ou les noms de `-hosts`), `-server-name` (ou `CLOISON_SERVER_NAME`) indique le nom à vérifier.
   - Si les empreintes diffèrent, ou si le certificat n'est pas émis par la racine, ou ne porte pas le nom, rien n'est envoyé.
 - **TLS** : profil de l'ADR-0009, comme l'API (TLS 1.3 seul, module FIPS 140-3 de Go). Aucun mandataire, aucune redirection suivie.

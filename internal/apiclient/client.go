@@ -164,6 +164,35 @@ type Status struct {
 	} `json:"dns"`
 }
 
+// Endpoint est une API désignée par l'administrateur : adresse et nom vérifié.
+type Endpoint struct {
+	Base   string // https://hôte:port
+	Addr   string // hôte:port
+	Server string // nom vérifié dans le certificat
+}
+
+// ParseEndpoint lit addr (« hôte » ou « hôte:port », 443 par défaut) et le nom à
+// vérifier (vide : l'hôte de addr).
+func ParseEndpoint(addr, server string) (Endpoint, error) {
+	addr = strings.TrimSpace(addr)
+	if addr == "" || strings.ContainsAny(addr, "/@?# ") {
+		return Endpoint{}, errors.New("adresse de l'API invalide : « hôte » ou « hôte:port » attendu")
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = strings.Trim(addr, "[]")
+		addr = net.JoinHostPort(host, "443")
+	}
+	e := Endpoint{Base: "https://" + addr, Addr: addr, Server: strings.TrimSpace(server)}
+	if e.Server == "" {
+		e.Server = host
+	}
+	if strings.ContainsAny(e.Server, "/@?#:[] ") && net.ParseIP(e.Server) == nil {
+		return Endpoint{}, errors.New("nom de l'API invalide")
+	}
+	return e, nil
+}
+
 // Client parle à une API par son relais.
 type Client struct {
 	base    string // https://hôte:port
@@ -173,27 +202,19 @@ type Client struct {
 	root    *x509.Certificate // nil : à obtenir de l'API (bootstrap)
 	timeout time.Duration
 	hc      *http.Client
+	// verified : au moins une connexion a passé la vérification standard
+	// (chaîne jusqu'à root et nom) et reçu une réponse.
+	verified bool
 }
 
 // New prépare un client pour addr (« hôte » ou « hôte:port », 443 par défaut).
 // Aucune connexion n'est ouverte avant la première requête.
 func New(addr string, t Trust, timeout time.Duration) (*Client, error) {
-	addr = strings.TrimSpace(addr)
-	if addr == "" || strings.ContainsAny(addr, "/@?# ") {
-		return nil, errors.New("adresse de l'API invalide : « hôte » ou « hôte:port » attendu")
-	}
-	host, _, err := net.SplitHostPort(addr)
+	e, err := ParseEndpoint(addr, t.Server)
 	if err != nil {
-		host = strings.Trim(addr, "[]")
-		addr = net.JoinHostPort(host, "443")
+		return nil, err
 	}
-	c := &Client{base: "https://" + addr, addr: addr, server: strings.TrimSpace(t.Server), timeout: timeout}
-	if c.server == "" {
-		c.server = host
-	}
-	if strings.ContainsAny(c.server, "/@?#:[] ") && net.ParseIP(c.server) == nil {
-		return nil, errors.New("nom de l'API invalide")
-	}
+	c := &Client{base: e.Base, addr: e.Addr, server: e.Server, timeout: timeout}
 	switch {
 	case t.Root != nil:
 		if !selfSignedCA(t.Root) {
@@ -220,6 +241,13 @@ func (c *Client) Base() string { return c.base }
 
 // Server renvoie le nom vérifié dans le certificat de l'API.
 func (c *Client) Server() string { return c.server }
+
+// Verified indique qu'une connexion a passé la vérification standard jusqu'à la
+// racine et reçu une réponse : la racine peut alors être enregistrée.
+func (c *Client) Verified() bool { return c.verified }
+
+// Root renvoie la racine de confiance (nil tant qu'elle n'est pas obtenue).
+func (c *Client) Root() *x509.Certificate { return c.root }
 
 // profile : profil TLS de l'ADR-0009, indépendant de l'ancre.
 func profile() *tls.Config {
@@ -335,6 +363,7 @@ func (c *Client) do(ctx context.Context, method, path, token string, in any, wan
 	if err != nil {
 		return nil, err
 	}
+	c.verified = true
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, MaxBody+1))
 	if err != nil {

@@ -37,10 +37,10 @@ jobs:
 
       - name: Dépendances (golang.org/x seulement, vendorisées)
         run: |
-          if go list -mod=mod -m all | tail -n +2 | grep -v '^golang.org/x/'; then echo "Dépendance hors de golang.org/x"; exit 1; fi
           go mod verify
           go mod vendor
           if [ -n "$(git status --porcelain -- go.mod go.sum vendor)" ]; then echo "vendor/ non à jour (go mod vendor)"; git status --short; exit 1; fi
+          if grep '^# ' vendor/modules.txt | grep -v '^# golang.org/x/'; then echo "Dépendance hors de golang.org/x"; exit 1; fi
 
       - name: Vet (Linux et FreeBSD, test e2e compris)
         run: |

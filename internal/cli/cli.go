@@ -10,6 +10,11 @@
 // supprime le fichier. Chaque commande rend la main, comme le font les outils
 // équivalents : pas d'invite gardée.
 //
+// Confiance (ADR-0026, révision du 2026-12-25, point 7) : l'empreinte SHA-256 de
+// la racine de l'appliance, lue à la console (-fingerprint), ou la racine
+// elle-même (-ca, fichier root.crt ou profil) ; le certificat de l'API est
+// vérifié par la vérification standard de TLS, nom d'hôte compris.
+//
 // Les identifiants ne se lisent que sur un terminal, sans écho. La lecture hors
 // terminal (-stdin) n'existe que dans les binaires de test (étiquette e2e).
 package cli
@@ -17,6 +22,8 @@ package cli
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"flag"
 	"fmt"
@@ -72,6 +79,10 @@ Commandes :
 Le jeton de session (15 min par défaut) est gardé dans un fichier propre à
 l'utilisateur, en 0600 ; ni phrase de passe ni code n'y sont écrits.
 
+Confiance : l'empreinte SHA-256 de la racine de l'appliance, affichée à sa
+console (-fingerprint), ou la racine elle-même (-ca root.crt). Le certificat de
+l'API est vérifié jusqu'à cette racine, nom d'hôte compris.
+
 Options :
 `
 
@@ -86,7 +97,7 @@ type app struct {
 	Env
 	client  *apiclient.Client
 	store   tokenstore.Store
-	key     [sha256.Size]byte // empreinte épinglée : une session par appliance
+	key     [sha256.Size]byte // racine, adresse et nom de l'API : une session par API
 	user    string
 	json    bool
 	stdin   bool
@@ -111,7 +122,9 @@ func Run(e Env) int {
 	fs.Usage = func() { fmt.Fprint(e.Stderr, usage); fs.PrintDefaults() }
 	var (
 		api     = fs.String("api", e.Getenv("CLOISON_API"), "adresse de l'API, « hôte » ou « hôte:port » (ou CLOISON_API)")
-		pin     = fs.String("fingerprint", e.Getenv("CLOISON_FINGERPRINT"), "empreinte SHA-256 du certificat de l'API, lue sur la console (ou CLOISON_FINGERPRINT)")
+		pin     = fs.String("fingerprint", e.Getenv("CLOISON_FINGERPRINT"), "empreinte SHA-256 de la racine de l'appliance, lue sur la console (ou CLOISON_FINGERPRINT)")
+		caFile  = fs.String("ca", e.Getenv("CLOISON_CA"), "racine de l'appliance en PEM (root.crt, profil), au lieu de -fingerprint ou avec lui (ou CLOISON_CA)")
+		server  = fs.String("server-name", e.Getenv("CLOISON_SERVER_NAME"), "nom vérifié dans le certificat de l'API, si -api n'en est pas un (ou CLOISON_SERVER_NAME)")
 		user    = fs.String("user", e.Getenv("CLOISON_USER"), "compte local (ou CLOISON_USER ; demandé sinon)")
 		asJSON  = fs.Bool("json", false, "réponses de whoami et status en JSON")
 		timeout = fs.Duration("timeout", 30*time.Second, "délai d'une requête")
@@ -145,24 +158,36 @@ func Run(e Env) int {
 		return ExitUsage
 	}
 
-	if *api == "" || *pin == "" {
-		fmt.Fprintln(e.Stderr, "cloison : -api et -fingerprint sont obligatoires (ou CLOISON_API et CLOISON_FINGERPRINT).\n"+
-			"L'empreinte du certificat de l'API se lit sur la console de l'appliance ; sans elle, aucune connexion n'est tentée.")
+	if *api == "" || (*pin == "" && *caFile == "") {
+		fmt.Fprintln(e.Stderr, "cloison : -api et -fingerprint (ou -ca) sont obligatoires (ou CLOISON_API et CLOISON_FINGERPRINT).\n"+
+			"L'empreinte de la racine de l'appliance se lit sur sa console ; sans elle, aucune connexion n'est tentée.")
 		return ExitUsage
 	}
 	if *timeout <= 0 || *timeout > 5*time.Minute {
 		fmt.Fprintln(e.Stderr, "cloison : -timeout hors de ]0, 5 min]")
 		return ExitUsage
 	}
+	trust := apiclient.Trust{Server: *server}
+	if *pin != "" {
+		fp, err := apiclient.ParseFingerprint(*pin)
+		if err != nil {
+			fmt.Fprintln(e.Stderr, "cloison :", err)
+			return ExitUsage
+		}
+		trust.Pin = &fp
+	}
 	var err error
-	if a.key, err = apiclient.ParseFingerprint(*pin); err != nil {
-		fmt.Fprintln(e.Stderr, "cloison :", err)
+	if *caFile != "" {
+		if trust.Root, err = readRoot(*caFile); err != nil {
+			fmt.Fprintln(e.Stderr, "cloison :", clean(err.Error()))
+			return ExitUsage
+		}
+	}
+	if a.client, err = apiclient.New(*api, trust, *timeout); err != nil {
+		fmt.Fprintln(e.Stderr, "cloison :", describe(err))
 		return ExitUsage
 	}
-	if a.client, err = apiclient.New(*api, a.key, *timeout); err != nil {
-		fmt.Fprintln(e.Stderr, "cloison :", err)
-		return ExitUsage
-	}
+	a.key = sessionKey(a.client)
 	a.store.Dir = e.TokenDir
 	if a.store.Dir == "" {
 		if a.store.Dir, err = tokenstore.DefaultDir(); err != nil {
@@ -179,6 +204,40 @@ func Run(e Env) int {
 		return a.cmdLogout()
 	}
 	return a.cmdRead(cmd)
+}
+
+// readRoot lit la racine fournie par l'administrateur (-ca).
+func readRoot(path string) (*x509.Certificate, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("racine : %w", err)
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, maxRoot+1))
+	if err != nil {
+		return nil, fmt.Errorf("racine : %w", err)
+	}
+	if len(b) > maxRoot {
+		return nil, fmt.Errorf("racine : %s trop long", path)
+	}
+	return apiclient.ParseRoot(b)
+}
+
+// maxRoot borne le fichier de la racine.
+const maxRoot = 64 << 10
+
+// sessionKey nomme le fichier de session : racine, adresse et nom vérifié. Dans
+// un cluster, les nœuds partagent la racine mais pas leurs sessions ; un jeton
+// n'est ainsi rendu qu'à l'API qui l'a émis.
+func sessionKey(c *apiclient.Client) [sha256.Size]byte {
+	pin := c.Pin()
+	h := sha256.New()
+	h.Write([]byte("cloison/session/v1\x00"))
+	h.Write(pin[:])
+	h.Write([]byte("\x00" + c.Base() + "\x00" + c.Server()))
+	var k [sha256.Size]byte
+	h.Sum(k[:0])
+	return k
 }
 
 // reader lit l'entrée ligne par ligne, octet par octet (rien n'est lu au-delà de
@@ -480,14 +539,25 @@ func remaining(d time.Duration) string {
 func describe(err error) string {
 	var pe *apiclient.PinError
 	var ae *apiclient.Error
+	var ve *tls.CertificateVerificationError
+	var he x509.HostnameError
 	var ue *url.Error
 	switch {
 	case errors.Is(err, tokenstore.ErrUnsafe):
 		return clean(err.Error()) + ".\n  Rien n'y est lu ni écrit. Corrigez ses droits ou supprimez-le, puis relancez « cloison login »."
+	case errors.As(err, &pe) && !pe.Presented:
+		return "l'API ne présente pas de racine dont vérifier l'empreinte.\n" +
+			"  Fournissez la racine de l'appliance par -ca (fichier root.crt de l'appliance ou profil)."
 	case errors.As(err, &pe):
-		return "empreinte du certificat de l'API inattendue.\n" +
-			"  Reçue : " + apiclient.FormatFingerprint(pe.Got) + "\n" +
-			"  Comparez-la à celle de la console de l'appliance ; si elles diffèrent, n'allez pas plus loin."
+		return "racine de l'appliance inattendue.\n" +
+			"  Présentée : " + apiclient.FormatFingerprint(pe.Got) + "\n" +
+			"  Comparez-la à l'empreinte de la console de l'appliance ; si elles diffèrent, n'allez pas plus loin."
+	case errors.As(err, &he):
+		return "le certificat de l'API ne porte pas le nom « " + clean(he.Host) + " ».\n" +
+			"  Joignez l'API par un nom qu'il porte, ou indiquez ce nom par -server-name."
+	case errors.As(err, &ve):
+		return "certificat de l'API refusé : " + clean(ve.Err.Error()) + "\n" +
+			"  Il n'est pas émis par la racine épinglée, ou n'est pas valable : n'allez pas plus loin."
 	case errors.As(err, &ae):
 		switch {
 		case ae.Kind == "invalid_token":

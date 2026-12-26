@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -23,10 +24,11 @@ import (
 	"github.com/Cloison-OS/cloisonos/internal/apiclient"
 	"github.com/Cloison-OS/cloisonos/internal/audit"
 	"github.com/Cloison-OS/cloisonos/internal/authd"
+	"github.com/Cloison-OS/cloisonos/internal/pki"
 	"github.com/Cloison-OS/cloisonos/internal/ratelimit"
+	"github.com/Cloison-OS/cloisonos/internal/seal"
 	"github.com/Cloison-OS/cloisonos/internal/session"
 	"github.com/Cloison-OS/cloisonos/internal/status"
-	"github.com/Cloison-OS/cloisonos/internal/tlscert"
 	"github.com/Cloison-OS/cloisonos/internal/tokenstore"
 )
 
@@ -69,9 +71,14 @@ func (s *syncBuffer) String() string {
 }
 
 // bench : la vraie API (routes, sessions, limitation, audit) derrière son profil
-// TLS et un certificat provisoire, avec un faux cloison-authd.
+// TLS et un certificat de la mini-PKI (chaîne servie jusqu'à la racine, comme
+// cloison-apid), avec un faux cloison-authd.
 type bench struct {
-	addr, pin string
+	addr, pin string // pin : empreinte de la racine, forme de la console
+	ca        string // fichier de la racine (-ca au lieu de -fingerprint si non vide)
+	server    string // -server-name
+	rootFile  string // racine écrite par le banc, comme <data>/root.crt
+	stop      func() // arrête l'API
 	auth      *fakeAuth
 	store     *session.Store
 	audit     *audit.Memory
@@ -83,15 +90,33 @@ type bench struct {
 func newBench(t *testing.T, ttl time.Duration) *bench {
 	t.Helper()
 	dir := t.TempDir()
-	cert, fp, _, err := tlscert.LoadOrCreate(filepath.Join(dir, "api.crt"), filepath.Join(dir, "api.key"), []string{"127.0.0.1"})
+	f, err := seal.NewOperatorFactor([]byte("banc"), seal.Argon2Params{Time: 2, Memory: 19 * 1024, Threads: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
+	sealed, err := seal.Create(filepath.Join(dir, "seal"), f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(sealed.Close)
+	ca, err := pki.Init(sealed, []string{"127.0.0.1", "localhost"}, pki.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := ca.GenerateServer([]string{"127.0.0.1", "localhost"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert.Certificate = append(cert.Certificate, ca.Root().Raw)
+	if err := os.WriteFile(filepath.Join(dir, "root.crt"), ca.RootPEM(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fp := ca.RootFingerprint()
 	store, err := session.New(ttl)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := &bench{pin: fp, auth: &fakeAuth{}, store: store, audit: &audit.Memory{},
+	b := &bench{pin: fp, rootFile: filepath.Join(dir, "root.crt"), auth: &fakeAuth{}, store: store, audit: &audit.Memory{},
 		dir: filepath.Join(t.TempDir(), "cloison"), tty: true}
 	srv := &api.Server{
 		Auth: b.auth, Sessions: store,
@@ -111,9 +136,12 @@ func newBench(t *testing.T, ttl time.Duration) *bench {
 	if err != nil {
 		t.Fatal(err)
 	}
-	hs := &http.Server{Handler: srv.Handler(), ReadHeaderTimeout: 5 * time.Second}
+	// Chaque commande ouvre d'abord une poignée de main refusée par la CLI (racine
+	// tirée de la chaîne) : le journal du serveur en est muet ici.
+	hs := &http.Server{Handler: srv.Handler(), ReadHeaderTimeout: 5 * time.Second, ErrorLog: log.New(io.Discard, "", 0)}
 	go func() { _ = hs.Serve(ln) }()
-	t.Cleanup(func() { _ = hs.Close() })
+	b.stop = func() { _ = hs.Close() }
+	t.Cleanup(b.stop)
 	b.addr = ln.Addr().String()
 	return b
 }
@@ -125,12 +153,26 @@ type result struct {
 
 // env prépare un lancement de la CLI ; b.tty simule un terminal en entrée.
 func (b *bench) env(stdin io.Reader, out, errOut io.Writer, args ...string) Env {
-	e := Env{Args: append([]string{"-api", b.addr, "-fingerprint", b.pin}, args...),
+	e := Env{Args: append(b.trust(), args...),
 		Stdin: stdin, Stdout: out, Stderr: errOut, Version: "test", Now: b.now, TokenDir: b.dir}
 	if b.tty {
 		e.NoEcho = func() (func(), error) { return func() {}, nil }
 	}
 	return e
+}
+
+// trust : adresse et ancre de confiance passées à la CLI.
+func (b *bench) trust() []string {
+	args := []string{"-api", b.addr}
+	if b.ca != "" {
+		args = append(args, "-ca", b.ca)
+	} else {
+		args = append(args, "-fingerprint", b.pin)
+	}
+	if b.server != "" {
+		args = append(args, "-server-name", b.server)
+	}
+	return args
 }
 
 // run lance la CLI avec les lignes données en entrée.
@@ -150,11 +192,15 @@ func (b *bench) login(t *testing.T) {
 // file renvoie le fichier de session du poste pour l'appliance du banc.
 func (b *bench) file(t *testing.T) string {
 	t.Helper()
-	key, err := apiclient.ParseFingerprint(b.pin)
+	fp, err := apiclient.ParseFingerprint(b.pin)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return tokenstore.Store{Dir: b.dir}.Path(key)
+	c, err := apiclient.New(b.addr, apiclient.Trust{Pin: &fp, Server: b.server}, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tokenstore.Store{Dir: b.dir}.Path(sessionKey(c))
 }
 
 func exists(path string) bool {
@@ -292,15 +338,15 @@ func TestReadAsksWhenNoSession(t *testing.T) {
 
 // Fichier expiré : supprimé, et les identifiants sont redemandés.
 func TestExpiredFile(t *testing.T) {
-	b := newBench(t, 300*time.Millisecond)
+	b := newBench(t, 2*time.Second)
 	b.login(t)
-	time.Sleep(400 * time.Millisecond)
+	time.Sleep(2100 * time.Millisecond)
 	calls := b.auth.calls.Load()
 	r := b.run(goodPass+"\n"+goodCode+"\n", "-user", "alice", "whoami")
 	if r.code != ExitOK || !strings.Contains(r.errOut, "Phrase de passe : ") || b.auth.calls.Load() != calls+1 {
 		t.Fatalf("code %d\n%s", r.code, r.errOut)
 	}
-	time.Sleep(400 * time.Millisecond)
+	time.Sleep(2100 * time.Millisecond)
 	b.tty = false
 	if r = b.run("", "status"); r.code != ExitFailure || !strings.Contains(r.errOut, "aucune session ouverte") {
 		t.Fatalf("code %d\n%s", r.code, r.errOut)
@@ -316,16 +362,16 @@ func TestExpiredFile(t *testing.T) {
 // Jeton refusé par l'API alors que le fichier le croit valide (horloge du poste
 // en retard, API redémarrée) : fichier supprimé, identifiants redemandés.
 func TestTokenRefusedByAPI(t *testing.T) {
-	b := newBench(t, 300*time.Millisecond)
+	b := newBench(t, 2*time.Second)
 	b.now = func() time.Time { return time.Now().Add(-time.Hour) }
 	b.login(t)
-	time.Sleep(400 * time.Millisecond)
+	time.Sleep(2100 * time.Millisecond)
 	r := b.run(goodPass+"\n"+recovery+"\n", "-user", "alice", "whoami")
 	if r.code != ExitOK || !strings.Contains(r.errOut, "Session expirée ou fermée.") ||
 		!strings.Contains(r.errOut, "Phrase de passe : ") || !strings.Contains(r.out, "code de secours") {
 		t.Fatalf("code %d\n%s", r.code, r.errOut)
 	}
-	time.Sleep(400 * time.Millisecond)
+	time.Sleep(2100 * time.Millisecond)
 	// logout d'un jeton déjà refusé : rien à révoquer, fichier supprimé.
 	if r = b.run("", "logout"); r.code != ExitOK || exists(b.file(t)) {
 		t.Fatalf("logout : code %d\n%s", r.code, r.errOut)
@@ -386,8 +432,7 @@ func TestLoginReplacesSession(t *testing.T) {
 func TestLogoutUnreachable(t *testing.T) {
 	b := newBench(t, session.DefaultTTL)
 	b.login(t)
-	good := b.addr
-	b.addr = "127.0.0.1:1"
+	b.stop() // même adresse, plus d'API : même fichier de session
 	r := b.run("", "-timeout", "5s", "logout")
 	if r.code != ExitFailure || !strings.Contains(r.errOut, "API injoignable") || !strings.Contains(r.errOut, "pas révoqué côté API") {
 		t.Fatalf("code %d\n%s", r.code, r.errOut)
@@ -395,7 +440,6 @@ func TestLogoutUnreachable(t *testing.T) {
 	if exists(b.file(t)) {
 		t.Fatal("fichier gardé après logout")
 	}
-	b.addr = good
 }
 
 func TestRefusedThenLimited(t *testing.T) {
@@ -425,25 +469,90 @@ func TestPinMismatch(t *testing.T) {
 	fp[5] ^= 0x40
 	b.pin = apiclient.FormatFingerprint(fp)
 	r := b.run(goodPass+"\n"+goodCode+"\n", "-user", "alice", "login")
-	if r.code != ExitFailure || !strings.Contains(r.errOut, "empreinte du certificat de l'API inattendue") ||
-		!strings.Contains(r.errOut, "Reçue : "+good) {
+	if r.code != ExitFailure || !strings.Contains(r.errOut, "racine de l'appliance inattendue") ||
+		!strings.Contains(r.errOut, "Présentée : "+good) {
 		t.Fatalf("code %d\n%s", r.code, r.errOut)
 	}
 	if b.auth.calls.Load() != 0 || exists(b.file(t)) {
-		t.Fatal("identifiants envoyés à un serveur dont l'empreinte diffère")
+		t.Fatal("identifiants envoyés à un serveur dont la racine diffère")
 	}
 }
 
-// Un jeton n'est rendu qu'à l'appliance qui l'a émis : autre empreinte, autre fichier.
-func TestSessionBoundToFingerprint(t *testing.T) {
+// Racine fournie par fichier (root.crt de l'appliance, profil), seule ou avec
+// l'empreinte, qui doit alors concorder.
+func TestRootFile(t *testing.T) {
+	b := newBench(t, session.DefaultTTL)
+	b.ca = b.rootFile
+	b.login(t)
+	if !exists(b.file(t)) {
+		t.Fatal("session non gardée avec -ca")
+	}
+	if r := b.run("", "-fingerprint", b.pin, "whoami"); r.code != ExitOK || !strings.Contains(r.out, "alice") {
+		t.Fatalf("-ca et -fingerprint concordants : code %d\n%s", r.code, r.errOut)
+	}
+	other := "00" + b.pin[2:]
+	if b.pin[:2] == "00" {
+		other = "FF" + b.pin[2:]
+	}
+	calls := b.auth.calls.Load()
+	if r := b.run("", "-fingerprint", other, "whoami"); r.code != ExitUsage || !strings.Contains(r.errOut, "racine de l'appliance inattendue") {
+		t.Fatalf("-ca et -fingerprint discordants : code %d\n%s", r.code, r.errOut)
+	}
+	bad := filepath.Join(t.TempDir(), "root.crt")
+	_ = os.WriteFile(bad, []byte("pas une racine"), 0o644)
+	b.ca = bad
+	if r := b.run("", "whoami"); r.code != ExitUsage || !strings.Contains(r.errOut, "racine illisible") {
+		t.Fatalf("racine illisible : code %d\n%s", r.code, r.errOut)
+	}
+	if b.auth.calls.Load() != calls {
+		t.Fatal("identifiants envoyés malgré une racine refusée")
+	}
+}
+
+// Le nom vérifié doit figurer dans le certificat de l'API.
+func TestServerName(t *testing.T) {
+	b := newBench(t, session.DefaultTTL)
+	b.server = "localhost"
+	b.login(t)
+	b.server = "autre.example"
+	r := b.run(goodPass+"\n"+goodCode+"\n", "-user", "alice", "login")
+	if r.code != ExitFailure || !strings.Contains(r.errOut, "ne porte pas le nom « autre.example »") {
+		t.Fatalf("code %d\n%s", r.code, r.errOut)
+	}
+	if b.auth.calls.Load() != 1 {
+		t.Fatal("identifiants envoyés malgré un nom absent du certificat")
+	}
+}
+
+// Un jeton n'est rendu qu'à l'API qui l'a émis : autre racine, autre adresse ou
+// autre nom vérifié, autre fichier (les nœuds d'un cluster partagent la racine).
+func TestSessionBoundToAPI(t *testing.T) {
 	b := newBench(t, session.DefaultTTL)
 	b.login(t)
+	first := b.file(t)
+	b.tty = false
+	good, addr := b.pin, b.addr
 	fp, _ := apiclient.ParseFingerprint(b.pin)
 	fp[0] ^= 1
 	b.pin = apiclient.FormatFingerprint(fp)
-	b.tty = false
 	if r := b.run("", "whoami"); r.code != ExitFailure || !strings.Contains(r.errOut, "aucune session ouverte") {
-		t.Fatalf("code %d\n%s", r.code, r.errOut)
+		t.Fatalf("autre racine : code %d\n%s", r.code, r.errOut)
+	}
+	b.pin = good
+	b.addr = strings.Replace(addr, "127.0.0.1", "localhost", 1)
+	if b.file(t) == first {
+		t.Fatal("même fichier pour deux adresses")
+	}
+	if r := b.run("", "whoami"); r.code != ExitFailure || !strings.Contains(r.errOut, "aucune session ouverte") {
+		t.Fatalf("autre adresse : code %d\n%s", r.code, r.errOut)
+	}
+	b.addr, b.server = addr, "localhost"
+	if b.file(t) == first {
+		t.Fatal("même fichier pour deux noms vérifiés")
+	}
+	b.addr, b.server = addr, ""
+	if r := b.run("", "whoami"); r.code != ExitOK {
+		t.Fatalf("même API : code %d\n%s", r.code, r.errOut)
 	}
 }
 
@@ -462,8 +571,9 @@ func TestUsage(t *testing.T) {
 	}{
 		"sans commande":     {nil, "Usage : cloison", ExitUsage},
 		"commande inconnue": {[]string{"configure"}, "commande inconnue", ExitUsage},
-		"sans empreinte":    {[]string{"-api", b.addr, "login"}, "-api et -fingerprint sont obligatoires", ExitUsage},
-		"sans adresse":      {[]string{"-fingerprint", b.pin, "logout"}, "-api et -fingerprint sont obligatoires", ExitUsage},
+		"sans empreinte":    {[]string{"-api", b.addr, "login"}, "-api et -fingerprint (ou -ca) sont obligatoires", ExitUsage},
+		"sans adresse":      {[]string{"-fingerprint", b.pin, "logout"}, "-api et -fingerprint (ou -ca) sont obligatoires", ExitUsage},
+		"racine absente":    {[]string{"-api", b.addr, "-ca", b.rootFile + ".absent", "login"}, "racine : ", ExitUsage},
 		"empreinte tronquée": {[]string{"-api", b.addr, "-fingerprint", b.pin[:20], "login"},
 			"empreinte invalide", ExitUsage},
 		"adresse invalide": {[]string{"-api", "https://" + b.addr, "-fingerprint", b.pin, "login"}, "adresse de l'API invalide", ExitUsage},

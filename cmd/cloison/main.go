@@ -2,7 +2,8 @@
 
 // cloison : CLI minimale de CloisonOS (squelette v0, cloisonos#21) : login,
 // whoami, status, logout. Elle tourne sur le poste de l'administrateur et joint
-// l'API par le relais de mgmt ; le certificat de l'API est épinglé par empreinte.
+// l'API par le relais de mgmt ; son certificat est vérifié jusqu'à la racine de
+// l'appliance, épinglée par empreinte.
 package main
 
 import (

@@ -149,7 +149,7 @@ func (cs *certSource) load() error {
 	if ek, ok := k.(*ecdsa.PrivateKey); !ok || !ek.PublicKey.Equal(leaf.PublicKey) {
 		return nil
 	}
-	cs.cur.Store(&tls.Certificate{Certificate: sc.Chain, PrivateKey: k, Leaf: leaf})
+	cs.cur.Store(&tls.Certificate{Certificate: cs.served(sc.Chain), PrivateKey: k, Leaf: leaf})
 	return nil
 }
 
@@ -177,6 +177,7 @@ func (cs *certSource) refresh() error {
 	if err := cs.store.Put(apiObject, b); err != nil {
 		return err
 	}
+	c.Certificate = cs.served(c.Certificate)
 	cs.cur.Store(&c)
 	return nil
 }
@@ -189,7 +190,16 @@ func (cs *certSource) maintain() error {
 	return cs.refresh()
 }
 
-// getCertificate sert la chaîne complète (feuille, intermédiaire).
+// served renvoie la chaîne servie : feuille, intermédiaire, puis la racine
+// (RFC 8446 § 4.4.2 l'admet). La CLI, qui n'en connaît que l'empreinte lue à la
+// console, en tire la racine avant de vérifier la chaîne normalement (ADR-0026,
+// révision du 2026-12-25, point 7) ; un client qui détient déjà la racine
+// l'ignore.
+func (cs *certSource) served(chain [][]byte) [][]byte {
+	return append(slices.Clip(chain), cs.ca.Root().Raw)
+}
+
+// getCertificate sert la chaîne complète (feuille, intermédiaire, racine).
 func (cs *certSource) getCertificate(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 	return cs.cur.Load(), nil
 }

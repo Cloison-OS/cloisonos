@@ -62,6 +62,7 @@ type env struct {
 	secret             map[string]string
 	recovery           map[string][]string
 	roots              *x509.CertPool // racine de l'appliance, seule ancre de confiance
+	root               *x509.Certificate
 	created            []func()
 }
 
@@ -250,7 +251,7 @@ func setup(t *testing.T) *env {
 		t.Fatal(err)
 	}
 	t.Logf("empreinte de la racine : %s", pki.Fingerprint(root.Raw))
-	e.roots = x509.NewCertPool()
+	e.root, e.roots = root, x509.NewCertPool()
 	e.roots.AddCert(root)
 	return e
 }
@@ -275,8 +276,9 @@ func (e *env) client(origin string, minTLS uint16, maxTLS uint16) *http.Client {
 				// Vérification standard : chaîne jusqu'à la racine et nom d'hôte (A23 § 7).
 				RootCAs: e.roots, ServerName: "localhost",
 				VerifyConnection: func(cs tls.ConnectionState) error {
-					if len(cs.PeerCertificates) != 2 {
-						return fmt.Errorf("chaîne de %d certificats, feuille et intermédiaire attendus", len(cs.PeerCertificates))
+					// Racine en dernier : la CLI l'en tire par son empreinte.
+					if len(cs.PeerCertificates) != 3 || !cs.PeerCertificates[2].Equal(e.root) {
+						return fmt.Errorf("chaîne de %d certificats, feuille, intermédiaire et racine attendus", len(cs.PeerCertificates))
 					}
 					return nil
 				},

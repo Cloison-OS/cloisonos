@@ -21,6 +21,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base32"
 	"encoding/binary"
 	"encoding/json"
@@ -42,8 +43,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Cloison-OS/cloisonos/internal/pki"
 	"github.com/Cloison-OS/cloisonos/internal/proxyproto"
-	"github.com/Cloison-OS/cloisonos/internal/tlscert"
 )
 
 const (
@@ -60,7 +61,7 @@ type env struct {
 	pass               map[string]string
 	secret             map[string]string
 	recovery           map[string][]string
-	fingerprint        string
+	roots              *x509.CertPool // racine de l'appliance, seule ancre de confiance
 	created            []func()
 }
 
@@ -228,7 +229,7 @@ func setup(t *testing.T) *env {
 	_ = os.Mkdir(runDir, 0o755)
 	_ = os.Chown(runDir, uid, gid)
 	apid := exec.Command(e.apid, "-socket", filepath.Join(runDir, "api.sock"), "-authd", authdSock,
-		"-cert", filepath.Join(apiDir, "api.crt"), "-key", filepath.Join(apiDir, "api.key"),
+		"-data", apiDir,
 		"-hosts", "localhost", "-os-release", "/var/run/os-release")
 	apid.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid)}}
 	start(apid)
@@ -238,17 +239,24 @@ func setup(t *testing.T) *env {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	pemBytes, err := os.ReadFile(filepath.Join(apiDir, "api.crt"))
+	// Racine publique écrite par l'API ; sa clé reste dans le cache scellé.
+	pemBytes, err := os.ReadFile(filepath.Join(apiDir, "root.crt"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	blk, _ := pem.Decode(pemBytes)
-	e.fingerprint = tlscert.Fingerprint(blk.Bytes)
+	root, err := x509.ParseCertificate(blk.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("empreinte de la racine : %s", pki.Fingerprint(root.Raw))
+	e.roots = x509.NewCertPool()
+	e.roots.AddCert(root)
 	return e
 }
 
 // client renvoie un client HTTP qui passe par le socket, comme le relais : en-tête
-// PROXY v2 avec l'origine voulue, puis TLS, certificat épinglé par empreinte.
+// PROXY v2 avec l'origine voulue, puis TLS, chaîne vérifiée depuis la racine.
 func (e *env) client(origin string, minTLS uint16, maxTLS uint16) *http.Client {
 	tr := &http.Transport{
 		DisableKeepAlives: true,
@@ -264,10 +272,11 @@ func (e *env) client(origin string, minTLS uint16, maxTLS uint16) *http.Client {
 			}
 			tc := tls.Client(c, &tls.Config{
 				MinVersion: minTLS, MaxVersion: maxTLS,
-				InsecureSkipVerify: true, // remplacé par l'épinglage ci-dessous
+				// Vérification standard : chaîne jusqu'à la racine et nom d'hôte (A23 § 7).
+				RootCAs: e.roots, ServerName: "localhost",
 				VerifyConnection: func(cs tls.ConnectionState) error {
-					if tlscert.Fingerprint(cs.PeerCertificates[0].Raw) != e.fingerprint {
-						return errors.New("empreinte inattendue")
+					if len(cs.PeerCertificates) != 2 {
+						return fmt.Errorf("chaîne de %d certificats, feuille et intermédiaire attendus", len(cs.PeerCertificates))
 					}
 					return nil
 				},
@@ -351,7 +360,7 @@ func TestEndToEnd(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer conn.Close()
-		tc := tls.Client(conn, &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS13})
+		tc := tls.Client(conn, &tls.Config{RootCAs: e.roots, ServerName: "localhost", MinVersion: tls.VersionTLS13})
 		_ = tc.SetDeadline(time.Now().Add(10 * time.Second))
 		if err := tc.Handshake(); err == nil {
 			t.Fatal("TLS sans en-tête PROXY accepté")

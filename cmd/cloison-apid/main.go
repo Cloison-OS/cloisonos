@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/signal"
 	"os/user"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -28,24 +29,30 @@ import (
 	"github.com/Cloison-OS/cloisonos/internal/api"
 	"github.com/Cloison-OS/cloisonos/internal/audit"
 	"github.com/Cloison-OS/cloisonos/internal/authd"
+	"github.com/Cloison-OS/cloisonos/internal/flavor"
 	"github.com/Cloison-OS/cloisonos/internal/listener"
 	"github.com/Cloison-OS/cloisonos/internal/ratelimit"
 	"github.com/Cloison-OS/cloisonos/internal/session"
 	"github.com/Cloison-OS/cloisonos/internal/status"
-	"github.com/Cloison-OS/cloisonos/internal/tlscert"
 )
 
 // version est fixée à la compilation (-ldflags "-X main.version=…").
 var version = "dev"
+
+// defaultDataDir est le répertoire d'état de l'API par défaut.
+const defaultDataDir = "/var/db/cloison/api"
 
 func main() {
 	var (
 		sock      = flag.String("socket", "/var/run/cloison/api/api.sock", "socket Unix d'écoute (répertoire propre, monté seul dans mgmt)")
 		sockGroup = flag.String("socket-group", "", "groupe du socket (celui du relais)")
 		authdSock = flag.String("authd", "/var/run/cloison/authd.sock", "socket de cloison-authd")
-		certPath  = flag.String("cert", "/var/db/cloison/api/api.crt", "certificat TLS")
-		keyPath   = flag.String("key", "/var/db/cloison/api/api.key", "clé TLS (0600)")
-		hosts     = flag.String("hosts", "", "noms et adresses du certificat généré, séparés par des virgules")
+		dataDir   = flag.String("data", "", "répertoire d'état de l'API, 0700 (défaut : "+defaultDataDir+")")
+		localKEK  = flag.String("local-kek", "", "clé du facteur KEK locale, Flex seulement (défaut : <data>/seal-local/kek)")
+		rootOut   = flag.String("root-cert", "", "racine publique de l'appliance, PEM (défaut : <data>/root.crt)")
+		certPath  = flag.String("cert", "", "obsolète (certificat provisoire) : son répertoire sert de -data si -data est vide")
+		keyPath   = flag.String("key", "", "obsolète : la clé provisoire en clair qu'il désigne est supprimée")
+		hosts     = flag.String("hosts", "", "noms, adresses et plages de l'appliance, séparés par des virgules (certificat de l'API, contraintes de noms)")
 		ttl       = flag.Duration("session-ttl", session.DefaultTTL, "durée d'une session (60 min au plus)")
 		floor     = flag.Duration("login-floor", 1500*time.Millisecond, "durée minimale d'une réponse de connexion")
 		osRelease = flag.String("os-release", "/var/run/os-release", "fichier os-release")
@@ -77,19 +84,50 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	cert, fp, created, err := tlscert.LoadOrCreate(*certPath, *keyPath, splitList(*hosts))
-	if err != nil {
-		log.Fatalf("certificat : %v", err)
-	}
-	if created {
-		log.Printf("certificat provisoire créé : %s", *certPath)
-	}
-	log.Printf("empreinte SHA-256 du certificat : %s", fp)
-
 	aud, err := audit.NewSyslog("cloison-apid")
 	if err != nil {
 		log.Fatalf("journal : %v", err)
 	}
+
+	// Mini-PKI de l'appliance (ADR-0026, A23), dans le cache scellé (ADR-0015, A3).
+	dir := *dataDir
+	if dir == "" && *certPath != "" {
+		dir = filepath.Dir(*certPath)
+	}
+	if dir == "" {
+		dir = defaultDataDir
+	}
+	if *localKEK == "" {
+		*localKEK = filepath.Join(dir, "seal-local", "kek")
+	}
+	if *rootOut == "" {
+		*rootOut = filepath.Join(dir, "root.crt")
+	}
+	fl := flavor.Effective(osVariant(*osRelease))
+	sealed, err := openSeal(filepath.Join(dir, "seal"), *localKEK, fl, aud)
+	if err != nil {
+		log.Fatalf("cache scellé : %v", err)
+	}
+	defer sealed.Close()
+	certs, created, err := newCertSource(sealed, splitList(*hosts), aud)
+	if err != nil {
+		log.Fatalf("PKI : %v", err)
+	}
+	if created {
+		log.Printf("autorité de l'appliance créée (%s, KEK locale : ne résiste pas à une copie du disque)", fl)
+	}
+	if err := writeRoot(*rootOut, certs.ca.RootPEM()); err != nil {
+		log.Fatalf("racine : %v", err)
+	}
+	// La clé du certificat provisoire (avant la mini-PKI) était en clair : elle ne
+	// sert plus.
+	if *keyPath != "" {
+		if err := os.Remove(*keyPath); err == nil {
+			aud.Event("tls.legacy_key.removed", "path", *keyPath)
+		}
+	}
+	log.Printf("empreinte SHA-256 de la racine de l'appliance : %s", certs.ca.RootFingerprint())
+	log.Printf("racine publique : %s ; certificat de l'API pour %s", *rootOut, strings.Join(certs.names, ","))
 
 	gid := -1
 	if *sockGroup != "" {
@@ -125,8 +163,9 @@ func main() {
 	hs := &http.Server{
 		Handler: srv.Handler(),
 		TLSConfig: &tls.Config{
-			MinVersion:   tls.VersionTLS13,
-			Certificates: []tls.Certificate{cert},
+			MinVersion: tls.VersionTLS13,
+			// Chaîne complète (feuille, intermédiaire « services »), renouvelée à chaud.
+			GetCertificate: certs.getCertificate,
 			// Profil TLS (ADR-0009) : hybride post-quantique d'abord, puis P-384 et
 			// P-256. Suites : AES-256-GCM et AES-128-GCM (fips140=on, non réglable
 			// en TLS 1.3 dans crypto/tls).
@@ -157,6 +196,21 @@ func main() {
 		}
 	}()
 	go func() {
+		t := time.NewTicker(time.Hour)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if err := certs.maintain(); err != nil {
+					log.Printf("renouvellement des certificats : %v", err)
+					audit.Alert(aud, "pki.renewal.failed", "reason", err.Error())
+				}
+			}
+		}
+	}()
+	go func() {
 		<-ctx.Done()
 		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -180,4 +234,14 @@ func splitList(s string) []string {
 		}
 	}
 	return out
+}
+
+// osVariant lit la variante (Flex, Locked) d'os-release ; vide si illisible.
+func osVariant(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	return status.ParseOSRelease(f)["VARIANT"]
 }

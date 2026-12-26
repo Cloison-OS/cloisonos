@@ -25,7 +25,9 @@ jobs:
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: go.mod
+          # Dernière 1.26.x : go.mod porte « go 1.26.0 » (exigé par golang.org/x/crypto),
+          # que go-version-file figerait à 1.26.0.
+          go-version: "1.26"
           cache: false
 
       - name: Format (gofmt)
@@ -33,17 +35,24 @@ jobs:
           out=$(gofmt -l .)
           if [ -n "$out" ]; then echo "À reformater :"; echo "$out"; exit 1; fi
 
-      - name: Aucune dépendance externe
+      - name: Dépendances (golang.org/x seulement, vendorisées)
         run: |
-          if grep -q '^require' go.mod; then echo "Dépendance externe dans go.mod"; exit 1; fi
+          go mod verify
+          go mod vendor
+          if [ -n "$(git status --porcelain -- go.mod go.sum vendor)" ]; then echo "vendor/ non à jour (go mod vendor)"; git status --short; exit 1; fi
+          if grep '^# ' vendor/modules.txt | grep -v '^# golang.org/x/'; then echo "Dépendance hors de golang.org/x"; exit 1; fi
 
       - name: Vet (Linux et FreeBSD, test e2e compris)
         run: |
           go vet ./...
           GOOS=freebsd GOARCH=amd64 go vet -tags e2e ./...
+          GOOS=freebsd GOARCH=amd64 go vet -tags locked ./...
 
       - name: Tests (détecteur de concurrence)
         run: go test -race -count=1 ./...
+
+      - name: Tests de la flavor Locked (étiquette locked)
+        run: go test -count=1 -tags locked ./...
 
       - name: Compilation statique pour FreeBSD
         env:

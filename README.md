@@ -1,6 +1,6 @@
 # cloisonos
 
-Monorepo Go du plan de contrôle : API, CLI `cloison`, agents `cloison-init` et `cloison-secretd`, console, schéma déclaratif partagé. Go seul, **sans dépendance externe** (bibliothèque standard), binaires statiques.
+Monorepo Go du plan de contrôle : API, CLI `cloison`, agents `cloison-init` et `cloison-secretd`, console, schéma déclaratif partagé. Go seul, binaires statiques. Bibliothèque standard, plus `golang.org/x` seulement, vendorisé (`vendor/`, ADR-0013) : aujourd'hui `golang.org/x/crypto/argon2`, pour le facteur « opérateur » du cache scellé.
 
 - **Phase** : squelette v0 (#18), une version minimale de bout en bout pour valider le concept.
 - **Décisions** : API en Go dans `system`, sur socket Unix ; relais L4 dans `mgmt` ; TLS terminé dans l'API ; jetons de 15 min ([ADR-0013](https://github.com/Cloison-OS/docs/blob/main/docs/decisions/ADR-0013-api-language.md), [ADR-0025 § 5](https://github.com/Cloison-OS/docs/blob/main/docs/decisions/ADR-0025-bootstrap-default-enclaves.md), [ADR-0018](https://github.com/Cloison-OS/docs/blob/main/docs/decisions/ADR-0018-authentication.md)).
@@ -16,7 +16,11 @@ Le démon tourne sans privilège et refuse de démarrer en root. Il n'écoute qu
   - suites AES-256-GCM et AES-128-GCM ;
   - échange de clés X25519MLKEM768, P-384, P-256.
 
-  Les suites sont imposées par le module **FIPS 140-3** de Go, inscrit dans le binaire (`godebug fips140=on` dans `go.mod`). Le démon refuse de démarrer si on le désactive au lancement. Le certificat ECDSA P-384 est généré au premier démarrage, en attendant la mini-PKI. Son empreinte SHA-256 est journalisée, pour la console et l'épinglage par la CLI.
+  Les suites sont imposées par le module **FIPS 140-3** de Go, inscrit dans le binaire (`godebug fips140=on` dans `go.mod`). Le démon refuse de démarrer si on le désactive au lancement.
+- **Certificat** : émis par la mini-PKI de l'appliance (intermédiaire « services », 90 jours, renouvelé à chaud au dernier tiers de sa vie, voir plus bas). L'API sert la chaîne complète (feuille et intermédiaire). Elle journalise à la console l'**empreinte SHA-256 de la racine**, que la CLI épinglera, et écrit la racine publique dans `<data>/root.crt`.
+  - `-data` (défaut `/var/db/cloison/api`, 0700) : cache scellé (`seal/`), clé du facteur KEK locale (`seal-local/kek`, ou `-local-kek`) et racine publique (ou `-root-cert`). Les anciennes options `-cert` et `-key` sont obsolètes : le répertoire de `-cert` sert de `-data` si `-data` est absent, et la clé provisoire en clair désignée par `-key` est supprimée.
+  - `-hosts` : noms, adresses et plages de l'appliance. Ils forment les contraintes de noms de l'intermédiaire « services » (avec `cloison.internal`) et les noms du certificat de l'API (`api.cloison.internal` si vide). S'ils changent, l'intermédiaire est recertifié et le certificat réémis.
+  - **Flavor** : la KEK locale n'est admise qu'en Flex. Un binaire compilé avec l'étiquette `locked`, ou un `os-release` en `VARIANT=Locked`, refuse de démarrer tant que les autres facteurs ne sont pas câblés.
 - **Identifiants** : vérifiés par `cloison-authd` (dépôt helpers), seul composant privilégié. Seuls les membres de `cloison-admin` sont admis ; le compte initial est refusé (console seulement).
 
 | Route | Rôle |
@@ -90,13 +94,39 @@ Trois paquets, sans privilège. Seul `cloison-pfd` (dépôt helpers) touche à p
 
 `cloison-apid` n'instancie pas encore le `Manager` : il n'y a pas encore de déclaration de tunnels dans l'API. `GET /v0/automatic` rend donc une liste vide, et les routes par Enclave répondent 404.
 
+## Cache scellé : `internal/seal` (ADR-0015, A3)
+
+Hiérarchie DEK → KEK → facteur de scellement. Destiné à passer dans `cloison-secretd` (#9).
+
+- **Clés** : la DEK (32 octets) chiffre les objets ; la KEK (32 octets, tirée au hasard, propre à l'appliance) chiffre la DEK ; chaque facteur scelle la KEK, un seul suffit à ouvrir.
+- **Algorithmes** : AES-256-GCM à nonce aléatoire, clés dérivées par HKDF-SHA-384 avec un pepper compilé fixe (séparation des usages, jamais une clé à lui seul) et un libellé par usage. Chaque objet est lié à son nom.
+- **Rotation de la KEK** : deux emplacements numérotés (courant, précédent). Une rotation rechiffre la seule DEK ; si le cache s'ouvre par la KEK précédente, la courante est remplacée.
+- **Facteurs** : KEK locale (fichier 0600, Flex seulement, refusée en Locked) ; opérateur (phrase de passe étirée par Argon2id, RFC 9106, puis HKDF ; Argon2id n'est pas approuvé FIPS 140-3 et ne sert qu'à dériver la clé de déverrouillage). TPM, pair du cluster et Transit : interface seulement.
+- **Sur disque** : `keystore.json` (format versionné : DEK chiffrée, KEK scellées) et `objects/`, en 0600 dans des répertoires 0700, par écriture atomique. Rien en clair. Les clés en mémoire sont effacées au mieux.
+
+## Mini-PKI : `internal/pki` (ADR-0026, A23)
+
+ECDSA P-384 et SHA-384 seulement. Clés et état dans le cache scellé (`pki.state`). Destinée à passer dans `cloison-secretd` (#9).
+
+| Autorité | Durée | Rôle et contraintes |
+|---|---|---|
+| Racine | 10 ans | longueur de chemin 1 ; ne signe que les intermédiaires et les CRL |
+| « services » | 2 ans | serveurs de l'appliance (serverAuth, clientAuth pour les nœuds) ; contraintes de noms critiques : noms et plages de `-hosts`, `cloison.internal` ; aucune adresse si aucune n'est déclarée |
+| « identités » | 2 ans | clients (clientAuth seulement) ; contraintes excluant tout nom DNS et toute adresse |
+| « déverrouillage » | 2 ans | point de déverrouillage en mode dégradé (A4.4), mêmes contraintes que « services » |
+
+- **Émission** : serveurs 90 jours (paire générée sur l'appliance, ou demande PKCS #10) ; automatisation mTLS 24 h au plus ; nomades 1 an ; déverrouillage 30 jours (proposé). Une demande doit porter une clé P-384 signée en ECDSA-SHA384, signature vérifiée ; ses noms sont ignorés. Numéros de série de 128 bits aléatoires, SKID en SHA-256 (RFC 7093). Chaque certificat est vérifié depuis la racine seule avant d'être rendu ; une feuille ne dépasse pas son intermédiaire.
+- **Révocation** : registre des certificats « identités », révocation par numéro de série, CRL signée par « identités », numéro croissant, 7 jours de validité ; les certificats expirés en sortent.
+- **Renouvellement** : `NeedsRenewal` (dernier tiers de la vie) ; les intermédiaires sont recertifiés avec la même clé, les certificats émis restent valables.
+- **Audit** : initialisation (empreinte de la racine), chaque émission, renouvellement, révocation et CRL.
+
 ## Contrôles
 
 - CI (Linux) :
   - `gofmt` ;
-  - absence de dépendance externe ;
-  - `go vet` pour Linux et FreeBSD ;
-  - `go test -race` ;
+  - dépendances limitées à `golang.org/x`, vérifiées et vendorisées (`go mod vendor` sans écart) ;
+  - `go vet` pour Linux et FreeBSD, flavor Locked comprise ;
+  - `go test -race`, puis les tests avec l'étiquette `locked` ;
   - compilation statique pour FreeBSD.
 - Bout en bout ([test/e2e](test/e2e/e2e_test.go)) : en root sur un FreeBSD de test (builder du banc), jamais sur l'appliance. Le test utilise le vrai `cloison-authd`, PAM, `pam_cloison_totp` et de vrais comptes, puis supprime tout :
 
@@ -119,6 +149,14 @@ Trois paquets, sans privilège. Seul `cloison-pfd` (dépôt helpers) touche à p
 - **Attribution des identifiants numériques** (incrémentaux, jamais réutilisés) : elle revient au magasin d'objets de l'API, à écrire ; le générateur et le `Manager` les reçoivent.
 - **Résolveur** : `peerdns.Stub` interroge `127.0.0.1:53` par défaut ; l'accès de l'API, dans `system`, au résolveur de `mgmt` reste à définir.
 - **Mesure des limites du mode ANY** sur le banc, et plafond de débit nomade (tâche future de l'ADR).
+
+## Reste à faire pour la mini-PKI (#37)
+
+- **CLI** (#34) : épingler l'empreinte de la racine et vérifier chaîne et nom d'hôte (ADR-0018, révision du 2026-12-24).
+- **Image** (dépôt build) : passer `-data` au lieu de `-cert` et `-key` dans le script rc, et dédier un dataset à la clé locale.
+- **Déverrouillage** : facteur opérateur au démarrage (API, console), mode dégradé servi par l'intermédiaire « déverrouillage », TPM, pair, Transit ; rotation de la KEK à chaque version de l'OS et après restauration.
+- **Émissions par l'API** (Certificates Administrators), publication de la CRL pour charon, rotation de clé des intermédiaires, racine signée par une PKI d'entreprise (A23 § 8).
+- **Déplacement dans `cloison-secretd`** (#9).
 
 ## Reste à faire pour #19
 

@@ -146,7 +146,7 @@ Les Enclaves (jails VNET) n'existent pas encore dans l'image : la configuration 
 | `edge` | la passerelle de son interface (WAN) |
 | toute autre Enclave | par `edge` |
 
-Étape intermédiaire : tant que l'hôte porte tout le réseau, il n'a qu'une route par défaut par famille, celle de `edge` d'abord, puis celle de `mgmt`. Une passerelle déclarée sur l'interface d'une autre Enclave ne sert pas de route par défaut à cette Enclave.
+Étape intermédiaire : tant que l'hôte porte tout le réseau, il n'a qu'une route par défaut par famille, celle de `edge` d'abord, puis celle de `mgmt`. Si `edge` est en DHCP, sa route vient du bail, et la passerelle statique de `mgmt` n'est pas écrite pour l'hôte (`network.gateway.ignored`) ; elle reste dans `interfaces.json`, pour l'Enclave. Une passerelle déclarée sur l'interface d'une autre Enclave ne sert pas de route par défaut à cette Enclave.
 
 ### Rattachement des interfaces aux Enclaves (ADR-0025 § 3)
 

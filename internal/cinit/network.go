@@ -132,14 +132,18 @@ func renderNetwork(instance string, nw *plan.Network, assigned []ifsel.Assignmen
 	}
 	sort.SliceStable(order, func(a, b int) bool { return rank(order[a]) < rank(order[b]) })
 	var def4, def6 string
+	// lease4 : une interface mieux placée est en DHCP, sa passerelle viendra du bail.
+	// Une passerelle statique moins bien placée ne lui dispute pas la route de l'hôte.
+	lease4 := false
 	for _, h := range order {
-		if h.gw4.IsValid() {
-			if def4 == "" {
-				def4 = h.gw4.String()
-				j.Event("network.gateway.applied", "interface", h.name, "family", "ipv4", "gateway", def4)
-			} else {
-				audit.Alert(j, "network.gateway.ignored", "interface", h.name, "family", "ipv4", "reason", "single_default_route")
-			}
+		switch {
+		case h.gw4.IsValid() && def4 == "" && !lease4:
+			def4 = h.gw4.String()
+			j.Event("network.gateway.applied", "interface", h.name, "family", "ipv4", "gateway", def4)
+		case h.gw4.IsValid():
+			audit.Alert(j, "network.gateway.ignored", "interface", h.name, "family", "ipv4", "reason", "single_default_route")
+		case h.dhcp4 && def4 == "":
+			lease4 = true
 		}
 		if h.gw6.IsValid() {
 			if def6 == "" {

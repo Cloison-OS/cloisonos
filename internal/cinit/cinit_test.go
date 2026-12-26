@@ -251,8 +251,9 @@ func TestLocalAndFinalFlex(t *testing.T) {
 	if got := e.read("rc.conf.d/network"); got != wantNet {
 		t.Errorf("network =\n%s", got)
 	}
+	// Hôte : la route par défaut reste celle de edge, donnée par son bail DHCP. La
+	// passerelle de mgmt n'y entre pas ; elle est gardée pour l'Enclave (interfaces.json).
 	wantRt := "# Écrit par cloison-init pour l'instance iid-essai-01 : ne pas modifier.\n" +
-		"defaultrouter=\"10.0.3.2\"\n" +
 		"static_routes=\"cinit0\"\n" +
 		"route_cinit0=\"-net 10.9.0.0/16 10.0.3.254\"\n"
 	if got := e.read("rc.conf.d/routing"); got != wantRt {
@@ -326,8 +327,7 @@ func TestLocalAndFinalFlex(t *testing.T) {
 		{"event=network.address.refused", "interface=vtnet1", "address=192.0.2.7/24", "reason=not_private_range", "level=alert"},
 		{"event=network.applied", "interface=vtnet1", "ipv4=1", "ipv6=1"},
 		{"event=network.dns.ignored", "reason=dns_over_tls_only"},
-		// La passerelle de mgmt sert de route par défaut : edge n'en déclare pas.
-		{"event=network.gateway.applied", "interface=vtnet1", "gateway=10.0.3.2"},
+		{"event=network.gateway.ignored", "interface=vtnet1", "family=ipv4", "reason=single_default_route", "level=alert"},
 		{"event=hostname.applied", "hostname=fw-par1-a"},
 		{"event=write_file.applied", "mode=0600", "size=16"},
 		{"event=command.executed", "kind=bootcmd", "index=0", "status=0"},
@@ -740,6 +740,37 @@ func TestLeaseCheck(t *testing.T) {
 		if err := e.r.LeaseCheck("vtnet1", "10.0.3.15"); err != nil {
 			t.Errorf("attribution %q : bail privé refusé", bad)
 		}
+	}
+}
+
+func TestHostDefaultRoute(t *testing.T) {
+	render := func(nw *plan.Network, ifs []ifsel.Interface) string {
+		a, _, _ := ifsel.Default(ifs)
+		return renderNetwork("i-1", nw, a, ifs, &audit.Memory{}).routing
+	}
+	// Mono-interface (mgmt) avec passerelle statique : c'est la route de l'hôte.
+	got := render(&plan.Network{Interfaces: []plan.NetInterface{{ID: "a", Name: "vtnet0", Addresses: []string{"10.0.3.20/24"}, Gateway4: "10.0.3.2"}}}, twoIfs[:1])
+	if !strings.Contains(got, "defaultrouter=\"10.0.3.2\"\n") {
+		t.Errorf("mono-interface : routing =\n%s", got)
+	}
+	// edge sans configuration, mgmt avec passerelle : mgmt donne la route de l'hôte.
+	got = render(&plan.Network{Interfaces: []plan.NetInterface{{ID: "a", Name: "vtnet1", Addresses: []string{"10.0.3.20/24"}, Gateway4: "10.0.3.2"}}}, twoIfs)
+	if !strings.Contains(got, "defaultrouter=\"10.0.3.2\"\n") {
+		t.Errorf("mgmt seule configurée : routing =\n%s", got)
+	}
+	// edge en DHCP : sa route vient du bail, la passerelle statique de mgmt n'est pas écrite.
+	got = render(&plan.Network{Interfaces: []plan.NetInterface{
+		{ID: "a", Name: "vtnet1", Addresses: []string{"10.0.3.20/24"}, Gateway4: "10.0.3.2"},
+		{ID: "b", Name: "vtnet0", DHCP4: true}}}, twoIfs)
+	if strings.Contains(got, "defaultrouter") {
+		t.Errorf("edge en DHCP : routing =\n%s", got)
+	}
+	// edge avec passerelle statique : elle l'emporte sur mgmt, même en DHCP.
+	got = render(&plan.Network{Interfaces: []plan.NetInterface{
+		{ID: "a", Name: "vtnet1", DHCP4: true},
+		{ID: "b", Name: "vtnet0", Addresses: []string{"203.0.113.10/24"}, Gateway4: "203.0.113.1"}}}, twoIfs)
+	if !strings.Contains(got, "defaultrouter=\"203.0.113.1\"\n") {
+		t.Errorf("edge statique : routing =\n%s", got)
 	}
 }
 

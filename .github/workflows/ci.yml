@@ -35,12 +35,23 @@ jobs:
           out=$(gofmt -l .)
           if [ -n "$out" ]; then echo "À reformater :"; echo "$out"; exit 1; fi
 
-      - name: Dépendances (golang.org/x seulement, vendorisées)
+      # Dépendances : chaque module est admis au cas par cas, par son nom, après validation.
+      # Aucun préfixe n'est admis en général, pas même golang.org/x/. Tout module absent de
+      # la liste, dépendance transitive comprise, fait échouer la CI.
+      - name: Dépendances (liste explicite des modules admis, vendorisées)
         run: |
           go mod verify
           go mod vendor
           if [ -n "$(git status --porcelain -- go.mod go.sum vendor)" ]; then echo "vendor/ non à jour (go mod vendor)"; git status --short; exit 1; fi
-          if grep '^# ' vendor/modules.txt | grep -v '^# golang.org/x/'; then echo "Dépendance hors de golang.org/x"; exit 1; fi
+          allowed="go.yaml.in/yaml/v3 golang.org/x/crypto golang.org/x/sys"
+          bad=0
+          for m in $(grep '^# ' vendor/modules.txt | cut -d' ' -f2); do
+            case " $allowed " in
+              *" $m "*) ;;
+              *) echo "Dépendance non admise : $m"; bad=1 ;;
+            esac
+          done
+          exit "$bad"
 
       - name: Vet (Linux et FreeBSD, test e2e compris)
         run: |
@@ -54,6 +65,12 @@ jobs:
       - name: Tests de la flavor Locked (étiquette locked)
         run: go test -count=1 -tags locked ./...
 
+      - name: Fuzz de l'analyseur de cloison-init (court)
+        run: |
+          for f in FuzzCloudConfig FuzzNetworkConfig FuzzConfigDrive FuzzMetaData; do
+            go test ./internal/cinit/plan -run '^$' -fuzz "^$f\$" -fuzztime 20s
+          done
+
       - name: Tests de la CLI en binaire de test (étiquette e2e)
         run: go test -race -count=1 -tags e2e ./internal/cli
 
@@ -65,6 +82,8 @@ jobs:
         run: |
           go build -trimpath -ldflags "-s -w -X main.version=${GITHUB_SHA::12}" -o cloison-apid ./cmd/cloison-apid
           go build -trimpath -ldflags "-s -w -X main.version=${GITHUB_SHA::12}" -o cloison-relayd ./cmd/cloison-relayd
+          go build -trimpath -ldflags "-s -w -X main.version=${GITHUB_SHA::12}" -o cloison-init ./cmd/cloison-init
+          go build -trimpath -tags locked -ldflags "-s -w -X main.version=${GITHUB_SHA::12}" -o cloison-init-locked ./cmd/cloison-init
           GOOS=freebsd go test -tags e2e -c -o e2e.test ./test/e2e
 
       - name: Compilation de la CLI (Linux, FreeBSD, macOS, Windows)

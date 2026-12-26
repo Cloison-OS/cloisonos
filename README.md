@@ -1,6 +1,14 @@
 # cloisonos
 
-Monorepo Go du plan de contrôle : API, CLI `cloison`, agents `cloison-init` et `cloison-secretd`, console, schéma déclaratif partagé. Go seul, binaires statiques. Bibliothèque standard, plus `golang.org/x` seulement, vendorisé (`vendor/`, ADR-0013) : aujourd'hui `golang.org/x/crypto/argon2`, pour le facteur « opérateur » du cache scellé.
+Monorepo Go du plan de contrôle : API, CLI `cloison`, agents `cloison-init` et `cloison-secretd`, console, schéma déclaratif partagé. Go seul, binaires statiques. Bibliothèque standard, plus quelques dépendances, vendorisées (`vendor/`, ADR-0013).
+
+**Dépendances** : il n'y a pas de politique générale. Chaque module est validé au cas par cas par le porteur, puis inscrit par son nom dans la liste que contrôle la CI ; aucun préfixe n'est admis en bloc, pas même `golang.org/x/`. Un module absent de la liste, dépendance transitive comprise, fait échouer la CI.
+
+| Module admis | Usage |
+|---|---|
+| `golang.org/x/crypto` | `argon2`, pour le facteur « opérateur » du cache scellé |
+| `golang.org/x/sys` | dépendance de `golang.org/x/crypto` (détection du processeur) |
+| `go.yaml.in/yaml/v3` | analyse YAML de `cloison-init`, exécutée dans un processus sans privilège (validée le 2026-12-26) |
 
 - **Phase** : squelette v0 (#18), une version minimale de bout en bout pour valider le concept.
 - **Décisions** : API en Go dans `system`, sur socket Unix ; relais L4 dans `mgmt` ; TLS terminé dans l'API ; jetons de 15 min ([ADR-0013](https://github.com/Cloison-OS/docs/blob/main/docs/decisions/ADR-0013-api-language.md), [ADR-0025 § 5](https://github.com/Cloison-OS/docs/blob/main/docs/decisions/ADR-0025-bootstrap-default-enclaves.md), [ADR-0018](https://github.com/Cloison-OS/docs/blob/main/docs/decisions/ADR-0018-authentication.md)).
@@ -20,7 +28,7 @@ Le démon tourne sans privilège et refuse de démarrer en root. Il n'écoute qu
 - **Certificat** : émis par la mini-PKI de l'appliance (intermédiaire « services », 90 jours, renouvelé à chaud au dernier tiers de sa vie, voir plus bas). L'API sert la chaîne complète : feuille, intermédiaire et racine, dont la CLI tire la racine par son empreinte (voir la CLI plus bas). Elle journalise à la console l'**empreinte SHA-256 de la racine**, que la CLI épinglera, et écrit la racine publique dans `<data>/root.crt`.
   - `-data` (défaut `/var/db/cloison/api`, 0700) : cache scellé (`seal/`), clé du facteur KEK locale (`seal-local/kek`, ou `-local-kek`) et racine publique (ou `-root-cert`). Les anciennes options `-cert` et `-key` sont obsolètes : le répertoire de `-cert` sert de `-data` si `-data` est absent, et la clé provisoire en clair désignée par `-key` est supprimée.
   - `-hosts` : noms, adresses et plages de l'appliance. Ils forment les contraintes de noms de l'intermédiaire « services » (avec `cloison.internal`) et les noms du certificat de l'API (`api.cloison.internal` si vide). S'ils changent, l'intermédiaire est recertifié et le certificat réémis.
-  - **Flavor** : la KEK locale n'est admise qu'en Flex. Un binaire compilé avec l'étiquette `locked`, ou un `os-release` en `VARIANT=Locked`, refuse de démarrer tant que les autres facteurs ne sont pas câblés.
+  - **Flavor** : la KEK locale n'est admise qu'en Flex. La flavor a une seule source, le fichier `/etc/cloison/flavor` (`-flavor`, paquet `internal/flavor`) : absent, illisible ou douteux, elle est Locked. Un binaire compilé avec l'étiquette `locked` est Locked quel que soit le fichier. En Locked, l'API refuse de démarrer tant que les autres facteurs ne sont pas câblés. `GET /v0/status` rend cette flavor, et non plus la variante d'`os-release`, qui n'est qu'un affichage.
 - **Identifiants** : vérifiés par `cloison-authd` (dépôt helpers), seul composant privilégié. Seuls les membres de `cloison-admin` sont admis ; le compte initial est refusé (console seulement).
 
 | Route | Rôle |
@@ -53,6 +61,195 @@ Seule voie réseau vers l'API (ADR-0025 § 5). Il ne déchiffre rien, ne garde a
 - **Limites** : 256 connexions simultanées (4096 au plus), 32 par origine, 2 min d'inactivité mesurée sur les deux sens (10 min au plus), 15 min de durée de vie (1 h au plus).
 - **Transmission** : en-tête PROXY v2 (adresse du client), puis copie des octets dans les deux sens, avec demi-fermeture.
 
+## cloison-init : initialisation compatible cloud-init (#8, #27)
+
+Agent lancé par rc à chaque démarrage, qui **n'intervient qu'au démarrage initial** de l'appliance ([ADR-0014](https://github.com/Cloison-OS/docs/blob/main/docs/decisions/ADR-0014-cloison-init.md)). Il remplace nuageinit et son interpréteur Lua, retirés de l'image (B7). Version minimale : datasources sans réseau, sous-ensemble de `#cloud-config`, rattachement des interfaces aux Enclaves, premier schéma du namespace `cloison:`.
+
+**cloud-init porte le socle, jamais de secret.** Mots de passe, clés SSH, comptes et graines sont refusés et journalisés : le compte initial se crée sur la console (ADR-0018, B29), et l'image n'a aucun SSH (ADR-0029).
+
+### Deux étapes
+
+| Étape | Script rc | Quand | Rôle |
+|---|---|---|---|
+| `cloison-init local` | `cloison_init` | avant `hostname` et `netif` | lecture du datasource, analyse, rattachement des interfaces, réseau et nom de l'hôte, `write_files`, `bootcmd` |
+| `cloison-init final` | `cloison_init_final` | après `LOGIN` et `syslogd` | rejeu du journal d'audit vers syslog, `runcmd`, présentation à l'API de la déclaration `cloison:` |
+
+- **Démarrage initial seulement** : dès qu'un plan a été appliqué, en entier ou en partie, l'appliance est initialisée (`/var/db/cloison-init/state.json`) et cloison-init ne rejoue plus rien. Tout ce qu'il applique est persistant (fichiers `rc.conf.d`, fichiers d'état) : rien n'est à réappliquer à chaque démarrage. `bootcmd` ne s'exécute donc qu'une fois (cloud-init le rejoue à chaque démarrage).
+- **Identifiant d'instance différent** (VM clonée, seed modifié) sur une appliance initialisée : le datasource est relu à chaque démarrage pour le détecter, une alerte `instance.ignored` est journalisée, et **rien n'est appliqué**.
+- **Seul rejeu : la réinitialisation**, demandée depuis la console. C'est un retour aux paramètres d'usine, avec effacement des disques : le répertoire d'état disparaît, et le démarrage suivant redevient un démarrage initial. Elle n'est pas dans cloison-init. Son point d'entrée est le marqueur d'état `state.json` (`cinit.Initialized`) : tant qu'il existe, rien n'est rejoué ; effacé, le datasource est rejoué. À ne pas confondre avec le redémarrage sur une configuration antérieure, qui ne concerne pas cloison-init.
+- **Seule action répétée** : la déclaration `cloison:` en attente est présentée à l'API à chaque démarrage, jusqu'à ce qu'elle l'applique. Ce n'est pas un rejeu du datasource : c'est la suite de l'initialisation, que l'API seule peut conclure.
+- **Sans datasource** au démarrage initial : attribution par défaut des interfaces et DHCP IPv4 (instance `iid-datasource-none`).
+- **Datasource présent mais refusé** (illisible, sans identifiant d'instance valide) : rien n'est configuré, pas même le réseau par défaut. L'appliance n'est pas initialisée, et l'essai reprend au démarrage suivant.
+- **Plan appliqué en partie** (une déclaration ou un réseau refusé, par exemple) : l'appliance est initialisée quand même (`result: partial`). Corriger le seed ne suffit pas : il faut la console, puis la réinitialisation.
+
+### Datasources
+
+Sans réseau seulement (ADR-0025, B16) : `system` n'a jamais de réseau.
+
+- **NoCloud** : volume étiqueté `cidata` (casse indifférente), en `cd9660` ou `msdosfs` ; fichiers `meta-data`, `user-data`, `network-config`.
+- **ConfigDrive** : volume étiqueté `config-2` ; `openstack/latest/meta_data.json`, `user_data`, `network_data.json`.
+- NoCloud passe avant ConfigDrive. Le volume est monté en lecture seule (`ro,noexec,nosuid`) dans `/var/db/cloison-init/mnt`, lu, puis démonté, y compris en cas d'erreur ; un montage resté d'une exécution interrompue est défait d'abord.
+- Les fichiers sont lus sans suivre aucun lien symbolique, ni sur le fichier ni sur les répertoires du chemin. Tailles maximales : 64 Kio (`meta-data`), 1 Mio (`user-data`), 256 Kio (réseau).
+- Les datasources HTTP des fournisseurs (Scaleway, OpenStack, AWS) seront lus depuis la jail qui porte l'interface : seule l'interface `source.Source` existe.
+
+### Analyse hors de root
+
+L'analyse des données venues de l'extérieur (YAML, JSON) est le code le plus exposé. Elle tourne dans un processus à part (`cloison-init parse`) :
+
+- sous l'utilisateur `nobody` ;
+- en **mode capacité de Capsicum** (`cap_enter`) : ni fichier, ni réseau, seulement son entrée et sa sortie ;
+- avec une durée et des tailles bornées.
+
+Le processus root lit les fichiers, puis **contrôle de nouveau** le plan reçu (`plan.Validate`) avant de l'appliquer : nom d'hôte, noms d'interface, adresses, chemins, modes. Les valeurs écrites dans `rc.conf.d` sont reconstruites à partir d'adresses analysées et de noms validés, jamais copiées.
+
+YAML strict : un seul document ; ancres, alias, fusions (`<<`) et étiquettes hors du schéma de base refusés ; clés en double refusées ; profondeur limitée à 24. La bibliothèque `go.yaml.in/yaml/v3` (maintenue par le projet YAML, sans dépendance) ne s'exécute que dans ce processus enfermé.
+
+### Sous-ensemble de `#cloud-config`
+
+Seul le format `#cloud-config` est accepté. Un script (`#!`), une archive MIME, un `#include` ou des données compressées sont refusés.
+
+| Clé | Traitement |
+|---|---|
+| `hostname`, `fqdn` | appliqués (`/etc/rc.conf.d/hostname`) ; `fqdn` l'emporte ; à défaut, `local-hostname` de `meta-data` |
+| `write_files` | **Flex seulement**. `path`, `content`, `encoding` (`b64`), `permissions` (0777 au plus), `owner`, `append`. Écriture atomique ; un lien symbolique à la destination est remplacé, jamais suivi |
+| `bootcmd`, `runcmd` | **Flex seulement**, refusés en Locked (ADR-0010). Exécutés une fois, par `/bin/sh`, sous root. Une liste d'arguments est exécutée telle quelle. Sortie dans `/var/log/cloison-init-output.log` (0600) |
+| `cloison` | namespace d'extension, voir plus bas |
+| `password`, `chpasswd`, `ssh_authorized_keys`, `ssh_keys`, `ssh_import_id`, `random_seed` | **refusées**, motif `credential` |
+| `ssh_pwauth`, `ssh_genkeytypes`, `disable_root`… | **refusées**, motif `no_ssh` |
+| `users`, `groups`, `user` | **refusées**, motif `account` |
+| `packages`, `ntp`, `timezone`, `mounts`… | ignorées, motif `unsupported` |
+| toute autre clé | ignorée, motif `unknown` |
+
+Rien n'est ignoré en silence : chaque clé refusée ou ignorée laisse un événement d'audit.
+
+**Flavor** : une seule source pour tous les binaires, le fichier `/etc/cloison/flavor` posé par l'image (une ligne, `Flex` ou `Locked`), lu par le paquet `internal/flavor`. Absent, illisible, mal formé, modifiable par un autre que root ou lien symbolique : **Locked**, la plus restrictive. L'étiquette de compilation `locked` reste prioritaire : un binaire Locked est Locked quel que soit le fichier, et ne contient pas le code qui exécute les commandes.
+
+### Réseau
+
+`network-config` en versions 1 et 2, et `network_data.json` d'OpenStack :
+
+- DHCP IPv4, adresses statiques IPv4 et IPv6, passerelles, routes statiques, MTU ;
+- interface désignée par son nom FreeBSD (`vtnet0`) ou par son adresse MAC ; un nom Linux (`eth0`) ne correspond à rien, il faut alors l'adresse MAC ;
+- **les serveurs DNS fournis sont ignorés et journalisés** : la plateforme ne résout qu'en DNS over TLS vers ses résolveurs (ADR-0031) ;
+- DHCPv6, SLAAC, agrégats, ponts et VLAN : hors de ce lot (ignorés ou refusés, toujours journalisés) ;
+- une configuration fournie mais invalide est **refusée en entier** : aucune interface n'est configurée, plutôt qu'un réseau partiel ou un repli sur DHCP ;
+- sans configuration réseau : DHCP IPv4 sur chaque interface rattachée à une Enclave.
+
+Les Enclaves (jails VNET) n'existent pas encore dans l'image : la configuration est écrite pour l'hôte, dans `/etc/rc.conf.d/network` et `/etc/rc.conf.d/routing`, que `netif`, `dhclient` et `routing` lisent. `ifconfig_DEFAULT` y est vidé : une interface sans Enclave reste inactive.
+
+**Route par défaut : par Enclave.** C'est la cible, écrite dans `interfaces.json` (`enclaves`) pour le jalon Enclaves :
+
+| Enclave | Route par défaut |
+|---|---|
+| `system` | aucune : il n'émet ni ne reçoit aucun trafic |
+| `mgmt` | la passerelle du réseau d'administration, celle de son interface |
+| `edge` | la passerelle de son interface (WAN) |
+| toute autre Enclave | par `edge` |
+
+Étape intermédiaire : tant que l'hôte porte tout le réseau, il n'a qu'une route par défaut par famille, celle de `edge` d'abord, puis celle de `mgmt`. Si `edge` est en DHCP, sa route vient du bail, et la passerelle statique de `mgmt` n'est pas écrite pour l'hôte (`network.gateway.ignored`) ; elle reste dans `interfaces.json`, pour l'Enclave. Une passerelle déclarée sur l'interface d'une autre Enclave ne sert pas de route par défaut à cette Enclave.
+
+### Rattachement des interfaces aux Enclaves (ADR-0025 § 3)
+
+- **Sans déclaration** : `byOrder`. Rang 0 → `edge` (WAN), rang 1 → `mgmt` (administration) ; une seule interface → `mgmt`.
+- **Sélecteurs** : `byOrder` (ordre du numéro d'unité), `byName`, `byMAC`. `byOrder` est refusé si les interfaces ont des pilotes différents (B15). `byAddress` est analysé mais refusé : il exige les Enclaves (B14).
+- Chaque sélecteur doit désigner exactement une interface, et une interface ne va qu'à une Enclave. Sinon, **tout le rattachement est refusé** et aucune interface n'est configurée : l'appliance reste sur la console, avec le diagnostic.
+- **Plages privées de l'administration** (B13) : sur une interface rattachée à `mgmt`, une adresse hors des plages compilées (`internal/mgmtnet` : RFC 1918, `100.64.0.0/10`, ULA, lien local) est refusée et journalisée, dans tous les modes, en mono-interface comme avec plusieurs interfaces. Pour un bail DHCP, le crochet `dhclient-enter-hooks` (dépôt build) appelle `cloison-init lease-check` : un bail refusé n'est pas configuré.
+- **Déclaration explicite** : elle est respectée même si elle ne donne aucune interface à `mgmt` (démarrage par le WAN, puis attribution des LAN depuis la console) ; une alerte `interfaces.no_mgmt` le signale.
+
+**Fichier d'attribution**, pour le jalon Enclaves : `/var/db/cloison-init/interfaces.json` (0600). Format préliminaire, à réviser avec les Enclaves.
+
+```json
+{
+  "version": 1,
+  "instance_id": "iid-exemple",
+  "mode": "dual",
+  "interfaces": [
+    {"name": "vtnet0", "driver": "vtnet", "unit": 0, "mac": "52:54:00:12:34:56",
+     "enclave": "edge", "selector": {"byOrder": 0}, "source": "default"},
+    {"name": "vtnet1", "driver": "vtnet", "unit": 1, "mac": "52:54:00:12:34:57",
+     "enclave": "mgmt", "selector": {"byOrder": 1}, "source": "default"}
+  ],
+  "unassigned": [],
+  "enclaves": [
+    {"name": "system", "default_route": "none"},
+    {"name": "mgmt", "default_route": "gateway", "interface": "vtnet1", "gateway4": "10.0.3.2"},
+    {"name": "edge", "default_route": "gateway", "interface": "vtnet0", "dhcp4": true},
+    {"name": "agences", "default_route": "edge"}
+  ]
+}
+```
+
+- `mode` : `none` (aucune interface), `single`, `dual`, `declared` (namespace `cloison:`) ou `refused` (avec `refused`, le code du refus ; `interfaces` est alors vide).
+- `source` : `default` ou `declared` quand cloison-init écrit l'attribution. `unassigned` liste les interfaces physiques sans Enclave.
+- `enclaves` : route par défaut de chaque Enclave. `default_route` vaut `none`, `gateway` (passerelle de sa propre interface : `gateway4` et `gateway6` déclarées, ou `dhcp4` si elle vient du bail DHCP de `interface`) ou `edge` (par l'Enclave `edge`).
+- Le format ne change qu'avec `version`.
+- **Le fichier peut être réécrit par un autre outil**, par exemple la console pour réattribuer les interfaces. cloison-init l'écrit une fois, à l'initialisation, puis le relit à chaque usage (`cinit.LoadAssignments`, à chaque bail DHCP) sans supposer qu'il est resté tel quel. L'outil remplace le fichier d'un seul coup (fichier temporaire puis renommage), garde `version` et le format, met son nom dans `source` (`console`), peut omettre `selector` et ajouter des champs, qui sont ignorés. Un fichier illisible ou incohérent n'est pas cru : seuls les baux des plages privées sont alors admis. La réattribution elle-même, et la réécriture de `rc.conf.d` qui va avec, restent à faire dans la console.
+
+### Namespace `cloison:` (schéma v0)
+
+```yaml
+#cloud-config
+cloison:
+  enclaves:
+    - name: edge
+      interfaces:
+        - byOrder: 0
+      tunnels:
+        - name: ipsec-lyon
+          profile: fortinet-fortigate-route@7.4
+    - name: mgmt
+      interfaces:
+        - byMAC: "52:54:00:12:34:57"
+```
+
+- `enclaves` : **liste d'objets désignés par `name`**, seule forme admise (référentiel unique des objets, ADR-0038). La forme indexée par le nom est refusée (`enclaves_not_a_list`). Noms en `[a-z][a-z0-9-]`, 31 caractères au plus ; `root`, `console` et `default` sont réservés ; `system` ne porte ni interface ni tunnel.
+- `interfaces` : liste de sélecteurs, une seule clé chacun.
+- `tunnels` : `name` et `profile` (`nom@version`), rien d'autre.
+- **Validation stricte** : une clé inconnue, un nom mal formé ou un sélecteur invalide refusent toute la déclaration. Une clé qui annonce un secret (`psk`, `secret`, `password`, `key`…) est refusée avec le motif `secret_refused`.
+- **Application par l'API** (ADR-0014) : cloison-init ne crée ni Enclave ni tunnel. Il garde la déclaration validée dans `/var/db/cloison-init/cloison-pending.json` (0600) et la présente à l'API par l'interface `cinit.Applier`. L'API n'a pas encore de route pour la recevoir : `APISocket.Apply` rend `ErrNoRoute` sans rien envoyer, et la déclaration reste en attente (`cloison.pending`). Aucune route d'API n'est supposée.
+
+### Audit
+
+Format du paquet `audit` : `event=… clé=valeur`, en `LOG_AUTH`, étiquette `cloison-init` ; les alertes sont en `LOG_ALERT` avec `level=alert`. L'étape locale tourne avant syslogd : ses événements attendent dans `/var/db/cloison-init/audit.pending` (0600), puis l'étape finale les rejoue vers syslog avec leur heure d'origine (`at=`). Chaque événement est aussi écrit sur la console.
+
+Le journal ne reprend jamais le contenu de `user-data` : seulement des noms de clés connues, des codes de refus et des valeurs validées (nom d'hôte, interfaces, adresses). Une clé de forme libre est remplacée par `(invalide)`.
+
+**Commandes** : par défaut, le texte de `bootcmd` et `runcmd` n'est pas journalisé, car il peut porter un secret : rang, code de sortie et durée seulement. Ce niveau est aujourd'hui fixe (`defaultCommandAudit`). À terme, ce sera un réglage de l'utilisateur final, pour le suivi des actions par un RSSI ou un SIEM, jusqu'à un enregistrement de session ; ce défaut restera celui recommandé.
+
+| Événements | Sens |
+|---|---|
+| `init.started`, `init.completed` | début et fin d'une étape (`result` : `ok`, `partial`, `refused`) |
+| `datasource.found`, `.none`, `.failed`, `.refused` | datasource |
+| `instance.new`, `instance.unchanged`, `instance.ignored` | instance ; `instance.ignored` (alerte) : identifiant différent sur une appliance initialisée, rien n'est appliqué |
+| `key.refused`, `key.ignored`, `metadata.key.*`, `userdata.refused` | clés de `#cloud-config` et de `meta-data` |
+| `hostname.accepted`, `.applied`, `.refused` | nom d'hôte |
+| `interface.assigned`, `.unassigned`, `interfaces.refused`, `.none`, `.no_mgmt`, `enclave.route` | rattachement aux Enclaves, route par défaut de chaque Enclave |
+| `network.applied`, `.default`, `.refused`, `.address.refused`, `.lease.refused`, `.interface.refused`, `.dns.ignored`, `.key.ignored`, `.gateway.*`, `.routes.applied` | réseau |
+| `write_file.applied`, `.refused`, `.failed`, `write_files.refused` | fichiers |
+| `command.executed`, `.failed`, `commands.deferred`, `.refused` | `bootcmd` et `runcmd` |
+| `cloison.validated`, `.refused`, `.stored`, `.pending`, `.applied` | namespace `cloison:` |
+
+### Essais
+
+- Unitaires : analyse (`internal/cinit/plan`), sélecteurs (`ifsel`), datasources (`source`), étapes complètes dans un répertoire temporaire (`internal/cinit`), flavor Locked avec l'étiquette `locked`.
+- Fuzz de l'analyseur : `FuzzCloudConfig`, `FuzzNetworkConfig`, `FuzzConfigDrive`, `FuzzMetaData`. Invariants : l'analyse ne tombe jamais, le plan passe le contrôle d'avant application et survit à l'aller-retour JSON.
+
+  ```
+  go test ./internal/cinit/plan -run '^$' -fuzz '^FuzzCloudConfig$' -fuzztime 60s
+  ```
+
+- Sur FreeBSD, les essais exercent le mode capacité : un processus enfermé ne peut ouvrir ni fichier ni connexion.
+
+### Reste à faire pour cloison-init (#27)
+
+- **Application de `cloison:` par l'API** : route de déclaration, puis appel depuis `APISocket` ; authentification de cloison-init auprès de l'API à définir.
+- **Enclaves** : déplacer chaque interface dans sa jail VNET et poser la route par défaut de chaque Enclave d'après `interfaces.json` ; `byAddress` (découverte DHCP dans une jail transitoire, B14) ; révision du format de `interfaces.json`.
+- **Console** : réattribution des interfaces (réécriture de `interfaces.json` et de `rc.conf.d`), réinitialisation (retour usine, effacement des disques).
+- **Journalisation des commandes** réglable par l'utilisateur final.
+- **Datasources HTTP** (Scaleway, OpenStack, AWS), lus depuis la jail qui porte l'interface (B16).
+- **Sous-ensemble** : `users` sans secret (ADR-0014), DHCPv6 et SLAAC, VLAN et agrégats, passerelle hors du lien (adresses en /32 de certains fournisseurs), `write_files` différés et compressés, scripts `user-data`.
+- **Signature** de la configuration déclarative et secrets par OpenBAO (PROPOSÉ, ADR-0014).
+- **Console fermée** : y afficher les refus, aujourd'hui écrits sur la console du démarrage et au journal.
 ## cloison : CLI minimale (#21)
 
 La CLI tourne sur le poste de l'administrateur (Linux, FreeBSD, macOS, Windows) et joint l'API par le relais de `mgmt`. Lecture seule : aucune commande de configuration. Décisions : [ADR-0018](https://github.com/Cloison-OS/docs/blob/main/docs/decisions/ADR-0018-authentication.md), révisions du 2026-12-24 et du 2026-12-26 ; [ADR-0026](https://github.com/Cloison-OS/docs/blob/main/docs/decisions/ADR-0026-secret-generation-mini-pki.md), révision du 2026-12-25, point 7.
@@ -157,9 +354,10 @@ ECDSA P-384 et SHA-384 seulement. Clés et état dans le cache scellé (`pki.sta
 
 - CI (Linux) :
   - `gofmt` ;
-  - dépendances limitées à `golang.org/x`, vérifiées et vendorisées (`go mod vendor` sans écart) ;
+  - dépendances limitées à la liste explicite des modules admis, vérifiées et vendorisées (`go mod vendor` sans écart) ;
   - `go vet` pour Linux et FreeBSD, flavor Locked comprise ;
   - `go test -race`, puis les tests avec l'étiquette `locked` ;
+  - fuzz court de l'analyseur de cloison-init ;
   - compilation statique pour FreeBSD ;
   - compilation de la CLI pour Linux, FreeBSD, macOS et Windows.
 - Bout en bout ([test/e2e](test/e2e/e2e_test.go)) : en root sur un FreeBSD de test (builder du banc), jamais sur l'appliance. Le test utilise le vrai `cloison-authd`, PAM, `pam_cloison_totp` et de vrais comptes, puis supprime tout :

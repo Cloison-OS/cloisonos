@@ -26,6 +26,9 @@ type Status struct {
 // interroger le résolveur à chaque appel.
 type Source struct {
 	OSRelease string // /var/run/os-release
+	// Flavor : flavor en vigueur (paquet flavor). Si elle est renseignée, elle
+	// remplace la variante d'os-release, qui n'est qu'un affichage.
+	Flavor    string
 	DNSServer string // 127.0.0.1:53
 	DNSProbe  string // nom résolu pour la sonde
 	CacheDNS  time.Duration
@@ -72,6 +75,9 @@ func (s *Source) Get(ctx context.Context) Status {
 		f.Close()
 		st.Product, st.Version, st.Flavor, st.FreeBSD =
 			m["NAME"], m["VERSION_ID"], m["VARIANT"], m["FREEBSD_VERSION"]
+	}
+	if s.Flavor != "" {
+		st.Flavor = s.Flavor
 	}
 	switch synced, known := s.SyncFunc(); {
 	case !known:

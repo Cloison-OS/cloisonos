@@ -234,8 +234,14 @@ func setup(t *testing.T) *env {
 	runDir := filepath.Join(e.dir, "run")
 	_ = os.Mkdir(runDir, 0o755)
 	_ = os.Chown(runDir, uid, gid)
+	// Flavor : une seule source, le fichier de flavor (à root, lisible par l'API).
+	// Sans lui, l'API se croit Locked et refuse la KEK locale.
+	flavorFile := filepath.Join(e.dir, "flavor")
+	if err := os.WriteFile(flavorFile, []byte("Flex\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	apid := exec.Command(e.apid, "-socket", filepath.Join(runDir, "api.sock"), "-socket-group", relayer, "-authd", authdSock,
-		"-data", apiDir,
+		"-data", apiDir, "-flavor", flavorFile,
 		"-hosts", "localhost", "-os-release", "/var/run/os-release")
 	apid.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid),
 		Groups: []uint32{uint32(gid), uint32(relayGid)}}}

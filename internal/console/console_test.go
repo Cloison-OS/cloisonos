@@ -448,3 +448,27 @@ func TestFirstbootTOTPScreen(t *testing.T) {
 		t.Error("écran de l'étape 2 : terminal à fond sombre encore demandé")
 	}
 }
+
+// Nom d'hôte de 31 caractères (la limite, nom court sans domaine) : l'écran d'état
+// tient en 80 colonnes. Le QR code du même pire cas (cloisonos@ + 31 caractères) est
+// vérifié par test_qr.c du dépôt helpers : 45 × 23 sur 80 × 24.
+func TestMenuLongHostnameFits80Columns(t *testing.T) {
+	const host = "pare-feu-siege-region-nord-0001"
+	if len(host) != 31 {
+		t.Fatalf("nom d'hôte de %d caractères", len(host))
+	}
+	term := &fakeTerm{lines: []string{"1", "q"}}
+	m := &Menu{Term: term, Audit: &audit.Memory{}, User: DefaultAccount, TTY: "ttyu0", Product: "CloisonOS Flex",
+		Status: StatusInfo{Version: "dev", Flavor: "Flex", Hostname: func() string { return host },
+			Marker: filepath.Join(t.TempDir(), "absent"), APISocket: func() bool { return false }}}
+	m.Run(context.Background())
+	out := term.out.String()
+	if !strings.Contains(out, "nom d'hôte "+host) {
+		t.Errorf("nom d'hôte absent de l'état :\n%s", out)
+	}
+	for i, l := range strings.Split(out, "\n") {
+		if n := len([]rune(l)); n > 80 {
+			t.Errorf("ligne %d de %d colonnes : %s", i, n, l)
+		}
+	}
+}

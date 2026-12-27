@@ -66,3 +66,28 @@ func attachTTY(name string) (*os.File, error) {
 	}
 	return os.Stdin, nil
 }
+
+// fiodgnameArg : struct fiodgname_arg de <sys/filio.h> (amd64, arm64).
+type fiodgnameArg struct {
+	len int32
+	_   [4]byte
+	buf *byte
+}
+
+// fiodgname : _IOW('f', 120, struct fiodgname_arg).
+const fiodgname = 0x80106678
+
+// ttyOf rend le nom du terminal de f (ttyu0, ttyv0…), sans fdescfs ; vide sinon.
+func ttyOf(f *os.File) string {
+	var b [64]byte
+	arg := fiodgnameArg{len: int32(len(b)), buf: &b[0]}
+	if ioctl(int(f.Fd()), fiodgname, unsafe.Pointer(&arg)) != nil {
+		return ""
+	}
+	for i, c := range b {
+		if c == 0 {
+			return string(b[:i])
+		}
+	}
+	return ""
+}

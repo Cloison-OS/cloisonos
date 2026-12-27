@@ -272,9 +272,9 @@ func runMenu(o options) int {
 	if user == "" {
 		user = fmt.Sprint(os.Getuid())
 	}
-	tty := "?"
-	if p, err := os.Readlink("/dev/fd/0"); err == nil {
-		tty = filepath.Base(p)
+	tty := ttyOf(os.Stdin)
+	if tty == "" {
+		tty = "?"
 	}
 	name, fl := product(o)
 	m := &console.Menu{

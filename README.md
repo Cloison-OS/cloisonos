@@ -101,6 +101,10 @@ Garanties :
 | `Entrée une fois les codes conservés hors ligne.` | Entrée |
 | `Étape 4/4 : appliance initialisée, API ouverte.` | — |
 | `Entrée pour revenir à l'invite de connexion.` | Entrée, puis `login:` |
+| `login: ` | `cloisonos` |
+| `Password:` | la phrase, sans espaces |
+| `TOTP code (numeric keypad) or recovery code: ` | code TOTP d'une période suivante (anti-rejeu), ou code de secours |
+| `Choix : ` | `1` (État), `q` (Quitter) |
 
 ## cloison-init : initialisation compatible cloud-init (#8, #27)
 

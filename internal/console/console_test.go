@@ -385,6 +385,9 @@ func TestMenu(t *testing.T) {
 	if len(ev) == 0 || !strings.Contains(ev[0], "event=console.session.opened level=alert") {
 		t.Errorf("session non alertée : %v", ev)
 	}
+	if !strings.Contains(strings.Join(ev, "\n"), "event=console.menu user=cloisonos entry=status") {
+		t.Errorf("entrée du menu mal journalisée : %v", ev)
+	}
 	if !hasEvent(aud, "console.session.closed") {
 		t.Error("fin de session non journalisée")
 	}

@@ -14,6 +14,7 @@ import (
 // Item est une entrée du menu de la console.
 type Item struct {
 	Key   string
+	ID    string // identifiant ASCII de l'entrée, pour l'audit
 	Label string
 	// Run exécute l'entrée ; quit vrai ferme la session.
 	Run func(ctx context.Context) (quit bool)
@@ -50,8 +51,8 @@ type StatusInfo struct {
 func (m *Menu) Run(ctx context.Context) {
 	audit.Alert(m.Audit, "console.session.opened", "user", m.User, "tty", m.TTY)
 	defer m.Audit.Event("console.session.closed", "user", m.User, "tty", m.TTY)
-	items := append([]Item{{Key: "1", Label: "État", Run: m.status}}, m.Items...)
-	items = append(items, Item{Key: "q", Label: "Quitter", Run: func(context.Context) bool { return true }})
+	items := append([]Item{{Key: "1", ID: "status", Label: "État", Run: m.status}}, m.Items...)
+	items = append(items, Item{Key: "q", ID: "quit", Label: "Quitter", Run: func(context.Context) bool { return true }})
 	for {
 		fmt.Fprintf(m.Term, "\n%s : console (compte %s, usage journalisé et alerté)\n\n", m.Product, m.User)
 		for _, it := range items {
@@ -68,7 +69,7 @@ func (m *Menu) Run(ctx context.Context) {
 		for _, it := range items {
 			if it.Key == choice {
 				found = true
-				m.Audit.Event("console.menu", "user", m.User, "entry", it.Label)
+				m.Audit.Event("console.menu", "user", m.User, "entry", it.ID)
 				if it.Run(ctx) {
 					return
 				}

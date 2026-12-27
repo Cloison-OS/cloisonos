@@ -75,7 +75,7 @@ func newHarness(t *testing.T) *harness {
 		Web: webui.Handler(),
 	}
 	hz.srv.sleep = func(_ context.Context, d time.Duration) { hz.slept = append(hz.slept, d) }
-	hz.h = hz.srv.Handler()
+	hz.h = observe(hz.srv.Handler())
 	return hz
 }
 
@@ -324,7 +324,7 @@ func TestBodySizes(t *testing.T) {
 				Name string `json:"name"`
 			}
 			p := decodeBody(httptest.NewRecorder(), r, &v, limit)
-			if (p == nil) != (want == 0) || (p != nil && (p.status != want || p.code != apiv0.CodePayloadTooLarge)) {
+			if (p == nil) != (want == 0) || (p != nil && (apiv0.StatusOf(p.code) != want || p.code != apiv0.CodePayloadTooLarge)) {
 				t.Errorf("limite %d, %d octets : %+v", limit, n, p)
 			}
 		}
@@ -512,7 +512,7 @@ func TestOldRoutesGone(t *testing.T) {
 func TestWithoutWebInterface(t *testing.T) {
 	hz := newHarness(t)
 	hz.srv.Web = nil
-	hz.h = hz.srv.Handler()
+	hz.h = observe(hz.srv.Handler())
 	for _, path := range []string{"/", "/js/app.js", "/v0/status"} {
 		w := hz.do("GET", path, "", "")
 		problemOf(t, w, http.StatusNotFound, apiv0.CodeNotFound)
@@ -684,7 +684,7 @@ func TestNotInitialized(t *testing.T) {
 	hz := newHarness(t)
 	ready := false
 	hz.srv.Ready = func() bool { return ready }
-	hz.h = hz.srv.Handler()
+	hz.h = observe(hz.srv.Handler())
 	for _, rq := range [][2]string{{"POST", "/api/v0/session"}, {"GET", "/api/v0/status"}, {"GET", "/api/v0/whoami"},
 		{"GET", "/api/v0/enclaves/automatic"}, {"GET", "/api/v0/enclaves/edge/tunnels/43/automatic"},
 		{"DELETE", "/api/v0/session"}, {"PUT", "/api/v0/status"}, {"GET", "/api/v0/inconnu"}, {"GET", "/api/v0/"},

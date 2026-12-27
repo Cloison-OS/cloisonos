@@ -1,0 +1,268 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package api
+
+import (
+	"fmt"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/Cloison-OS/cloisonos/apispec"
+	"github.com/Cloison-OS/cloisonos/internal/apiv0"
+	"github.com/Cloison-OS/cloisonos/internal/openapi"
+	"github.com/Cloison-OS/cloisonos/internal/schema"
+)
+
+// En-têtes de réponse documentés (components/headers).
+const (
+	hdrRetryAfter      = "Retry-After"
+	hdrWWWAuthenticate = "WWW-Authenticate"
+	hdrAllow           = "Allow"
+	hdrSetCookie       = "Set-Cookie"
+)
+
+// codeHeaders : en-têtes qui accompagnent un code d'erreur (référentiel, § 4).
+var codeHeaders = map[string][]string{
+	apiv0.CodeUnauthenticated:  {hdrWWWAuthenticate},
+	apiv0.CodeInvalidToken:     {hdrWWWAuthenticate, hdrSetCookie},
+	apiv0.CodeMethodNotAllowed: {hdrAllow},
+	apiv0.CodeTooManyAttempts:  {hdrRetryAfter},
+	apiv0.CodeNotInitialized:   {hdrRetryAfter},
+}
+
+// Schémas de sécurité.
+const (
+	secBearer = "bearer"
+	secCookie = "cookie"
+	secCSRF   = "csrf"
+	secMTLS   = "mtls"
+)
+
+// problemRef : nom du composant d'erreur propre à un code.
+func problemRef(code string) string { return "Problem." + code }
+
+const description = `API de l'appliance CloisonOS, version v0 (instable jusqu'au MVP, ADR-0038). Cette spécification est produite depuis le code Go (types, déclarations de routes et de contraintes) et fait foi pour les schémas ; le référentiel des routes (dépôt docs, docs/architecture/api-routes.md) fait foi pour les statuts et les arbitrages.
+
+Frontière : toutes les routes sont sous /api/v0/. Tout chemin sous /api/ relève de l'API (erreurs RFC 9457, CSP fermée, Cache-Control: no-store) ; l'interface web (GET / et ses fichiers statiques) est servie à la racine, hors de cette spécification. Une route GET admet aussi HEAD. Une autre méthode sur un chemin connu reçoit 405 method_not_allowed avec Allow ; un chemin inconnu, 404 not_found.
+
+Désignation (A32.1 à A32.4) : un objet se désigne dans son parent par son nom, son UUID v7 (forme longue ou courte, casse indifférente en entrée ; rendu toujours en forme longue minuscule) ou son identifiant numérique.
+
+Corps (A32.20, ADR-0041) : JSON seulement (415 sinon), racine objet, aucun champ inconnu (400 invalid_body). Tailles : 4 Kio pour la session, 64 Kio pour un objet, 2 Mio pour une opération groupée ; aucun corps de plus de 64 Kio sans en-tête d'opération groupée (X-Force-Create: true ou X-Force-Delete: true, valeur insensible à la casse), plafond absolu compilé de 2 Mio ; contrôle avant le routage et l'authentification, 413 payload_too_large avec max_bytes. Un en-tête de groupe sur une route qui n'admet pas d'opération groupée n'ouvre rien. Aucune route v0 n'admet encore d'opération groupée (en-têtes déclarés dans components/parameters). Dates RFC 3339 UTC, durées ISO 8601, binaire en base64url.
+
+Erreurs (RFC 9457) : application/problem+json, code stable (seul lu par les clients), type propre à chaque code (lien vers sa page de la base de connaissances ; about:blank pour not_found et method_not_allowed). Appliance non initialisée : toute route reçoit 503 not_initialized (Retry-After: 30), sauf un corps annoncé au-delà de sa limite (413 d'abord).
+
+Authentification : jeton Bearer (POST /session, transport bearer), ou cookie de session ` + SessionCookie + ` avec X-CSRF-Token sur toute méthode non sûre (transport cookie, interface web, A33) ; Authorization l'emporte sur le cookie. Certificat client mTLS des automates : DÉCIDÉ, pas encore accepté.`
+
+// OpenAPI produit la spécification OpenAPI 3.1 de l'API, depuis la table des
+// routes et les déclarations de schéma des types. Sortie stable : deux appels
+// rendent les mêmes octets (go generate ./apispec, cloisonos#45).
+func OpenAPI() ([]byte, error) {
+	d, err := document()
+	if err != nil {
+		return nil, err
+	}
+	return openapi.Marshal(d)
+}
+
+func document() (*openapi.Document, error) {
+	set := schema.NewSet()
+	d := &openapi.Document{
+		OpenAPI:           openapi.Version,
+		JSONSchemaDialect: openapi.Dialect,
+		Info: openapi.Info{Title: "API CloisonOS", Version: "v0", Description: description,
+			Summary: "Administration de l'appliance CloisonOS (routeur et pare-feu FreeBSD durci).",
+			License: &openapi.License{Name: "BSD-2-Clause", Identifier: "BSD-2-Clause"}},
+		Servers: []openapi.Server{{URL: apiv0.Base, Description: "API de l'appliance, derrière le relais de mgmt (TLS 1.3)."}},
+		Tags: []openapi.Tag{
+			{Name: tagSession, Description: "Sessions humaines : compte local et TOTP (A15, A33)."},
+			{Name: tagStatus, Description: "État de l'appliance."},
+			{Name: tagAutomatic, Description: "Objets automatiques en lecture seule (ADR-0034)."},
+			{Name: tagSpec, Description: "Cette spécification (A32.21)."},
+		},
+		Paths: map[string]*openapi.PathItem{},
+		BodyLimits: map[string]int64{"session": MaxSessionBody, "object": MaxObjectBody, "bulk": MaxBulkBody,
+			"absolute": MaxRequestBody},
+		Components: openapi.Components{
+			Parameters:      map[string]*openapi.Parameter{},
+			Headers:         headers(),
+			SecuritySchemes: securitySchemes(),
+			Responses:       map[string]*openapi.Response{},
+		},
+	}
+	// Erreurs : le schéma commun, puis une variante par code, avec son type et son
+	// statut.
+	if _, err := set.Of(apiv0.Problem{}, schema.Response); err != nil {
+		return nil, err
+	}
+	for _, code := range apiv0.Codes() {
+		status := int64(apiv0.StatusOf(code))
+		v := &schema.Schema{Description: apiv0.Meaning(code), AllOf: []*schema.Schema{
+			{Ref: schema.RefPrefix + "Problem"},
+			{Properties: map[string]*schema.Schema{
+				"code":   {Const: code},
+				"type":   {Const: apiv0.TypeOf(code)},
+				"status": {Const: status},
+			}},
+		}}
+		if code == apiv0.CodePayloadTooLarge {
+			v.AllOf[1].Required = []string{"max_bytes"}
+			v.AllOf[1].Properties["max_bytes"] = &schema.Schema{Minimum: schema.Int(1)}
+		}
+		if err := set.Add(problemRef(code), v); err != nil {
+			return nil, err
+		}
+	}
+	d.Components.Responses["MethodNotAllowed"] = problemResponse([]string{apiv0.CodeMethodNotAllowed})
+	if err := set.Add("AnchorRef", anchorRef()); err != nil {
+		return nil, err
+	}
+	for name, desc := range pathParams {
+		d.Components.Parameters[name] = &openapi.Parameter{Name: name, In: "path", Required: true, Description: desc,
+			Schema: &schema.Schema{Ref: schema.RefPrefix + "AnchorRef"}}
+	}
+	for _, h := range []string{ForceCreateHeader, ForceDeleteHeader} {
+		d.Components.Parameters[h] = &openapi.Parameter{Name: h, In: "header",
+			Description: "Opération groupée (A32.13) : seule valeur admise true, casse indifférente ; ouvre la limite " +
+				"du corps au-delà de 64 Kio, jusqu'à 2 Mio, sur une route qui admet l'opération groupée. Aucune route v0.",
+			Schema: &schema.Schema{Type: "string", Pattern: "^[Tt][Rr][Uu][Ee]$"}}
+	}
+
+	for _, rt := range routes {
+		op, err := operation(rt, set)
+		if err != nil {
+			return nil, fmt.Errorf("%s %s : %w", rt.method, rt.path, err)
+		}
+		item := d.Paths[rt.path]
+		if item == nil {
+			item = &openapi.PathItem{}
+			d.Paths[rt.path] = item
+		}
+		if !item.Set(rt.method, op) {
+			return nil, fmt.Errorf("%s %s : méthode non prévue ou en double", rt.method, rt.path)
+		}
+	}
+	d.Components.Schemas = set.Components()
+	return d, nil
+}
+
+func operation(rt route, set *schema.Set) (*openapi.Operation, error) {
+	if (rt.public == nil) == (rt.session == nil) {
+		return nil, fmt.Errorf("un gestionnaire, public ou de session")
+	}
+	op := &openapi.Operation{OperationID: rt.id, Summary: rt.summary, Description: rt.description,
+		Tags: []string{rt.tag}, Responses: map[string]*openapi.Response{}, Security: []openapi.SecurityRequirement{}}
+	if rt.session != nil {
+		op.Security = []openapi.SecurityRequirement{{secBearer: {}}, {secCookie: {}}}
+		if !safeMethod(rt.method) {
+			op.Security[1] = openapi.SecurityRequirement{secCookie: {}, secCSRF: {}}
+		}
+	}
+	for _, p := range rt.params() {
+		if pathParams[p] == "" {
+			return nil, fmt.Errorf("paramètre {%s} sans déclaration", p)
+		}
+		op.Parameters = append(op.Parameters, &openapi.Parameter{Ref: "#/components/parameters/" + p})
+	}
+	if rt.request != nil {
+		sc, err := set.Of(rt.request, schema.Request)
+		if err != nil {
+			return nil, err
+		}
+		op.MaxBody = rt.maxBody
+		op.RequestBody = &openapi.RequestBody{Required: true,
+			Description: "Objet JSON, " + strconv.FormatInt(rt.maxBody, 10) + " octets au plus (413 au-delà).",
+			Content:     map[string]*openapi.MediaType{"application/json": {Schema: sc}}}
+	}
+	ok := &openapi.Response{Description: rt.okDesc}
+	if rt.response != nil {
+		sc, err := set.Of(rt.response, schema.Response)
+		if err != nil {
+			return nil, err
+		}
+		ok.Content = map[string]*openapi.MediaType{"application/json": {Schema: sc}}
+	}
+	for _, h := range rt.headers {
+		if ok.Headers == nil {
+			ok.Headers = map[string]*openapi.Header{}
+		}
+		ok.Headers[h] = &openapi.Header{Ref: "#/components/headers/" + h}
+	}
+	op.Responses[strconv.Itoa(rt.status)] = ok
+	// Erreurs, regroupées par statut.
+	byStatus := map[int][]string{}
+	for _, c := range rt.codes() {
+		byStatus[apiv0.StatusOf(c)] = append(byStatus[apiv0.StatusOf(c)], c)
+	}
+	for st, codes := range byStatus {
+		op.Responses[strconv.Itoa(st)] = problemResponse(codes)
+	}
+	return op, nil
+}
+
+// problemResponse : réponse d'erreur d'un statut, pour les codes donnés.
+func problemResponse(codes []string) *openapi.Response {
+	var refs []*schema.Schema
+	var desc []string
+	hdrs := map[string][]string{}
+	for _, c := range codes {
+		refs = append(refs, &schema.Schema{Ref: schema.RefPrefix + problemRef(c)})
+		desc = append(desc, c+" : "+apiv0.Meaning(c))
+		for _, h := range codeHeaders[c] {
+			hdrs[h] = append(hdrs[h], c)
+		}
+	}
+	sc := refs[0]
+	if len(refs) > 1 {
+		sc = &schema.Schema{OneOf: refs}
+	}
+	r := &openapi.Response{Description: strings.Join(desc, " "),
+		Content: map[string]*openapi.MediaType{apiv0.ProblemType: {Schema: sc}}}
+	for h, cs := range hdrs {
+		if r.Headers == nil {
+			r.Headers = map[string]*openapi.Header{}
+		}
+		slices.Sort(cs)
+		r.Headers[h] = &openapi.Header{Ref: "#/components/headers/" + h, Description: "Avec " + strings.Join(cs, ", ") + "."}
+	}
+	return r
+}
+
+func headers() map[string]*openapi.Header {
+	return map[string]*openapi.Header{
+		hdrRetryAfter: {Description: "Délai avant un nouvel essai, en secondes (429 too_many_attempts ; 503 not_initialized : 30).",
+			Schema: &schema.Schema{Type: "integer", Minimum: schema.Int(1), Maximum: schema.Int(schema.MaxSafeInt)}},
+		hdrWWWAuthenticate: {Description: `Défi Bearer (RFC 6750) : Bearer realm="cloisonos", avec error="invalid_token" pour une session inconnue ou expirée.`,
+			Schema: &schema.Schema{Type: "string"}},
+		hdrAllow: {Description: "Méthodes admises sur le chemin (GET, HEAD ; DELETE, POST).",
+			Schema: &schema.Schema{Type: "string"}},
+		hdrSetCookie: {Description: "Transport cookie : pose (ouverture) ou efface (fermeture, session inconnue) le cookie " +
+			SessionCookie + " : Secure, HttpOnly, SameSite=Strict, Path=/, sans Domain, Max-Age égal à la durée restante.",
+			Schema: &schema.Schema{Type: "string"}},
+	}
+}
+
+func securitySchemes() map[string]*openapi.SecurityScheme {
+	return map[string]*openapi.SecurityScheme{
+		secBearer: {Type: "http", Scheme: "bearer", BearerFormat: "base64url, 43 caractères",
+			Description: "Jeton de session rendu par POST /session (transport bearer) : 15 min par défaut, 60 au plus, " +
+				"non renouvelable ; seule son empreinte SHA-256 est gardée."},
+		secCookie: {Type: "apiKey", In: "cookie", Name: SessionCookie,
+			Description: "Session de l'interface web (transport cookie, A33). Ignoré si Authorization est présent."},
+		secCSRF: {Type: "apiKey", In: "header", Name: CSRFHeader,
+			Description: "Jeton anti-CSRF (csrf_token), exigé avec le cookie sur toute méthode non sûre ; absent ou faux : 403 csrf_failed."},
+		secMTLS: {Type: "mutualTLS",
+			Description: "Certificat client mTLS de 24 h au plus, émis à un compte de service (A32.23) : DÉCIDÉ, pas encore " +
+				"accepté ; aucune opération ne l'exige encore."},
+	}
+}
+
+// spec sert la spécification versionnée (apispec/openapi.json), identique à celle
+// que produit OpenAPI (TestOpenAPIUpToDate).
+func (s *Server) spec(w http.ResponseWriter, r *http.Request, a authed) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Content-Length", strconv.Itoa(len(apispec.OpenAPIJSON)))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(apispec.OpenAPIJSON)
+}

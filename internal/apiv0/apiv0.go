@@ -5,10 +5,17 @@
 // routes) : chemin de base, chemins des routes, forme des erreurs (RFC 9457) et
 // leurs codes stables.
 //
-// Un seul endroit pour les chemins : la spécification OpenAPI et son test de
-// conformité (cloisonos#45) s'y appuieront. Le paquet ne dépend que de la
-// bibliothèque standard.
+// Un seul endroit pour les chemins, les codes et leur statut : la spécification
+// OpenAPI (api/openapi.json, cloisonos#45) en est produite, et son test de
+// conformité les compare. Le paquet ne dépend que de la bibliothèque standard et
+// du paquet schema (bibliothèque standard seule).
 package apiv0
+
+import (
+	"net/http"
+
+	"github.com/Cloison-OS/cloisonos/internal/schema"
+)
 
 // Base : préfixe de toutes les routes de l'API (A32.6). L'interface web est servie
 // à la racine, hors de ce préfixe. v0 reste instable jusqu'au MVP (ADR-0038).
@@ -27,6 +34,7 @@ const (
 	PathAutomatic        = PathEnclaves + "/automatic"
 	PathEnclaveAutomatic = PathEnclaves + "/{enclave}/automatic"
 	PathTunnelAutomatic  = PathEnclaves + "/{enclave}/tunnels/{tunnel}/automatic"
+	PathOpenAPI          = "/openapi.json"
 )
 
 // ProblemType : type des réponses d'erreur (RFC 9457 § 3).
@@ -68,10 +76,57 @@ func TypeOf(code string) string {
 
 // Codes rend tous les codes stables, dans l'ordre des statuts.
 func Codes() []string {
-	return []string{CodeInvalidBody, CodeInvalidField, CodeInvalidParameter, CodeInvalidReference, CodeReservedName,
-		CodeUnauthenticated, CodeInvalidToken, CodeAuthenticationFailed, CodeCSRFFailed, CodeNotFound,
-		CodeMethodNotAllowed, CodePayloadTooLarge, CodeUnsupportedMediaType, CodeTooManyAttempts,
-		CodeAuthUnavailable, CodeNotInitialized}
+	out := make([]string, len(catalog))
+	for i, e := range catalog {
+		out[i] = e.code
+	}
+	return out
+}
+
+// StatusOf rend le statut HTTP d'un code ; 500 pour un code inconnu (jamais
+// rendu : TestCatalog).
+func StatusOf(code string) int {
+	for _, e := range catalog {
+		if e.code == code {
+			return e.status
+		}
+	}
+	return http.StatusInternalServerError
+}
+
+// Meaning rend le sens d'un code, tel que la spécification le documente.
+func Meaning(code string) string {
+	for _, e := range catalog {
+		if e.code == code {
+			return e.meaning
+		}
+	}
+	return ""
+}
+
+// catalog : chaque code, son statut et son sens (référentiel des routes, § 4),
+// dans l'ordre des statuts. Le statut d'une erreur ne vient que d'ici.
+var catalog = []struct {
+	code    string
+	status  int
+	meaning string
+}{
+	{CodeInvalidBody, http.StatusBadRequest, "Corps JSON illisible, vide, qui n'est pas un objet, avec un champ inconnu ou suivi d'une seconde valeur."},
+	{CodeInvalidField, http.StatusBadRequest, "Valeur d'un champ refusée (errors[].pointer)."},
+	{CodeInvalidParameter, http.StatusBadRequest, "Paramètre de requête non admis par la route (errors[].parameter)."},
+	{CodeInvalidReference, http.StatusBadRequest, "Désignation illisible : ni nom valide, ni UUID, ni identifiant dans ses bornes (errors[].parameter)."},
+	{CodeReservedName, http.StatusBadRequest, "Mot réservé employé comme nom ou désignation (errors[].parameter)."},
+	{CodeUnauthenticated, http.StatusUnauthorized, "Aucune session présentée (WWW-Authenticate)."},
+	{CodeInvalidToken, http.StatusUnauthorized, "Session inconnue, expirée ou fermée (WWW-Authenticate avec error=\"invalid_token\" ; par cookie : cookie effacé)."},
+	{CodeAuthenticationFailed, http.StatusUnauthorized, "Identifiants refusés ; le motif n'est jamais dit (réponse indistincte, délai plancher)."},
+	{CodeCSRFFailed, http.StatusForbidden, "Écriture par cookie sans jeton anti-CSRF valable (X-CSRF-Token)."},
+	{CodeNotFound, http.StatusNotFound, "Route ou objet inconnu (générique)."},
+	{CodeMethodNotAllowed, http.StatusMethodNotAllowed, "Méthode non admise sur une route connue (générique, en-tête Allow)."},
+	{CodePayloadTooLarge, http.StatusRequestEntityTooLarge, "Corps au-delà de sa limite (max_bytes : la limite dépassée)."},
+	{CodeUnsupportedMediaType, http.StatusUnsupportedMediaType, "Corps d'un autre type que application/json."},
+	{CodeTooManyAttempts, http.StatusTooManyRequests, "Trop d'échecs de connexion, par origine ou par compte (Retry-After)."},
+	{CodeAuthUnavailable, http.StatusServiceUnavailable, "Vérification des identifiants indisponible (cloison-authd)."},
+	{CodeNotInitialized, http.StatusServiceUnavailable, "Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After)."},
 }
 
 // FieldError désigne un champ du corps (Pointer, pointeur JSON de la RFC 6901
@@ -103,3 +158,31 @@ const (
 	CodeAuthUnavailable      = "auth_unavailable"       // 503 : cloison-authd indisponible
 	CodeNotInitialized       = "not_initialized"        // 503, avec Retry-After : appliance non initialisée (B29)
 )
+
+// Schema déclare le schéma de Problem (paquet schema, ADR-0041).
+func (Problem) Schema() schema.Object {
+	return schema.Object{Name: "Problem", Description: "Erreur au format RFC 9457 (application/problem+json). " +
+		"Les clients ne lisent que code (et le statut), jamais type ni detail.",
+		Fields: map[string]schema.Field{
+			"type": {Description: "Lien vers la page de l'erreur dans la base de connaissances (" + ProblemBase +
+				"<code>) ; about:blank pour une erreur générique.", Format: "uri"},
+			"title":  {Description: "Texte du statut HTTP.", MinLength: 1},
+			"status": {Description: "Statut HTTP de la réponse.", Min: schema.Int(400), Max: schema.Int(599)},
+			"detail": {Description: "Explication pour un humain, sans valeur reçue ; jamais lue par un client."},
+			"code":   {Description: "Code stable de l'erreur, seul lu par les clients.", Enum: Codes()},
+			"errors": {Description: "Champs du corps ou paramètres fautifs.", MaxItems: 64},
+			"max_bytes": {Description: "Limite dépassée, en octets (413 payload_too_large).",
+				Min: schema.Int(1), Max: schema.Int(2 << 20)},
+		}}
+}
+
+// Schema déclare le schéma de FieldError.
+func (FieldError) Schema() schema.Object {
+	return schema.Object{Name: "FieldError", Description: "Champ du corps (pointer) ou paramètre (parameter) fautif ; " +
+		"l'un ou l'autre.", Fields: map[string]schema.Field{
+		"pointer": {Description: "Pointeur JSON (RFC 6901) du champ, en fragment d'URI : #/transport.",
+			Pattern: `^#(/.*)?$`},
+		"parameter": {Description: "Paramètre du chemin ou de la requête : enclave, tunnel…"},
+		"detail":    {Description: "Raison du refus, sans la valeur reçue."},
+	}}
+}

@@ -59,6 +59,12 @@ jobs:
           GOOS=freebsd GOARCH=amd64 go vet -tags e2e ./...
           GOOS=freebsd GOARCH=amd64 go vet -tags locked ./...
 
+      # Spécification OpenAPI (cloisonos#45) : produite depuis le code Go, versionnée,
+      # valide. Le test de conformité du paquet api le vérifie aussi ; cette étape
+      # le dit d'abord, avec la commande à lancer.
+      - name: Spécification OpenAPI à jour (go generate ./apispec)
+        run: go run ./apispec/gen -check -o apispec/openapi.json
+
       - name: Tests (détecteur de concurrence)
         run: go test -race -count=1 ./...
 

@@ -376,6 +376,13 @@ cloison:
 		"cloison:\n  enclaves:\n    - {name: edge, tunnels: [{name: 'T 1', profile: p@1}]}\n":                        "tunnel_name_invalid",
 		"cloison:\n  enclaves:\n    - {name: edge, tunnels: [{name: t1, profile: p@1, psk: hunter2}]}\n":             "secret_refused",
 		"cloison:\n  enclaves:\n    - {name: edge, tunnels: [{name: t1, profile: p@1}, {name: t1, profile: p@1}]}\n": "tunnel_duplicate",
+
+		// Règles de nom de l'API (A32.3) : lettre en tête, 31 caractères au plus, mots réservés.
+		"cloison:\n  enclaves:\n    - {name: edge, tunnels: [{name: 1lyon, profile: p@1}]}\n":                            "tunnel_name_invalid",
+		"cloison:\n  enclaves:\n    - {name: edge, tunnels: [{name: tttttttttttttttttttttttttttttttt, profile: p@1}]}\n": "tunnel_name_invalid",
+		"cloison:\n  enclaves:\n    - {name: edge, tunnels: [{name: automatic, profile: p@1}]}\n":                        "tunnel_name_invalid",
+		"cloison:\n  enclaves:\n    - {name: tunnels}\n":                                                                 "enclave_name_invalid",
+		"cloison:\n  enclaves:\n    - {name: status}\n":                                                                  "enclave_name_invalid",
 	}
 	for decl, want := range refused {
 		p := parseNoCloud(t, "#cloud-config\n"+decl, "")

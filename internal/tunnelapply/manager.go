@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/Cloison-OS/cloisonos/internal/audit"
+	"github.com/Cloison-OS/cloisonos/internal/naming"
 	"github.com/Cloison-OS/cloisonos/internal/peerdns"
 	"github.com/Cloison-OS/cloisonos/internal/tunnelrules"
 )
@@ -663,29 +664,18 @@ type Parent struct {
 
 // Automatic renvoie les objets automatiques appliqués, regroupés par parent et
 // triés par identifiant numérique. enclave et tunnel désignent l'Enclave et le
-// tunnel voulus, chacun par son identifiant numérique ou par son UUID ; vides :
-// tous. found est faux si l'Enclave n'est pas celle du Manager, ou si le tunnel
-// désigné n'y est pas.
-func (m *Manager) Automatic(enclave, tunnel string) (parents []Parent, found bool) {
+// tunnel voulus, chacun par son nom, son UUID ou son identifiant numérique
+// (naming.Ref) ; vides : tous. found est faux si l'Enclave n'est pas celle du
+// Manager, ou si le tunnel désigné n'y est pas.
+func (m *Manager) Automatic(enclave, tunnel naming.Ref) (parents []Parent, found bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := []Parent{}
-	if enclave != "" {
-		id, uuid, ok := tunnelrules.ParseRef(enclave)
-		if !ok || (uuid == "" && id != m.Enclave.ID) || (uuid != "" && uuid != m.Enclave.UUID) {
-			return out, false
-		}
-	}
-	var wantID uint32
-	var wantUUID string
-	if tunnel != "" {
-		var ok bool
-		if wantID, wantUUID, ok = tunnelrules.ParseRef(tunnel); !ok {
-			return out, false
-		}
+	if !enclave.Matches(m.Enclave.ID, m.Enclave.UUID, m.Enclave.Name) {
+		return out, false
 	}
 	for u, e := range m.tunnels {
-		if tunnel != "" && ((wantUUID == "" && wantID != e.decl.ID) || (wantUUID != "" && wantUUID != u)) {
+		if !tunnel.Matches(e.decl.ID, u, e.rules.DisplayName) {
 			continue
 		}
 		p := Parent{ID: e.decl.ID, UUID: u, Kind: "tunnel", Name: e.rules.DisplayName, Any: e.rules.Any,
@@ -712,5 +702,5 @@ func (m *Manager) Automatic(enclave, tunnel string) (parents []Parent, found boo
 		out = append(out, p)
 	}
 	slices.SortFunc(out, func(a, b Parent) int { return cmp.Compare(a.ID, b.ID) })
-	return out, tunnel == "" || len(out) > 0
+	return out, tunnel.IsZero() || len(out) > 0
 }

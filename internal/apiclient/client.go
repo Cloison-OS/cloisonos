@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 // Package apiclient est le client de l'API v0 pour la CLI cloison (squelette v0,
-// cloisonos#21).
+// cloisonos#21). Chemins et forme des erreurs (RFC 9457) : paquet apiv0, commun
+// avec le serveur.
 //
 // Le TLS se termine dans l'API, pas dans le relais (ADR-0025 § 5). Confiance
 // (ADR-0026, révision du 2026-12-25, point 7 ; ADR-0018, révision du 2026-12-26) :
@@ -25,12 +26,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Cloison-OS/cloisonos/internal/apiv0"
 )
 
 // MaxBody borne le corps des réponses lues.
@@ -119,13 +123,21 @@ type Trust struct {
 	Server string             // nom vérifié dans le certificat ; vide : hôte de l'adresse
 }
 
-// Error est une réponse d'erreur de l'API.
+// Error est une réponse d'erreur de l'API, au format RFC 9457.
 type Error struct {
-	Status     int
-	Kind       string // champ « error » : authentication_failed, too_many_attempts, invalid_token…
-	Message    string
-	RetryAfter time.Duration // 429 seulement
+	Status int
+	// Kind : code stable (membre « code ») : authentication_failed,
+	// too_many_attempts, invalid_token, not_initialized… (apiv0.Code*).
+	Kind       string
+	Message    string             // membre « detail », à défaut « title »
+	Fields     []apiv0.FieldError // champs ou paramètres fautifs
+	RetryAfter time.Duration      // 429, 503
 }
+
+// NotInitialized dit si l'appliance n'est pas encore initialisée (503
+// not_initialized, B29) : distinct de cloison-authd indisponible (503
+// auth_unavailable).
+func (e *Error) NotInitialized() bool { return e.Kind == apiv0.CodeNotInitialized }
 
 func (e *Error) Error() string {
 	if e.Message != "" {
@@ -134,7 +146,7 @@ func (e *Error) Error() string {
 	return "réponse " + strconv.Itoa(e.Status) + " de l'API"
 }
 
-// Session est la réponse de POST /v0/session.
+// Session est la réponse de POST /api/v0/session.
 type Session struct {
 	Token             string    `json:"token"`
 	ExpiresAt         time.Time `json:"expires_at"`
@@ -142,7 +154,7 @@ type Session struct {
 	RecoveryCodesLeft *int      `json:"recovery_codes_left,omitempty"`
 }
 
-// Whoami est la réponse de GET /v0/whoami.
+// Whoami est la réponse de GET /api/v0/whoami.
 type Whoami struct {
 	User              string    `json:"user"`
 	SecondFactor      string    `json:"second_factor"`
@@ -150,7 +162,7 @@ type Whoami struct {
 	ExpiresAt         time.Time `json:"expires_at"`
 }
 
-// Status est la réponse de GET /v0/status.
+// Status est la réponse de GET /api/v0/status.
 type Status struct {
 	Product  string    `json:"product"`
 	Version  string    `json:"version"`
@@ -353,7 +365,7 @@ func (c *Client) do(ctx context.Context, method, path, token string, in any, wan
 	if err := c.ensure(ctx); err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.base+path, body)
+	req, err := http.NewRequestWithContext(ctx, method, c.base+apiv0.Base+path, body)
 	if err != nil {
 		return nil, err
 	}
@@ -363,7 +375,7 @@ func (c *Client) do(ctx context.Context, method, path, token string, in any, wan
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Accept", "application/json, "+apiv0.ProblemType)
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		return nil, err
@@ -384,12 +396,12 @@ func (c *Client) do(ctx context.Context, method, path, token string, in any, wan
 		return raw, nil
 	}
 	e := &Error{Status: resp.StatusCode}
-	var ae struct {
-		Error   string `json:"error"`
-		Message string `json:"message"`
-	}
-	if json.Unmarshal(raw, &ae) == nil {
-		e.Kind, e.Message = ae.Error, ae.Message
+	var p apiv0.Problem
+	if mt, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type")); mt == apiv0.ProblemType && json.Unmarshal(raw, &p) == nil {
+		e.Kind, e.Message, e.Fields = p.Code, p.Detail, p.Errors
+		if e.Message == "" {
+			e.Message = p.Title
+		}
 	}
 	if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && s > 0 {
 		e.RetryAfter = time.Duration(s) * time.Second
@@ -400,7 +412,7 @@ func (c *Client) do(ctx context.Context, method, path, token string, in any, wan
 // Login ouvre une session : compte local, phrase de passe, puis TOTP ou code de secours.
 func (c *Client) Login(ctx context.Context, user, password, code string) (Session, error) {
 	var s Session
-	raw, err := c.do(ctx, http.MethodPost, "/v0/session", "",
+	raw, err := c.do(ctx, http.MethodPost, apiv0.PathSession, "",
 		map[string]string{"user": user, "password": password, "code": code}, http.StatusCreated)
 	if err != nil {
 		return s, err
@@ -414,21 +426,21 @@ func (c *Client) Login(ctx context.Context, user, password, code string) (Sessio
 
 // Logout ferme la session ; le jeton est détruit côté serveur.
 func (c *Client) Logout(ctx context.Context, token string) error {
-	_, err := c.do(ctx, http.MethodDelete, "/v0/session", token, nil, http.StatusNoContent)
+	_, err := c.do(ctx, http.MethodDelete, apiv0.PathSession, token, nil, http.StatusNoContent)
 	return err
 }
 
 // Whoami renvoie la réponse décodée et son corps brut (sortie JSON de la CLI).
 func (c *Client) Whoami(ctx context.Context, token string) (Whoami, []byte, error) {
 	var w Whoami
-	raw, err := c.get(ctx, "/v0/whoami", token, &w)
+	raw, err := c.get(ctx, apiv0.PathWhoami, token, &w)
 	return w, raw, err
 }
 
 // Status renvoie la réponse décodée et son corps brut.
 func (c *Client) Status(ctx context.Context, token string) (Status, []byte, error) {
 	var s Status
-	raw, err := c.get(ctx, "/v0/status", token, &s)
+	raw, err := c.get(ctx, apiv0.PathStatus, token, &s)
 	return s, raw, err
 }
 
@@ -438,7 +450,7 @@ func (c *Client) get(ctx context.Context, path, token string, out any) ([]byte, 
 		return nil, err
 	}
 	if err := json.Unmarshal(raw, out); err != nil {
-		return nil, fmt.Errorf("réponse de %s illisible", path)
+		return nil, fmt.Errorf("réponse de %s illisible", apiv0.Base+path)
 	}
 	return raw, nil
 }

@@ -1,17 +1,22 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
-// Package api porte les routes de l'API v0 minimale (squelette v0, cloisonos#19) :
-// ouverture et fermeture de session (compte local + TOTP ou code de secours, A15),
-// whoami et status en lecture seule, et lecture des objets automatiques par parent
-// (ADR-0034, section « Automatiques »). Aucune écriture de configuration.
+// Package api porte les routes de l'API v0 minimale (squelette v0, cloisonos#19),
+// toutes sous /api/v0/ (révision A32, cloisonos#46) : ouverture et fermeture de
+// session (compte local + TOTP ou code de secours, A15), whoami et status en
+// lecture seule, et lecture des objets automatiques par parent (ADR-0034, section
+// « Automatiques »). Aucune écriture de configuration.
 //
 // La session se transporte de deux façons, au choix du client à l'ouverture :
 // jeton Bearer (CLI, automates) ou cookie HttpOnly avec jeton anti-CSRF (interface
 // web, cloisonos#22). Les fichiers de l'interface web sont servis à la racine.
 //
-// Un objet se désigne par son identifiant numérique ou par son UUID, au choix
-// (ADR-0034, révision du 2026-12-24, § 1) : /v0/enclaves/2/tunnels/42 et
-// /v0/enclaves/<uuid>/tunnels/<uuid> sont la même ressource.
+// Un objet se désigne par son nom, son UUID (forme longue ou courte) ou son
+// identifiant numérique, au choix (A32.1 à A32.3, paquet naming) :
+// /api/v0/enclaves/edge/tunnels/paris/automatic et
+// /api/v0/enclaves/2/tunnels/<uuid>/automatic peuvent désigner la même ressource.
+//
+// Toute erreur est rendue au format RFC 9457 (application/problem+json), avec un
+// code stable (paquet apiv0).
 //
 // Réponses d'échec de connexion identiques quel que soit le motif (compte inconnu,
 // hors du groupe cloison-admin, phrase de passe ou code faux, second facteur
@@ -26,32 +31,55 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Cloison-OS/cloisonos/internal/apiv0"
 	"github.com/Cloison-OS/cloisonos/internal/audit"
 	"github.com/Cloison-OS/cloisonos/internal/authd"
+	"github.com/Cloison-OS/cloisonos/internal/naming"
 	"github.com/Cloison-OS/cloisonos/internal/ratelimit"
 	"github.com/Cloison-OS/cloisonos/internal/session"
 	"github.com/Cloison-OS/cloisonos/internal/status"
 	"github.com/Cloison-OS/cloisonos/internal/tunnelapply"
-	"github.com/Cloison-OS/cloisonos/internal/tunnelrules"
 )
 
 // AutomaticSource donne les objets automatiques appliqués, regroupés par parent
-// (*tunnelapply.Manager le fournit). enclave et tunnel : identifiant numérique ou
-// UUID, vides pour tout rendre ; found est faux si l'objet désigné est inconnu.
+// (*tunnelapply.Manager le fournit). enclave et tunnel : désignations déjà
+// validées, vides pour tout rendre ; found est faux si l'objet désigné est inconnu.
 type AutomaticSource interface {
-	Automatic(enclave, tunnel string) (parents []tunnelapply.Parent, found bool)
+	Automatic(enclave, tunnel naming.Ref) (parents []tunnelapply.Parent, found bool)
 }
 
-// apiPrefix : préfixe des routes de l'API ; tout autre chemin relève de
-// l'interface web. Il passera à « /api/v0/ » (A32.6, cloisonos#46).
-const apiPrefix = "/v0/"
+// Tailles maximales des corps de requête (A32.20, DÉCIDÉ le 2026-12-27) ; au-delà :
+// 413 payload_too_large.
+const (
+	MaxSessionBody = 4 << 10  // POST /api/v0/session
+	MaxObjectBody  = 64 << 10 // objet ; plafond de toute requête sans en-tête de groupe
+	MaxBulkBody    = 2 << 20  // opération groupée (X-Force-Create, X-Force-Delete)
+	// MaxRequestBody : plafond absolu, compilé, de toute requête du service web
+	// (API et interface), quel que soit le chemin ; aucun réglage ne le relève.
+	MaxRequestBody = MaxBulkBody
+)
 
-// MaxBody borne le corps des requêtes JSON.
-const MaxBody = 4096
+// En-têtes des opérations groupées (A32.13) : seuls à ouvrir la limite des corps
+// au-delà de MaxObjectBody, jusqu'à MaxRequestBody.
+const (
+	ForceCreateHeader = "X-Force-Create"
+	ForceDeleteHeader = "X-Force-Delete"
+)
+
+// bulk dit si la requête se déclare opération groupée (valeur « true », casse
+// indifférente).
+func bulk(r *http.Request) bool {
+	return strings.EqualFold(r.Header.Get(ForceCreateHeader), "true") ||
+		strings.EqualFold(r.Header.Get(ForceDeleteHeader), "true")
+}
+
+// isAPI dit si un chemin relève de l'API (tout /api/…) plutôt que de l'interface web.
+func isAPI(p string) bool { return p == "/api" || strings.HasPrefix(p, apiv0.Namespace) }
 
 // Server regroupe les dépendances des routes.
 type Server struct {
@@ -63,7 +91,7 @@ type Server struct {
 	Audit     audit.Logger
 	// Automatic : objets automatiques, en lecture seule ; nil : aucun.
 	Automatic AutomaticSource
-	// Floor : durée minimale d'une réponse à POST /v0/session, succès ou échec.
+	// Floor : durée minimale d'une réponse à POST /api/v0/session, succès ou échec.
 	Floor time.Duration
 	// Web : fichiers statiques de l'interface web (cloisonos#22, paquet webui) ;
 	// nil : aucune interface web.
@@ -89,33 +117,90 @@ func (s *Server) Handler() http.Handler {
 			}
 		}
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST /v0/session", s.login)
-	mux.HandleFunc("DELETE /v0/session", s.withSession(s.logout))
-	mux.HandleFunc("GET /v0/whoami", s.withSession(s.whoami))
-	mux.HandleFunc("GET /v0/status", s.withSession(s.status))
-	mux.HandleFunc("GET /v0/automatic", s.withSession(s.automatic))
-	// Routes à désignation d'objet : la méthode est contrôlée dans le handler, pour
-	// répondre 405 et non 404 à une écriture.
-	mux.HandleFunc("/v0/enclaves/{enclave}/automatic", getOnly(s.withSession(s.automatic)))
-	mux.HandleFunc("/v0/enclaves/{enclave}/tunnels/{tunnel}/automatic", getOnly(s.withSession(s.automatic)))
-	// Route connue avec une autre méthode : 405 et Allow ; sinon 404, en JSON.
-	allow := map[string]string{"/v0/session": "POST, DELETE", "/v0/whoami": "GET", "/v0/status": "GET",
-		"/v0/automatic": "GET"}
-	mux.HandleFunc("/v0/", func(w http.ResponseWriter, r *http.Request) {
-		if a, ok := allow[r.URL.Path]; ok {
-			w.Header().Set("Allow", a)
-			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Méthode non admise.")
+	// Routes de l'API, chacune avec sa méthode : le ServeMux répond lui-même 405
+	// (avec Allow) à une autre méthode sur un chemin connu, 404 sinon ; problems
+	// rend ces deux réponses au format RFC 9457.
+	api := http.NewServeMux()
+	route := func(method, path string, h http.HandlerFunc) { api.HandleFunc(method+" "+apiv0.Base+path, h) }
+	route("POST", apiv0.PathSession, s.login)
+	route("DELETE", apiv0.PathSession, s.withSession(s.logout))
+	route("GET", apiv0.PathWhoami, s.withSession(s.whoami))
+	route("GET", apiv0.PathStatus, s.withSession(s.status))
+	route("GET", apiv0.PathAutomatic, s.withSession(s.automatic))
+	route("GET", apiv0.PathEnclaveAutomatic, s.withSession(s.automatic))
+	route("GET", apiv0.PathTunnelAutomatic, s.withSession(s.automatic))
+
+	root := http.NewServeMux()
+	root.Handle(apiv0.Namespace, problems(api))
+	if s.Web != nil {
+		// Sans méthode dans le motif : le paquet webui refuse lui-même ce qui n'est
+		// ni GET ni HEAD. Les anciennes routes /v0/… n'y ont aucun alias (404).
+		root.Handle("/", webHeaders(s.Web))
+	} else {
+		root.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			writeProblem(w, http.StatusNotFound, apiv0.CodeNotFound, "Ressource inconnue.")
+		})
+	}
+	return apiHeaders(limitBody(s.initialized(root)), s.Web != nil)
+}
+
+// problems rend au format RFC 9457 les réponses que le ServeMux de l'API produit
+// lui-même : 405 (méthode non admise sur un chemin connu, Allow conservé) et 404.
+func problems(mux *http.ServeMux) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, pattern := mux.Handler(r); pattern != "" {
+			mux.ServeHTTP(w, r)
 			return
 		}
-		writeError(w, http.StatusNotFound, "not_found", "Ressource inconnue.")
+		c := &capture{h: http.Header{}}
+		mux.ServeHTTP(c, r)
+		if c.code == http.StatusMethodNotAllowed {
+			w.Header().Set("Allow", c.h.Get("Allow"))
+			writeProblem(w, http.StatusMethodNotAllowed, apiv0.CodeMethodNotAllowed, "Méthode non admise.")
+			return
+		}
+		writeProblem(w, http.StatusNotFound, apiv0.CodeNotFound, "Ressource inconnue.")
 	})
-	// Sans méthode dans le motif : « GET / » entrerait en conflit avec « /v0/ »
-	// (ServeMux). Le paquet webui refuse lui-même ce qui n'est ni GET ni HEAD.
-	if s.Web != nil {
-		mux.Handle("/", webHeaders(s.Web))
-	}
-	return apiHeaders(s.initialized(mux))
+}
+
+// capture garde le statut et les en-têtes d'une réponse du ServeMux, sans son corps.
+type capture struct {
+	h    http.Header
+	code int
+}
+
+func (c *capture) Header() http.Header         { return c.h }
+func (c *capture) Write(b []byte) (int, error) { return len(b), nil }
+func (c *capture) WriteHeader(code int)        { c.code = code }
+
+// limitBody pose la limite des corps de toute requête, API et interface web,
+// avant le routage et l'authentification : MaxObjectBody, ou MaxRequestBody
+// (plafond absolu) pour une requête qui se déclare opération groupée. Refus
+// immédiat si la longueur annoncée la dépasse ; sinon, lecture coupée à la
+// limite, Content-Length absent ou faux compris, sans jamais garder plus en
+// mémoire. Chaque route borne ensuite son corps à sa propre taille (decodeBody) :
+// un en-tête de groupe sur une route qui n'en admet pas n'ouvre rien.
+func limitBody(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		limit := int64(MaxObjectBody)
+		if bulk(r) {
+			limit = MaxRequestBody
+		}
+		if r.ContentLength > limit {
+			// La connexion est fermée après la réponse : le corps n'est pas lu.
+			w.Header().Set("Connection", "close")
+			tooLarge(limit).write(w)
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, limit)
+		h.ServeHTTP(w, r)
+	})
+}
+
+// tooLarge : 413 payload_too_large, avec la limite dépassée.
+func tooLarge(limit int64) *problem {
+	return &problem{status: http.StatusRequestEntityTooLarge, code: apiv0.CodePayloadTooLarge, maxBytes: limit,
+		detail: "Corps de requête trop long (" + strconv.FormatInt(limit, 10) + " octets au plus)."}
 }
 
 // initialized ferme l'API tant que l'appliance n'est pas initialisée (B29,
@@ -127,10 +212,10 @@ func (s *Server) Handler() http.Handler {
 // donnée ; les servir n'atteint aucune route de l'API ni cloison-authd.
 func (s *Server) initialized(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		static := s.Web != nil && !strings.HasPrefix(r.URL.Path, apiPrefix)
+		static := s.Web != nil && !isAPI(r.URL.Path)
 		if s.Ready != nil && !s.Ready() && !static {
 			w.Header().Set("Retry-After", "30")
-			writeError(w, http.StatusServiceUnavailable, "not_initialized",
+			writeProblem(w, http.StatusServiceUnavailable, apiv0.CodeNotInitialized,
 				"Appliance non initialisée : le compte initial se crée sur la console.")
 			return
 		}
@@ -138,8 +223,9 @@ func (s *Server) initialized(h http.Handler) http.Handler {
 	})
 }
 
-// apiHeaders : en-têtes communs ; CSP fermée pour l'API (aucun contenu actif).
-func apiHeaders(h http.Handler) http.Handler {
+// apiHeaders : en-têtes communs ; CSP fermée et no-store pour l'API (aucun contenu
+// actif, réponses authentifiées), et pour tout chemin sans interface web.
+func apiHeaders(h http.Handler, web bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hd := w.Header()
 		hd.Set("Strict-Transport-Security", "max-age=31536000")
@@ -147,7 +233,7 @@ func apiHeaders(h http.Handler) http.Handler {
 		hd.Set("Referrer-Policy", "no-referrer")
 		hd.Set("Cross-Origin-Opener-Policy", "same-origin")
 		hd.Set("Cross-Origin-Resource-Policy", "same-origin")
-		if strings.HasPrefix(r.URL.Path, apiPrefix) {
+		if isAPI(r.URL.Path) || !web {
 			hd.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
 			hd.Set("Cache-Control", "no-store")
 		}
@@ -175,19 +261,31 @@ func webHeaders(h http.Handler) http.Handler {
 	})
 }
 
-type apiError struct {
-	Error   string `json:"error"`
-	Message string `json:"message"`
-}
-
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(code)
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func writeError(w http.ResponseWriter, code int, kind, msg string) {
-	writeJSON(w, code, apiError{Error: kind, Message: msg})
+// problem est une erreur à rendre au format RFC 9457.
+type problem struct {
+	status   int
+	code     string
+	detail   string
+	fields   []apiv0.FieldError
+	maxBytes int64
+}
+
+func (p *problem) write(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", apiv0.ProblemType)
+	w.WriteHeader(p.status)
+	_ = json.NewEncoder(w).Encode(apiv0.Problem{Type: apiv0.TypeOf(p.code), Title: http.StatusText(p.status),
+		Status: p.status, Detail: p.detail, Code: p.code, Errors: p.fields, MaxBytes: p.maxBytes})
+}
+
+// writeProblem rend une erreur RFC 9457 : statut, code stable, explication.
+func writeProblem(w http.ResponseWriter, status int, code, detail string, fields ...apiv0.FieldError) {
+	(&problem{status: status, code: code, detail: detail, fields: fields}).write(w)
 }
 
 // origin renvoie l'adresse du client (en-tête PROXY), sans le port.
@@ -199,7 +297,7 @@ func origin(r *http.Request) string {
 	return host
 }
 
-// Transports de la session, champ « transport » de POST /v0/session.
+// Transports de la session, champ « transport » de POST /api/v0/session.
 const (
 	transportBearer = "bearer" // défaut : jeton rendu dans le corps
 	transportCookie = "cookie" // interface web : cookie HttpOnly et jeton anti-CSRF
@@ -229,29 +327,65 @@ type loginResponse struct {
 	RecoveryCodesLeft *int      `json:"recovery_codes_left,omitempty"`
 }
 
-func decodeJSON(r *http.Request, v any) error {
+// decodeBody est le seul point de décodage d'un corps JSON de l'API : tout
+// gestionnaire qui lit un corps passe par lui. Il applique aujourd'hui la taille
+// de la route (413), le type application/json (415), le refus des champs inconnus
+// et de toute donnée après la valeur (400). Point d'accroche du validateur strict
+// à venir (I-JSON, RFC 7493 : clés en double, profondeur, UTF-8, octet nul,
+// nombres sûrs, types, re-sérialisation), qui le remplacera sans toucher aux
+// gestionnaires.
+func decodeBody(w http.ResponseWriter, r *http.Request, v any, limit int64) *problem {
 	mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mt != "application/json" {
-		return errors.New("type")
+		return &problem{status: http.StatusUnsupportedMediaType, code: apiv0.CodeUnsupportedMediaType,
+			detail: "Type de contenu attendu : application/json."}
 	}
-	dec := json.NewDecoder(io.LimitReader(r.Body, MaxBody+1))
+	if r.ContentLength > limit {
+		return tooLarge(limit)
+	}
+	body := http.MaxBytesReader(w, r.Body, limit)
+	dec := json.NewDecoder(body)
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(v); err != nil {
-		return err
+	err = dec.Decode(v)
+	if err == nil && dec.More() {
+		// More est vrai aussi sur une erreur de lecture (corps trop long) : le
+		// lexème suivant départage.
+		if _, err = dec.Token(); err == nil {
+			err = errors.New("contenu après l'objet JSON")
+		}
 	}
-	if dec.More() {
-		return errors.New("contenu après l'objet JSON")
+	if err == nil {
+		// Le corps est lu jusqu'au bout : une longueur excessive se voit aussi sans
+		// Content-Length, après un objet complet suivi d'espaces.
+		_, err = io.Copy(io.Discard, body)
 	}
-	return nil
+	var mbe *http.MaxBytesError
+	switch {
+	case err == nil:
+		return nil
+	case errors.As(err, &mbe):
+		// Limite atteinte : celle de la route, ou celle de limitBody si elle est
+		// plus basse.
+		return tooLarge(min(limit, mbe.Limit))
+	}
+	p := &problem{status: http.StatusBadRequest, code: apiv0.CodeInvalidBody, detail: "Corps JSON invalide."}
+	if f, ok := strings.CutPrefix(err.Error(), "json: unknown field "); ok {
+		f, _ = strconv.Unquote(f)
+		p.detail = "Champ inconnu."
+		p.fields = []apiv0.FieldError{{Pointer: "#/" + f, Detail: "champ inconnu"}}
+	}
+	return p
 }
 
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	org := origin(r)
 	var req loginRequest
-	if err := decodeJSON(r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request",
-			"Corps attendu : objet JSON {user, password, code}.")
+	if p := decodeBody(w, r, &req, MaxSessionBody); p != nil {
+		if p.code == apiv0.CodeInvalidBody && p.fields == nil {
+			p.detail = "Corps attendu : objet JSON {user, password, code, transport}."
+		}
+		p.write(w)
 		return
 	}
 	defer func() { req.Password, req.Code = "", "" }()
@@ -259,8 +393,8 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		req.Transport = transportBearer
 	}
 	if req.Transport != transportBearer && req.Transport != transportCookie {
-		writeError(w, http.StatusBadRequest, "bad_request",
-			"Transport attendu : « bearer » ou « cookie ».")
+		writeProblem(w, http.StatusBadRequest, apiv0.CodeInvalidField, "Transport de session inconnu.",
+			apiv0.FieldError{Pointer: "#/transport", Detail: "« bearer » ou « cookie » attendu"})
 		return
 	}
 
@@ -307,13 +441,13 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusCreated, resp)
 	case authd.Failed:
 		s.Audit.Event("session.error", "user", req.User, "origin", org, "reason", "authd")
-		writeError(w, http.StatusServiceUnavailable, "unavailable",
+		writeProblem(w, http.StatusServiceUnavailable, apiv0.CodeAuthUnavailable,
 			"Vérification des identifiants indisponible.")
 	default: // Refused, Locked : même réponse
 		s.PerOrigin.Fail("o:" + org)
 		s.PerUser.Fail("u:" + req.User)
 		s.Audit.Event("session.refused", "user", req.User, "origin", org, "reason", res.Outcome.String())
-		writeError(w, http.StatusUnauthorized, "authentication_failed", "Identifiants refusés.")
+		writeProblem(w, http.StatusUnauthorized, apiv0.CodeAuthenticationFailed, "Identifiants refusés.")
 	}
 }
 
@@ -321,7 +455,7 @@ func (s *Server) limited(w http.ResponseWriter, org, user, key string, until tim
 	secs := int(time.Until(until).Seconds()) + 1
 	s.Audit.Event("session.limited", "user", user, "origin", org, "key", key)
 	w.Header().Set("Retry-After", strconv.Itoa(secs))
-	writeError(w, http.StatusTooManyRequests, "too_many_attempts",
+	writeProblem(w, http.StatusTooManyRequests, apiv0.CodeTooManyAttempts,
 		"Trop d'essais. Réessayez plus tard.")
 }
 
@@ -354,7 +488,7 @@ func (s *Server) withSession(h func(http.ResponseWriter, *http.Request, authed))
 		}
 		if !ok {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="cloisonos"`)
-			writeError(w, http.StatusUnauthorized, "unauthenticated", "Session requise.")
+			writeProblem(w, http.StatusUnauthorized, apiv0.CodeUnauthenticated, "Session requise.")
 			return
 		}
 		sess, ok := s.Sessions.Get(tok)
@@ -363,14 +497,14 @@ func (s *Server) withSession(h func(http.ResponseWriter, *http.Request, authed))
 				setSessionCookie(w, "", -1)
 			}
 			w.Header().Set("WWW-Authenticate", `Bearer realm="cloisonos", error="invalid_token"`)
-			writeError(w, http.StatusUnauthorized, "invalid_token", "Session inconnue ou expirée.")
+			writeProblem(w, http.StatusUnauthorized, apiv0.CodeInvalidToken, "Session inconnue ou expirée.")
 			return
 		}
 		safe := r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions
 		if a.cookie && !safe && !session.Equal(r.Header.Get(CSRFHeader), session.CSRFToken(tok)) {
 			s.Audit.Event("session.csrf_refused", "user", sess.User, "origin", origin(r),
 				"method", r.Method, "path", r.URL.Path)
-			writeError(w, http.StatusForbidden, "csrf_failed", "Jeton anti-CSRF absent ou invalide.")
+			writeProblem(w, http.StatusForbidden, apiv0.CodeCSRFFailed, "Jeton anti-CSRF absent ou invalide.")
 			return
 		}
 		a.token, a.sess = tok, sess
@@ -418,42 +552,46 @@ type automaticResponse struct {
 	Parents []tunnelapply.Parent `json:"parents"`
 }
 
-// getOnly n'admet que GET (et HEAD) ; le reste reçoit 405 et Allow.
-func getOnly(h http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet && r.Method != http.MethodHead {
-			w.Header().Set("Allow", "GET")
-			writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "Méthode non admise.")
-			return
-		}
-		h(w, r)
-	}
-}
-
 // automatic : objets automatiques (alias et règles en lecture seule), regroupés par
-// parent. Sans désignation : tous ; /v0/enclaves/{enclave}/automatic : ceux d'une
-// Enclave ; /v0/enclaves/{enclave}/tunnels/{tunnel}/automatic : ceux d'un tunnel.
-// Lecture seule : ces objets ne se modifient que par leur parent.
+// parent. /api/v0/enclaves/automatic : tous ; /api/v0/enclaves/{enclave}/automatic :
+// ceux d'une Enclave ; /api/v0/enclaves/{enclave}/tunnels/{tunnel}/automatic : ceux
+// d'un tunnel. Enclave et tunnel se désignent par leur nom, leur UUID ou leur
+// identifiant numérique (16 bits : ils portent une ancre pf). Lecture seule : ces
+// objets ne se modifient que par leur parent.
 func (s *Server) automatic(w http.ResponseWriter, r *http.Request, a authed) {
-	enclave, tunnel := r.PathValue("enclave"), r.PathValue("tunnel")
-	if len(r.URL.Query()) != 0 {
-		writeError(w, http.StatusBadRequest, "bad_request", "Aucun paramètre admis.")
+	if q := r.URL.Query(); len(q) != 0 {
+		var fields []apiv0.FieldError
+		for k := range q {
+			fields = append(fields, apiv0.FieldError{Parameter: k, Detail: "paramètre non admis"})
+		}
+		slices.SortFunc(fields, func(a, b apiv0.FieldError) int { return strings.Compare(a.Parameter, b.Parameter) })
+		writeProblem(w, http.StatusBadRequest, apiv0.CodeInvalidParameter, "Aucun paramètre admis.", fields...)
 		return
 	}
-	for _, ref := range []string{enclave, tunnel} {
-		if _, _, ok := tunnelrules.ParseRef(ref); ref != "" && !ok {
-			writeError(w, http.StatusBadRequest, "bad_request",
-				"Désignation attendue : identifiant numérique ou UUID.")
+	var refs [2]naming.Ref
+	for i, name := range []string{"enclave", "tunnel"} {
+		v := r.PathValue(name)
+		if v == "" {
+			continue
+		}
+		ref, err := naming.ParseRef(v, naming.MaxAnchorID)
+		if err != nil {
+			code, detail := apiv0.CodeInvalidReference, "Désignation attendue : nom, UUID ou identifiant numérique."
+			if errors.Is(err, naming.ErrReserved) {
+				code, detail = apiv0.CodeReservedName, "Mot réservé : il ne désigne aucun objet."
+			}
+			writeProblem(w, http.StatusBadRequest, code, detail, apiv0.FieldError{Parameter: name, Detail: err.Error()})
 			return
 		}
+		refs[i] = ref
 	}
 	resp := automaticResponse{Parents: []tunnelapply.Parent{}}
-	found := enclave == ""
+	found := refs[0].IsZero()
 	if s.Automatic != nil {
-		resp.Parents, found = s.Automatic.Automatic(enclave, tunnel)
+		resp.Parents, found = s.Automatic.Automatic(refs[0], refs[1])
 	}
 	if !found {
-		writeError(w, http.StatusNotFound, "not_found", "Enclave ou tunnel inconnu.")
+		writeProblem(w, http.StatusNotFound, apiv0.CodeNotFound, "Enclave ou tunnel inconnu.")
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)

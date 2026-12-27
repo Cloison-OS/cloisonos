@@ -155,24 +155,50 @@ func TestTrustRoot(t *testing.T) {
 
 func exchangeMux(t *testing.T) *http.ServeMux {
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST /v0/session", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /api/v0/session", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Content-Type") != "application/json" {
 			t.Errorf("Content-Type %q", r.Header.Get("Content-Type"))
+		}
+		if !strings.Contains(r.Header.Get("Accept"), "application/problem+json") {
+			t.Errorf("Accept %q", r.Header.Get("Accept"))
 		}
 		w.WriteHeader(http.StatusCreated)
 		_, _ = w.Write([]byte(`{"token":"jeton","expires_at":"2026-12-24T10:15:00Z","second_factor":"totp"}`))
 	})
-	mux.HandleFunc("GET /v0/whoami", func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer jeton" {
+	mux.HandleFunc("GET /api/v0/whoami", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Header.Get("Authorization") {
+		case "Bearer jeton":
+		case "Bearer init":
+			w.Header().Set("Content-Type", "application/problem+json")
+			w.Header().Set("Retry-After", "30")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"type":"https://cloison-os.fr/api/problemes/not_initialized","title":"Service Unavailable","status":503,` +
+				`"detail":"Appliance non initialisée.","code":"not_initialized"}`))
+			return
+		case "Bearer champ":
+			w.Header().Set("Content-Type", "application/problem+json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"type":"https://cloison-os.fr/api/problemes/invalid_reference","title":"Bad Request","status":400,"code":"invalid_reference",` +
+				`"errors":[{"parameter":"tunnel","detail":"nom invalide"}]}`))
+			return
+		case "Bearer ancien":
+			// Ancienne forme ({error, message}) ou type autre : ni code ni message repris.
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"invalid_token","message":"ancienne forme","code":"invalid_token"}`))
+			return
+		default:
+			w.Header().Set("Content-Type", "application/problem+json")
 			w.Header().Set("Retry-After", "42")
 			w.WriteHeader(http.StatusTooManyRequests)
-			_, _ = w.Write([]byte(`{"error":"too_many_attempts","message":"Trop d'essais."}`))
+			_, _ = w.Write([]byte(`{"type":"https://cloison-os.fr/api/problemes/too_many_attempts","title":"Too Many Requests","status":429,` +
+				`"detail":"Trop d'essais.","code":"too_many_attempts"}`))
 			return
 		}
 		_, _ = w.Write([]byte(`{"user":"alice","second_factor":"totp","expires_at":"2026-12-24T10:15:00Z"}`))
 	})
-	mux.HandleFunc("GET /v0/status", func(w http.ResponseWriter, r *http.Request) {
-		http.Redirect(w, r, "https://198.51.100.1/v0/status", http.StatusTemporaryRedirect)
+	mux.HandleFunc("GET /api/v0/status", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "https://198.51.100.1/api/v0/status", http.StatusTemporaryRedirect)
 	})
 	return mux
 }
@@ -203,8 +229,22 @@ func TestVerifiedExchange(t *testing.T) {
 		}
 		var ae *Error
 		if _, _, err := c.Whoami(ctx, "autre"); !errors.As(err, &ae) || ae.Status != 429 ||
-			ae.Kind != "too_many_attempts" || ae.RetryAfter != 42*time.Second {
+			ae.Kind != "too_many_attempts" || ae.RetryAfter != 42*time.Second || ae.Error() != "Trop d'essais." || ae.NotInitialized() {
 			t.Fatalf("%s : %v", name, err)
+		}
+		// Erreurs RFC 9457 : not_initialized distinct par son code, champs fautifs,
+		// titre à défaut d'explication ; une autre forme n'est pas lue.
+		if _, _, err := c.Whoami(ctx, "init"); !errors.As(err, &ae) || ae.Status != 503 || !ae.NotInitialized() ||
+			ae.RetryAfter != 30*time.Second || ae.Message != "Appliance non initialisée." {
+			t.Fatalf("%s : %v", name, err)
+		}
+		if _, _, err := c.Whoami(ctx, "champ"); !errors.As(err, &ae) || ae.Kind != "invalid_reference" || ae.Message != "Bad Request" ||
+			len(ae.Fields) != 1 || ae.Fields[0].Parameter != "tunnel" || ae.Fields[0].Detail != "nom invalide" {
+			t.Fatalf("%s : %+v", name, ae)
+		}
+		if _, _, err := c.Whoami(ctx, "ancien"); !errors.As(err, &ae) || ae.Status != 401 || ae.Kind != "" ||
+			ae.Error() != "réponse 401 de l'API" {
+			t.Fatalf("%s : %+v", name, ae)
 		}
 		// Aucune redirection suivie : le jeton ne part que vers l'API vérifiée.
 		if _, _, err := c.Status(ctx, s.Token); !errors.As(err, &ae) || ae.Status != http.StatusTemporaryRedirect {

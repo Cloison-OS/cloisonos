@@ -195,7 +195,7 @@ func TestCLIThroughRelay(t *testing.T) {
 		t.Helper()
 		hc := &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{DisableKeepAlives: true,
 			TLSClientConfig: verified(tls.VersionTLS13, 0)}}
-		req, _ := http.NewRequest("GET", "https://"+addr+"/v0/whoami", nil)
+		req, _ := http.NewRequest("GET", "https://"+addr+"/api/v0/whoami", nil)
 		req.Header.Set("Authorization", "Bearer "+token)
 		resp, err := hc.Do(req)
 		if err != nil {

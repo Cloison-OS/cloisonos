@@ -5,6 +5,8 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -13,8 +15,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Cloison-OS/cloisonos/internal/apiv0"
 	"github.com/Cloison-OS/cloisonos/internal/audit"
 	"github.com/Cloison-OS/cloisonos/internal/authd"
+	"github.com/Cloison-OS/cloisonos/internal/naming"
 	"github.com/Cloison-OS/cloisonos/internal/ratelimit"
 	"github.com/Cloison-OS/cloisonos/internal/session"
 	"github.com/Cloison-OS/cloisonos/internal/status"
@@ -130,7 +134,7 @@ func login(user, pass, code string) string {
 
 func TestLoginWhoamiStatusLogout(t *testing.T) {
 	hz := newHarness(t)
-	w := hz.do("POST", "/v0/session", login("alice", "bonne", "123456"), "")
+	w := hz.do("POST", "/api/v0/session", login("alice", "bonne", "123456"), "")
 	if w.Code != http.StatusCreated {
 		t.Fatalf("connexion : %d %s", w.Code, w.Body)
 	}
@@ -146,19 +150,19 @@ func TestLoginWhoamiStatusLogout(t *testing.T) {
 		t.Fatalf("délai plancher non appliqué : %v", hz.slept)
 	}
 
-	w = hz.do("GET", "/v0/whoami", "", lr.Token)
+	w = hz.do("GET", "/api/v0/whoami", "", lr.Token)
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"user":"alice"`) {
 		t.Fatalf("whoami : %d %s", w.Code, w.Body)
 	}
-	w = hz.do("GET", "/v0/status", "", lr.Token)
+	w = hz.do("GET", "/api/v0/status", "", lr.Token)
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"time_sync":"synchronized"`) ||
 		!strings.Contains(w.Body.String(), `"state":"validated"`) {
 		t.Fatalf("status : %d %s", w.Code, w.Body)
 	}
-	if w := hz.do("DELETE", "/v0/session", "", lr.Token); w.Code != http.StatusNoContent {
+	if w := hz.do("DELETE", "/api/v0/session", "", lr.Token); w.Code != http.StatusNoContent {
 		t.Fatalf("déconnexion : %d", w.Code)
 	}
-	if w := hz.do("GET", "/v0/whoami", "", lr.Token); w.Code != http.StatusUnauthorized {
+	if w := hz.do("GET", "/api/v0/whoami", "", lr.Token); w.Code != http.StatusUnauthorized {
 		t.Fatalf("jeton accepté après déconnexion : %d", w.Code)
 	}
 	ev := strings.Join(hz.audit.Snapshot(), "\n")
@@ -174,7 +178,7 @@ func TestLoginWhoamiStatusLogout(t *testing.T) {
 
 func TestRecoveryCode(t *testing.T) {
 	hz := newHarness(t)
-	w := hz.do("POST", "/v0/session", login("alice", "bonne", "bcde fghj knpr stuv"), "")
+	w := hz.do("POST", "/api/v0/session", login("alice", "bonne", "bcde fghj knpr stuv"), "")
 	var lr loginResponse
 	_ = json.Unmarshal(w.Body.Bytes(), &lr)
 	if w.Code != 201 || lr.SecondFactor != "recovery" || lr.RecoveryCodesLeft == nil || *lr.RecoveryCodesLeft != 4 {
@@ -193,10 +197,8 @@ func TestFailuresLookAlike(t *testing.T) {
 		login("inconnu", "x", "123456"),    // compte inconnu ou hors groupe
 		login("verrou", "x", "123456"),     // second facteur verrouillé
 	} {
-		w := hz.do("POST", "/v0/session", b, "")
-		if w.Code != http.StatusUnauthorized {
-			t.Fatalf("%s : %d", b, w.Code)
-		}
+		w := hz.do("POST", "/api/v0/session", b, "")
+		problemOf(t, w, http.StatusUnauthorized, apiv0.CodeAuthenticationFailed)
 		bodies = append(bodies, w.Body.String())
 	}
 	if bodies[0] != bodies[1] || bodies[1] != bodies[2] {
@@ -213,20 +215,21 @@ func TestFailuresLookAlike(t *testing.T) {
 func TestAuthdDown(t *testing.T) {
 	hz := newHarness(t)
 	hz.auth.next = &authd.Result{Outcome: authd.Failed}
-	if w := hz.do("POST", "/v0/session", login("alice", "bonne", "123456"), ""); w.Code != http.StatusServiceUnavailable {
-		t.Fatalf("%d", w.Code)
-	}
+	// Distinct de not_initialized par son code (§ 7 du référentiel des routes).
+	problemOf(t, hz.do("POST", "/api/v0/session", login("alice", "bonne", "123456"), ""),
+		http.StatusServiceUnavailable, apiv0.CodeAuthUnavailable)
 }
 
 func TestRateLimit(t *testing.T) {
 	hz := newHarness(t)
 	for i := 0; i < 10; i++ {
-		hz.do("POST", "/v0/session", login("alice", "fausse", "000000"), "")
+		hz.do("POST", "/api/v0/session", login("alice", "fausse", "000000"), "")
 	}
 	calls := hz.auth.calls
-	w := hz.do("POST", "/v0/session", login("alice", "bonne", "123456"), "")
-	if w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") == "" {
-		t.Fatalf("après 10 échecs : %d", w.Code)
+	w := hz.do("POST", "/api/v0/session", login("alice", "bonne", "123456"), "")
+	problemOf(t, w, http.StatusTooManyRequests, apiv0.CodeTooManyAttempts)
+	if ra, err := strconv.Atoi(w.Header().Get("Retry-After")); err != nil || ra < 1 || ra > 301 {
+		t.Fatalf("après 10 échecs : Retry-After %q", w.Header().Get("Retry-After"))
 	}
 	if hz.auth.calls != calls {
 		t.Fatal("cloison-authd interrogé malgré le blocage")
@@ -235,18 +238,33 @@ func TestRateLimit(t *testing.T) {
 
 func TestBadRequests(t *testing.T) {
 	hz := newHarness(t)
-	for name, c := range map[string]struct{ body, ctype string }{
-		"pas JSON":      {"user=alice", "application/x-www-form-urlencoded"},
-		"champ inconnu": {`{"user":"a","password":"b","code":"c","admin":true}`, "application/json"},
-		"deux objets":   {`{"user":"a","password":"b","code":"c"}{}`, "application/json"},
-		"trop long":     {`{"user":"` + strings.Repeat("a", MaxBody) + `"}`, "application/json"},
+	for name, c := range map[string]struct {
+		body, ctype string
+		status      int
+		code        string
+		pointer     string
+	}{
+		"pas JSON":           {"user=alice", "application/x-www-form-urlencoded", 415, apiv0.CodeUnsupportedMediaType, ""},
+		"sans type":          {`{"user":"a","password":"b","code":"c"}`, "", 415, apiv0.CodeUnsupportedMediaType, ""},
+		"type douteux":       {`{"user":"a","password":"b","code":"c"}`, "application/json; =", 415, apiv0.CodeUnsupportedMediaType, ""},
+		"illisible":          {`{"user":`, "application/json", 400, apiv0.CodeInvalidBody, ""},
+		"vide":               {"", "application/json", 400, apiv0.CodeInvalidBody, ""},
+		"tableau":            {`[{"user":"a"}]`, "application/json", 400, apiv0.CodeInvalidBody, ""},
+		"champ inconnu":      {`{"user":"a","password":"b","code":"c","admin":true}`, "application/json", 400, apiv0.CodeInvalidBody, "#/admin"},
+		"deux objets":        {`{"user":"a","password":"b","code":"c"}{}`, "application/json", 400, apiv0.CodeInvalidBody, ""},
+		"transport inconnu":  {`{"user":"a","password":"b","code":"c","transport":"x"}`, "application/json", 400, apiv0.CodeInvalidField, "#/transport"},
+		"trop long":          {`{"user":"` + strings.Repeat("a", MaxSessionBody) + `"}`, "application/json", 413, apiv0.CodePayloadTooLarge, ""},
+		"trop long, espaces": {login("a", "b", "c") + strings.Repeat(" ", MaxSessionBody), "application/json; charset=utf-8", 413, apiv0.CodePayloadTooLarge, ""},
 	} {
-		r := httptest.NewRequest("POST", "/v0/session", strings.NewReader(c.body))
-		r.Header.Set("Content-Type", c.ctype)
+		r := httptest.NewRequest("POST", "/api/v0/session", strings.NewReader(c.body))
+		if c.ctype != "" {
+			r.Header.Set("Content-Type", c.ctype)
+		}
 		w := httptest.NewRecorder()
 		hz.h.ServeHTTP(w, r)
-		if w.Code != http.StatusBadRequest {
-			t.Errorf("%s : %d", name, w.Code)
+		p := problemOf(t, w, c.status, c.code)
+		if c.pointer != "" && (len(p.Errors) != 1 || p.Errors[0].Pointer != c.pointer || p.Errors[0].Detail == "") {
+			t.Errorf("%s : champs fautifs %+v", name, p.Errors)
 		}
 	}
 	if hz.auth.calls != 0 {
@@ -254,21 +272,176 @@ func TestBadRequests(t *testing.T) {
 	}
 }
 
+// problemOf vérifie une réponse d'erreur RFC 9457 : statut, type de contenu,
+// membres obligatoires et code stable ; elle est rendue décodée.
+func problemOf(t *testing.T, w *httptest.ResponseRecorder, status int, code string) apiv0.Problem {
+	t.Helper()
+	var p apiv0.Problem
+	if err := json.Unmarshal(w.Body.Bytes(), &p); err != nil || w.Code != status || p.Status != status || p.Code != code ||
+		p.Type != apiv0.TypeOf(code) || p.Title != http.StatusText(status) || p.Detail == "" ||
+		w.Header().Get("Content-Type") != "application/problem+json" {
+		t.Errorf("attendu %d %s : %d %s %s", status, code, w.Code, w.Header().Get("Content-Type"), w.Body)
+	}
+	return p
+}
+
+// Tailles des corps (A32.20) : 4 Kio pour la session, à l'octet près ; 64 Kio
+// pour un objet et pour toute requête sans en-tête de groupe ; 2 Mio, plafond
+// absolu, pour une opération groupée ; refus dès la longueur annoncée.
+func TestBodySizes(t *testing.T) {
+	hz := newHarness(t)
+	if MaxSessionBody != 4096 || MaxObjectBody != 65536 || MaxBulkBody != 2097152 || MaxRequestBody != MaxBulkBody {
+		t.Fatalf("tailles : %d %d %d %d", MaxSessionBody, MaxObjectBody, MaxBulkBody, MaxRequestBody)
+	}
+	// Session : un corps de 4096 octets exactement passe, 4097 non (avec ou sans
+	// Content-Length).
+	pad := func(n int) string {
+		b := login("alice", "bonne", "123456")
+		return b + strings.Repeat(" ", n-len(b))
+	}
+	for _, chunked := range []bool{false, true} {
+		for n, want := range map[int]int{MaxSessionBody: http.StatusCreated, MaxSessionBody + 1: http.StatusRequestEntityTooLarge} {
+			r := httptest.NewRequest("POST", "/api/v0/session", strings.NewReader(pad(n)))
+			r.Header.Set("Content-Type", "application/json")
+			if chunked {
+				r.ContentLength = -1
+			}
+			r.RemoteAddr = "192.0.2.50:41000"
+			w := httptest.NewRecorder()
+			hz.h.ServeHTTP(w, r)
+			if w.Code != want {
+				t.Errorf("session, %d octets (sans longueur : %v) : %d %s", n, chunked, w.Code, w.Body)
+			}
+		}
+	}
+	// Objet et opération groupée : decodeBody, à la taille de chaque route.
+	for _, limit := range []int64{MaxObjectBody, MaxBulkBody} {
+		for n, want := range map[int64]int{limit: 0, limit + 1: http.StatusRequestEntityTooLarge} {
+			body := `{"name":"` + strings.Repeat("a", int(n)-len(`{"name":""}`)) + `"}`
+			r := httptest.NewRequest("POST", "/", strings.NewReader(body))
+			r.Header.Set("Content-Type", "application/json")
+			var v struct {
+				Name string `json:"name"`
+			}
+			p := decodeBody(httptest.NewRecorder(), r, &v, limit)
+			if (p == nil) != (want == 0) || (p != nil && (p.status != want || p.code != apiv0.CodePayloadTooLarge)) {
+				t.Errorf("limite %d, %d octets : %+v", limit, n, p)
+			}
+		}
+	}
+	// Sans en-tête de groupe : 64 Kio au plus, sur tout chemin (API, interface web,
+	// chemins inconnus), avant le routage et l'authentification ; avec X-Force-Create
+	// ou X-Force-Delete à « true » : plafond absolu de 2 Mio.
+	limited := func(method, path string, length int64, hdr ...string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, path, strings.NewReader("{}"))
+		r.Header.Set("Content-Type", "application/json")
+		for i := 0; i+1 < len(hdr); i += 2 {
+			r.Header.Set(hdr[i], hdr[i+1])
+		}
+		r.ContentLength = length
+		w := httptest.NewRecorder()
+		hz.h.ServeHTTP(w, r)
+		return w
+	}
+	for _, rq := range [][2]string{{"POST", "/api/v0/session"}, {"GET", "/api/v0/status"}, {"GET", "/"},
+		{"POST", "/js/app.js"}, {"PUT", "/inconnu"}, {"POST", "/api/inconnu"}} {
+		for _, c := range []struct {
+			length int64
+			hdr    []string
+			limit  int64
+		}{
+			{MaxObjectBody + 1, nil, MaxObjectBody},
+			{MaxObjectBody + 1, []string{ForceCreateHeader, "false"}, MaxObjectBody},
+			{MaxObjectBody + 1, []string{"X-Force", "true"}, MaxObjectBody},
+			{MaxRequestBody + 1, nil, MaxObjectBody},
+			{MaxRequestBody + 1, []string{ForceCreateHeader, "true"}, MaxRequestBody},
+			{MaxRequestBody + 1, []string{ForceDeleteHeader, "TRUE"}, MaxRequestBody},
+		} {
+			w := limited(rq[0], rq[1], c.length, c.hdr...)
+			p := problemOf(t, w, http.StatusRequestEntityTooLarge, apiv0.CodePayloadTooLarge)
+			if p.MaxBytes != c.limit || w.Header().Get("Connection") != "close" {
+				t.Errorf("%s %s, %d octets, %v : max_bytes %d, Connection %q", rq[0], rq[1], c.length, c.hdr,
+					p.MaxBytes, w.Header().Get("Connection"))
+			}
+		}
+	}
+	// En-tête de groupe sur une route qui n'en admet pas : la limite de la route
+	// s'applique (session : 4 Kio).
+	w := limited("POST", "/api/v0/session", MaxSessionBody+1, ForceCreateHeader, "true")
+	if p := problemOf(t, w, http.StatusRequestEntityTooLarge, apiv0.CodePayloadTooLarge); p.MaxBytes != MaxSessionBody {
+		t.Errorf("session avec en-tête de groupe : max_bytes %d", p.MaxBytes)
+	}
+	if hz.auth.calls != 2 {
+		t.Fatalf("cloison-authd : %d appels, 2 attendus", hz.auth.calls)
+	}
+	// Longueur absente ou fausse : la lecture s'arrête à la limite, jamais au-delà.
+	for _, hdr := range []string{"", ForceCreateHeader, ForceDeleteHeader} {
+		limit := int64(MaxObjectBody)
+		if hdr != "" {
+			limit = MaxRequestBody
+		}
+		for _, cl := range []int64{-1, 10, MaxObjectBody} {
+			var read int64
+			var rerr error
+			h := limitBody(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				read, rerr = io.Copy(io.Discard, r.Body)
+			}))
+			r := httptest.NewRequest("POST", "/api/v0/session", strings.NewReader(strings.Repeat(" ", MaxRequestBody+4096)))
+			if hdr != "" {
+				r.Header.Set(hdr, "true")
+			}
+			r.ContentLength = cl
+			h.ServeHTTP(httptest.NewRecorder(), r)
+			var mbe *http.MaxBytesError
+			if read != limit || !errors.As(rerr, &mbe) || mbe.Limit != limit {
+				t.Errorf("%q, longueur annoncée %d : %d octets lus, %v", hdr, cl, read, rerr)
+			}
+		}
+	}
+	// Corps de la route limité par limitBody plus bas qu'elle : la limite rendue
+	// est la plus basse.
+	r := httptest.NewRequest("POST", "/", strings.NewReader(`{"name":"`+strings.Repeat("a", MaxObjectBody)+`"}`))
+	r.Header.Set("Content-Type", "application/json")
+	r.ContentLength = -1
+	limitBody(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var v struct {
+			Name string `json:"name"`
+		}
+		if p := decodeBody(w, r, &v, MaxBulkBody); p == nil || p.maxBytes != MaxObjectBody {
+			t.Errorf("sans en-tête de groupe, route à 2 Mio : %+v", p)
+		}
+	})).ServeHTTP(httptest.NewRecorder(), r)
+	// Opération groupée de 2 Mio exactement, avec son en-tête : admise.
+	body := `{"name":"` + strings.Repeat("a", MaxRequestBody-len(`{"name":""}`)) + `"}`
+	var v struct {
+		Name string `json:"name"`
+	}
+	r = httptest.NewRequest("POST", "/", strings.NewReader(body))
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set(ForceCreateHeader, "true")
+	limitBody(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if p := decodeBody(w, r, &v, MaxBulkBody); p != nil || len(v.Name) != MaxRequestBody-len(`{"name":""}`) {
+			t.Errorf("2 Mio : %+v", p)
+		}
+	})).ServeHTTP(httptest.NewRecorder(), r)
+}
+
 func TestAuthRequiredAndHeaders(t *testing.T) {
 	hz := newHarness(t)
-	for _, p := range []string{"/v0/whoami", "/v0/status"} {
+	for _, p := range []string{"/api/v0/whoami", "/api/v0/status"} {
 		w := hz.do("GET", p, "", "")
-		if w.Code != http.StatusUnauthorized || w.Header().Get("WWW-Authenticate") == "" {
-			t.Fatalf("%s sans jeton : %d", p, w.Code)
+		problemOf(t, w, http.StatusUnauthorized, apiv0.CodeUnauthenticated)
+		if w.Header().Get("WWW-Authenticate") != `Bearer realm="cloisonos"` {
+			t.Fatalf("%s sans jeton : %v", p, w.Header())
 		}
-		if w := hz.do("GET", p, "", strings.Repeat("A", 43)); w.Code != http.StatusUnauthorized {
-			t.Fatalf("%s jeton inventé : %d", p, w.Code)
+		w = hz.do("GET", p, "", strings.Repeat("A", 43))
+		problemOf(t, w, http.StatusUnauthorized, apiv0.CodeInvalidToken)
+		if !strings.Contains(w.Header().Get("WWW-Authenticate"), `error="invalid_token"`) {
+			t.Fatalf("%s jeton inventé : %v", p, w.Header())
 		}
 	}
-	w := hz.do("GET", "/v0/inconnu", "", "")
-	if w.Code != 404 {
-		t.Fatalf("route inconnue : %d", w.Code)
-	}
+	w := hz.do("GET", "/api/v0/inconnu", "", "")
+	problemOf(t, w, http.StatusNotFound, apiv0.CodeNotFound)
 	for h, want := range map[string]string{
 		"Strict-Transport-Security": "max-age=31536000",
 		"Content-Security-Policy":   "default-src 'none'; frame-ancestors 'none'",
@@ -280,63 +453,132 @@ func TestAuthRequiredAndHeaders(t *testing.T) {
 			t.Errorf("%s : %q", h, got)
 		}
 	}
-	if w := hz.do("GET", "/v0/session", "", ""); w.Code != http.StatusMethodNotAllowed {
-		t.Fatalf("GET /v0/session : %d", w.Code)
+	// Route connue, autre méthode : 405 et Allow ; avant toute session.
+	for path, allow := range map[string]string{"/api/v0/session": "DELETE, POST", "/api/v0/whoami": "GET, HEAD",
+		"/api/v0/status": "GET, HEAD", "/api/v0/enclaves/automatic": "GET, HEAD"} {
+		for _, m := range []string{"GET", "PUT", "PATCH", "POST", "DELETE"} {
+			if strings.Contains(allow, m) {
+				continue
+			}
+			w := hz.do(m, path, "", "")
+			problemOf(t, w, http.StatusMethodNotAllowed, apiv0.CodeMethodNotAllowed)
+			if w.Header().Get("Allow") != allow {
+				t.Errorf("%s %s : Allow %q", m, path, w.Header().Get("Allow"))
+			}
+		}
+	}
+	// Tout /api/… relève de l'API, même hors de v0 : 404 en RFC 9457, CSP fermée.
+	for _, path := range []string{"/api/", "/api/v1/status", "/api/v0", "/api/docs", "/api/v0/session/x"} {
+		w := hz.do("GET", path, "", "")
+		problemOf(t, w, http.StatusNotFound, apiv0.CodeNotFound)
+		if w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Content-Security-Policy") != "default-src 'none'; frame-ancestors 'none'" {
+			t.Errorf("%s : en-têtes %v", path, w.Header())
+		}
 	}
 }
 
-// fakeAutomatic : une Enclave (2, UUID encU) et ses parents.
-type fakeAutomatic []tunnelapply.Parent
+// Les anciennes routes /v0/… sont retirées sans alias (v0 instable jusqu'au MVP,
+// ADR-0038) : elles relèvent de l'interface web et n'atteignent aucune route.
+func TestOldRoutesGone(t *testing.T) {
+	hz := newHarness(t)
+	w := hz.do("POST", "/api/v0/session", login("alice", "bonne", "123456"), "")
+	var lr loginResponse
+	_ = json.Unmarshal(w.Body.Bytes(), &lr)
+	calls := hz.auth.calls
+	for _, rq := range [][2]string{{"POST", "/v0/session"}, {"DELETE", "/v0/session"}, {"GET", "/v0/whoami"},
+		{"GET", "/v0/status"}, {"GET", "/v0/automatic"}, {"GET", "/v0/enclaves/2/automatic"},
+		{"GET", "/v0/enclaves/2/tunnels/41/automatic"}} {
+		body := ""
+		if rq[0] == "POST" {
+			body = login("alice", "bonne", "123456")
+		}
+		w := hz.do(rq[0], rq[1], body, lr.Token)
+		if w.Code != http.StatusNotFound && w.Code != http.StatusMethodNotAllowed {
+			t.Errorf("%s %s : %d %s", rq[0], rq[1], w.Code, w.Body)
+		}
+		if w.Header().Get("Content-Security-Policy") != WebCSP {
+			t.Errorf("%s %s : hors de l'interface web", rq[0], rq[1])
+		}
+	}
+	if hz.auth.calls != calls {
+		t.Fatal("cloison-authd interrogé par une ancienne route")
+	}
+	if w := hz.do("GET", "/api/v0/whoami", "", lr.Token); w.Code != 200 {
+		t.Fatalf("session fermée par une ancienne route : %d", w.Code)
+	}
+}
+
+// Sans interface web : toute réponse est celle de l'API (RFC 9457, CSP fermée).
+func TestWithoutWebInterface(t *testing.T) {
+	hz := newHarness(t)
+	hz.srv.Web = nil
+	hz.h = hz.srv.Handler()
+	for _, path := range []string{"/", "/js/app.js", "/v0/status"} {
+		w := hz.do("GET", path, "", "")
+		problemOf(t, w, http.StatusNotFound, apiv0.CodeNotFound)
+		if w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Content-Security-Policy") != "default-src 'none'; frame-ancestors 'none'" {
+			t.Errorf("%s : en-têtes %v", path, w.Header())
+		}
+	}
+}
+
+// fakeAutomatic : une Enclave (2, UUID encU, nom edge) et ses parents. Elle
+// garde les désignations reçues, pour vérifier leur lecture par l'API.
+type fakeAutomatic struct {
+	parents []tunnelapply.Parent
+	got     *[][2]naming.Ref
+}
 
 const encU = "5d0c7a1e-9b2f-4c3d-8e4a-6f1b2c3d4e5f"
 
-func (f fakeAutomatic) Automatic(enclave, tunnel string) ([]tunnelapply.Parent, bool) {
+func (f fakeAutomatic) Automatic(enclave, tunnel naming.Ref) ([]tunnelapply.Parent, bool) {
+	*f.got = append(*f.got, [2]naming.Ref{enclave, tunnel})
 	out := []tunnelapply.Parent{}
-	if enclave != "" && enclave != "2" && enclave != encU {
+	if !enclave.Matches(2, encU, "edge") {
 		return out, false
 	}
-	for _, p := range f {
-		if tunnel == "" || tunnel == p.UUID || tunnel == strconv.FormatUint(uint64(p.ID), 10) {
+	for _, p := range f.parents {
+		if tunnel.Matches(p.ID, p.UUID, p.Name) {
 			out = append(out, p)
 		}
 	}
-	return out, tunnel == "" || len(out) > 0
+	return out, tunnel.IsZero() || len(out) > 0
 }
 
 func TestAutomatic(t *testing.T) {
-	const u1, u2 = "0b6f2c1e-4d3a-4f5b-9c2d-1e0f3a4b5c6d", "c3e5a7b9-1d2f-4a6b-8c0d-2e4f6a8b0c1d"
+	const u1, u2 = "019b59e8-2c41-7e82-8a19-3c7b5d0f2a41", "019b59e8-2c42-7109-b4d2-6e9a1f8c3b75"
 	hz := newHarness(t)
-	w := hz.do("POST", "/v0/session", login("alice", "bonne", "123456"), "")
+	w := hz.do("POST", "/api/v0/session", login("alice", "bonne", "123456"), "")
 	var lr loginResponse
 	_ = json.Unmarshal(w.Body.Bytes(), &lr)
 
 	// Sans session : refusé, sur les trois routes.
-	for _, path := range []string{"/v0/automatic", "/v0/enclaves/2/automatic", "/v0/enclaves/2/tunnels/41/automatic"} {
-		if w := hz.do("GET", path, "", ""); w.Code != http.StatusUnauthorized {
-			t.Fatalf("%s sans session : %d", path, w.Code)
-		}
+	for _, path := range []string{"/api/v0/enclaves/automatic", "/api/v0/enclaves/2/automatic", "/api/v0/enclaves/2/tunnels/41/automatic"} {
+		problemOf(t, hz.do("GET", path, "", ""), http.StatusUnauthorized, apiv0.CodeUnauthenticated)
 	}
 	// Aucune source : liste vide, jamais null ; aucune Enclave n'est connue.
-	if w := hz.do("GET", "/v0/automatic", "", lr.Token); w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != `{"parents":[]}` {
+	if w := hz.do("GET", "/api/v0/enclaves/automatic", "", lr.Token); w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != `{"parents":[]}` {
 		t.Fatalf("sans source : %d %s", w.Code, w.Body)
 	}
-	if w := hz.do("GET", "/v0/enclaves/2/automatic", "", lr.Token); w.Code != http.StatusNotFound {
-		t.Fatalf("Enclave sans source : %d", w.Code)
-	}
+	problemOf(t, hz.do("GET", "/api/v0/enclaves/2/automatic", "", lr.Token), http.StatusNotFound, apiv0.CodeNotFound)
 
 	enc := tunnelapply.EnclaveRef{ID: 2, UUID: encU, Name: "edge"}
-	hz.srv.Automatic = fakeAutomatic{
-		{ID: 41, UUID: u1, Kind: "tunnel", Name: "Paris ↔ Lyon", Enclave: enc, Objects: []tunnelapply.Object{
+	var got [][2]naming.Ref
+	hz.srv.Automatic = fakeAutomatic{got: &got, parents: []tunnelapply.Parent{
+		{ID: 41, UUID: u1, Kind: "tunnel", Name: "paris-lyon", Enclave: enc, Objects: []tunnelapply.Object{
 			{Kind: "alias", Name: "tun_paris_lyon", Anchor: "cloison/enclaves/2/tunnels/41", ManagedBy: u1, ManagedByID: 41,
 				ReadOnly: true, Entries: []string{"192.0.2.0/28"}},
 			{Kind: "rule", Name: "pass in quick inet proto esp from <tun_paris_lyon> to 198.51.100.1 keep state",
 				Description: "ESP entrant", Anchor: "cloison/enclaves/2/tunnels/41", ManagedBy: u1, ManagedByID: 41, ReadOnly: true}}},
 		{ID: 43, UUID: u2, Kind: "tunnel", Name: "nomades", Enclave: enc, Any: true, Objects: []tunnelapply.Object{}},
-	}
-	var got automaticResponse
-	w = hz.do("GET", "/v0/automatic", "", lr.Token)
-	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != http.StatusOK || len(got.Parents) != 2 {
+	}}
+	var resp automaticResponse
+	w = hz.do("GET", "/api/v0/enclaves/automatic", "", lr.Token)
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || w.Code != http.StatusOK || len(resp.Parents) != 2 {
 		t.Fatalf("tous : %d %s", w.Code, w.Body)
+	}
+	if len(got) != 1 || !got[0][0].IsZero() || !got[0][1].IsZero() {
+		t.Fatalf("désignations transmises : %+v", got)
 	}
 	for _, want := range []string{`"id":41,"uuid":"` + u1 + `"`, `"enclave":{"id":2,"uuid":"` + encU + `","name":"edge"}`,
 		`"managed_by":"` + u1 + `","managed_by_id":41`, `"read_only":true`, `"any":true`, `"entries":["192.0.2.0/28"]`} {
@@ -344,41 +586,94 @@ func TestAutomatic(t *testing.T) {
 			t.Errorf("champ absent : %s dans %s", want, w.Body)
 		}
 	}
-	// Les deux notations désignent la même ressource, pour l'Enclave comme pour le tunnel.
-	for _, path := range []string{"/v0/enclaves/2/automatic", "/v0/enclaves/" + encU + "/automatic"} {
-		got = automaticResponse{}
-		w = hz.do("GET", path, "", lr.Token)
-		if _ = json.Unmarshal(w.Body.Bytes(), &got); w.Code != http.StatusOK || len(got.Parents) != 2 {
-			t.Errorf("%s : %d %s", path, w.Code, w.Body)
+	// Les trois formes (nom, UUID long ou court, identifiant numérique) désignent
+	// la même ressource, pour l'Enclave comme pour le tunnel.
+	short := func(u string) string { return strings.ReplaceAll(u, "-", "") }
+	enclaves := []string{"2", encU, short(encU), strings.ToUpper(short(encU)), "edge"}
+	for _, e := range enclaves {
+		resp = automaticResponse{}
+		w = hz.do("GET", "/api/v0/enclaves/"+e+"/automatic", "", lr.Token)
+		if _ = json.Unmarshal(w.Body.Bytes(), &resp); w.Code != http.StatusOK || len(resp.Parents) != 2 {
+			t.Errorf("Enclave %s : %d %s", e, w.Code, w.Body)
 		}
-	}
-	for _, path := range []string{"/v0/enclaves/2/tunnels/43/automatic", "/v0/enclaves/2/tunnels/" + u2 + "/automatic",
-		"/v0/enclaves/" + encU + "/tunnels/43/automatic", "/v0/enclaves/" + encU + "/tunnels/" + u2 + "/automatic"} {
-		got = automaticResponse{}
-		w = hz.do("GET", path, "", lr.Token)
-		if _ = json.Unmarshal(w.Body.Bytes(), &got); w.Code != http.StatusOK || len(got.Parents) != 1 || got.Parents[0].UUID != u2 || got.Parents[0].ID != 43 {
-			t.Errorf("%s : %d %s", path, w.Code, w.Body)
-		}
-	}
-	for _, path := range []string{"/v0/enclaves/3/automatic", "/v0/enclaves/" + u1 + "/automatic", "/v0/enclaves/2/tunnels/99/automatic",
-		"/v0/enclaves/2/tunnels/7a1d9e3f-2b4c-4d6e-8f0a-1b2c3d4e5f60/automatic", "/v0/enclaves/3/tunnels/43/automatic"} {
-		if w := hz.do("GET", path, "", lr.Token); w.Code != http.StatusNotFound {
-			t.Errorf("%s : %d", path, w.Code)
-		}
-	}
-	for _, path := range []string{"/v0/enclaves/edge/automatic", "/v0/enclaves/02/automatic", "/v0/enclaves/2/tunnels/x/automatic",
-		"/v0/enclaves/2/tunnels/" + strings.ToUpper(u2) + "/automatic", "/v0/enclaves/2/tunnels/-1/automatic",
-		"/v0/automatic?parent=" + u1, "/v0/enclaves/2/automatic?x=1"} {
-		if w := hz.do("GET", path, "", lr.Token); w.Code != http.StatusBadRequest {
-			t.Errorf("%s : %d", path, w.Code)
-		}
-	}
-	// Lecture seule : aucune autre méthode.
-	for _, path := range []string{"/v0/automatic", "/v0/enclaves/2/automatic", "/v0/enclaves/2/tunnels/43/automatic"} {
-		for _, m := range []string{"POST", "PUT", "PATCH", "DELETE"} {
-			if w := hz.do(m, path, "", lr.Token); w.Code != http.StatusMethodNotAllowed || w.Header().Get("Allow") != "GET" {
-				t.Errorf("%s %s : %d", m, path, w.Code)
+		for _, tun := range []string{"43", u2, short(u2), strings.ToUpper(u2), "nomades"} {
+			resp = automaticResponse{}
+			w = hz.do("GET", "/api/v0/enclaves/"+e+"/tunnels/"+tun+"/automatic", "", lr.Token)
+			if _ = json.Unmarshal(w.Body.Bytes(), &resp); w.Code != http.StatusOK || len(resp.Parents) != 1 ||
+				resp.Parents[0].UUID != u2 || resp.Parents[0].ID != 43 {
+				t.Errorf("%s/%s : %d %s", e, tun, w.Code, w.Body)
 			}
+		}
+	}
+	// Réponse : UUID toujours en forme longue minuscule, quelle que soit la forme reçue.
+	got = nil
+	hz.do("GET", "/api/v0/enclaves/"+strings.ToUpper(short(encU))+"/tunnels/"+short(u2)+"/automatic", "", lr.Token)
+	if len(got) != 1 || got[0][0] != (naming.Ref{Kind: naming.ByUUID, UUID: encU}) || got[0][1] != (naming.Ref{Kind: naming.ByUUID, UUID: u2}) {
+		t.Errorf("désignations transmises : %+v", got)
+	}
+	// Désignation bien formée, objet inconnu : 404.
+	for _, path := range []string{"/api/v0/enclaves/3/automatic", "/api/v0/enclaves/" + u1 + "/automatic", "/api/v0/enclaves/mgmt/automatic",
+		"/api/v0/enclaves/2/tunnels/99/automatic", "/api/v0/enclaves/2/tunnels/7a1d9e3f-2b4c-4d6e-8f0a-1b2c3d4e5f60/automatic",
+		"/api/v0/enclaves/3/tunnels/43/automatic", "/api/v0/enclaves/edge/tunnels/paris/automatic", "/api/v0/enclaves/0/automatic"} {
+		problemOf(t, hz.do("GET", path, "", lr.Token), http.StatusNotFound, apiv0.CodeNotFound)
+	}
+	// Désignation illisible : 400 invalid_reference, avec le paramètre fautif.
+	for path, param := range map[string]string{
+		"/api/v0/enclaves/02/automatic":                              "enclave",
+		"/api/v0/enclaves/Edge/automatic":                            "enclave",
+		"/api/v0/enclaves/65536/automatic":                           "enclave",
+		"/api/v0/enclaves/1edge/automatic":                           "enclave",
+		"/api/v0/enclaves/" + strings.Repeat("x", 32) + "/automatic": "enclave",
+		"/api/v0/enclaves/2/tunnels/-1/automatic":                    "tunnel",
+		"/api/v0/enclaves/2/tunnels/paris%20lyon/automatic":          "tunnel",
+		"/api/v0/enclaves/2/tunnels/paris%2Flyon/automatic":          "tunnel",
+		"/api/v0/enclaves/2/tunnels/" + u2 + "x/automatic":           "tunnel",
+		"/api/v0/enclaves/2/tunnels/%C3%A9t%C3%A9/automatic":         "tunnel",
+		"/api/v0/enclaves/2/tunnels/4294967296/automatic":            "tunnel",
+	} {
+		p := problemOf(t, hz.do("GET", path, "", lr.Token), http.StatusBadRequest, apiv0.CodeInvalidReference)
+		if len(p.Errors) != 1 || p.Errors[0].Parameter != param || p.Errors[0].Detail == "" {
+			t.Errorf("%s : %+v", path, p.Errors)
+		}
+	}
+	// Mot réservé employé comme désignation : 400 reserved_name.
+	for path, param := range map[string]string{
+		"/api/v0/enclaves/automatic/automatic":            "enclave",
+		"/api/v0/enclaves/status/automatic":               "enclave",
+		"/api/v0/enclaves/tunnels/tunnels/43/automatic":   "enclave",
+		"/api/v0/enclaves/2/tunnels/automatic/automatic":  "tunnel",
+		"/api/v0/enclaves/edge/tunnels/clients/automatic": "tunnel",
+	} {
+		p := problemOf(t, hz.do("GET", path, "", lr.Token), http.StatusBadRequest, apiv0.CodeReservedName)
+		if len(p.Errors) != 1 || p.Errors[0].Parameter != param {
+			t.Errorf("%s : %+v", path, p.Errors)
+		}
+	}
+	// Paramètres de requête : aucun n'est admis.
+	for path, params := range map[string]string{"/api/v0/enclaves/automatic?parent=" + u1: "parent",
+		"/api/v0/enclaves/2/automatic?x=1&b=2": "b x", "/api/v0/enclaves/2/tunnels/43/automatic?limit=1": "limit"} {
+		p := problemOf(t, hz.do("GET", path, "", lr.Token), http.StatusBadRequest, apiv0.CodeInvalidParameter)
+		var names []string
+		for _, f := range p.Errors {
+			names = append(names, f.Parameter)
+		}
+		if strings.Join(names, " ") != params {
+			t.Errorf("%s : %+v", path, p.Errors)
+		}
+	}
+	// Lecture seule : aucune autre méthode, 405 avant même la session.
+	for _, path := range []string{"/api/v0/enclaves/automatic", "/api/v0/enclaves/2/automatic", "/api/v0/enclaves/2/tunnels/43/automatic"} {
+		for _, m := range []string{"POST", "PUT", "PATCH", "DELETE"} {
+			for _, tok := range []string{lr.Token, ""} {
+				w := hz.do(m, path, "", tok)
+				problemOf(t, w, http.StatusMethodNotAllowed, apiv0.CodeMethodNotAllowed)
+				if w.Header().Get("Allow") != "GET, HEAD" {
+					t.Errorf("%s %s : Allow %q", m, path, w.Header().Get("Allow"))
+				}
+			}
+		}
+		if w := hz.do("HEAD", path, "", lr.Token); w.Code != http.StatusOK {
+			t.Errorf("HEAD %s : %d", path, w.Code)
 		}
 	}
 }
@@ -390,17 +685,18 @@ func TestNotInitialized(t *testing.T) {
 	ready := false
 	hz.srv.Ready = func() bool { return ready }
 	hz.h = hz.srv.Handler()
-	for _, rq := range [][2]string{{"POST", "/v0/session"}, {"GET", "/v0/status"}, {"GET", "/v0/whoami"},
-		{"GET", "/v0/automatic"}, {"DELETE", "/v0/session"}, {"GET", "/v0/inconnu"}, {"GET", "/v0/"}} {
+	for _, rq := range [][2]string{{"POST", "/api/v0/session"}, {"GET", "/api/v0/status"}, {"GET", "/api/v0/whoami"},
+		{"GET", "/api/v0/enclaves/automatic"}, {"GET", "/api/v0/enclaves/edge/tunnels/43/automatic"},
+		{"DELETE", "/api/v0/session"}, {"PUT", "/api/v0/status"}, {"GET", "/api/v0/inconnu"}, {"GET", "/api/v0/"},
+		{"GET", "/api/v0/enclaves/automatic/automatic"}, {"GET", "/api/"}, {"GET", "/api"}} {
 		body := ""
 		if rq[0] == "POST" {
 			body = login("alice", "bonne", "123456")
 		}
 		w := hz.do(rq[0], rq[1], body, "")
-		var e apiError
-		_ = json.Unmarshal(w.Body.Bytes(), &e)
-		if w.Code != http.StatusServiceUnavailable || e.Error != "not_initialized" || w.Header().Get("Retry-After") == "" {
-			t.Errorf("%s %s : %d %s", rq[0], rq[1], w.Code, w.Body)
+		problemOf(t, w, http.StatusServiceUnavailable, apiv0.CodeNotInitialized)
+		if w.Header().Get("Retry-After") != "30" {
+			t.Errorf("%s %s : Retry-After %q", rq[0], rq[1], w.Header().Get("Retry-After"))
 		}
 		if w.Header().Get("Strict-Transport-Security") == "" || w.Header().Get("Cache-Control") != "no-store" {
 			t.Errorf("%s %s : en-têtes de sécurité absents", rq[0], rq[1])
@@ -423,14 +719,20 @@ func TestNotInitialized(t *testing.T) {
 	r.RemoteAddr = "192.0.2.50:41000"
 	rec := httptest.NewRecorder()
 	bare.Handler().ServeHTTP(rec, r)
-	if rec.Code != http.StatusServiceUnavailable {
-		t.Errorf("GET / sans interface web : %d", rec.Code)
-	}
+	problemOf(t, rec, http.StatusServiceUnavailable, apiv0.CodeNotInitialized)
+	// Corps annoncé au-delà de la limite : 413 avant tout, initialisation comprise
+	// (la validation de sécurité passe avant le reste).
+	r = httptest.NewRequest("POST", "/api/v0/session", strings.NewReader("{}"))
+	r.Header.Set("Content-Type", "application/json")
+	r.ContentLength = MaxObjectBody + 1
+	rec = httptest.NewRecorder()
+	hz.h.ServeHTTP(rec, r)
+	problemOf(t, rec, http.StatusRequestEntityTooLarge, apiv0.CodePayloadTooLarge)
 	if hz.auth.calls != 0 {
 		t.Fatalf("cloison-authd interrogé %d fois avant l'initialisation", hz.auth.calls)
 	}
 	ready = true
-	if w := hz.do("POST", "/v0/session", login("alice", "bonne", "123456"), ""); w.Code != http.StatusCreated {
+	if w := hz.do("POST", "/api/v0/session", login("alice", "bonne", "123456"), ""); w.Code != http.StatusCreated {
 		t.Fatalf("après l'initialisation : %d %s", w.Code, w.Body)
 	}
 }
@@ -439,7 +741,7 @@ func TestNotInitialized(t *testing.T) {
 // SameSite=Strict, à durée bornée ; jeton anti-CSRF pour toute écriture.
 func TestWebSessionCookie(t *testing.T) {
 	hz := newHarness(t)
-	w := hz.doWeb("POST", "/v0/session", webLogin("alice", "bonne", "123456"), nil, "")
+	w := hz.doWeb("POST", "/api/v0/session", webLogin("alice", "bonne", "123456"), nil, "")
 	if w.Code != http.StatusCreated {
 		t.Fatalf("connexion : %d %s", w.Code, w.Body)
 	}
@@ -462,41 +764,41 @@ func TestWebSessionCookie(t *testing.T) {
 	}
 
 	// Lectures : le cookie suffit. whoami rend le jeton anti-CSRF (page rechargée).
-	w = hz.doWeb("GET", "/v0/whoami", "", c, "")
+	w = hz.doWeb("GET", "/api/v0/whoami", "", c, "")
 	var who whoamiResponse
 	_ = json.Unmarshal(w.Body.Bytes(), &who)
 	if w.Code != 200 || who.User != "alice" || who.CSRFToken != lr.CSRFToken {
 		t.Fatalf("whoami : %d %s", w.Code, w.Body)
 	}
-	if w := hz.doWeb("GET", "/v0/status", "", c, ""); w.Code != 200 {
+	if w := hz.doWeb("GET", "/api/v0/status", "", c, ""); w.Code != 200 {
 		t.Fatalf("status : %d %s", w.Code, w.Body)
 	}
 
 	// Écriture sans jeton anti-CSRF, ou avec un faux : refusée, session intacte.
 	for _, csrf := range []string{"", "faux", c.Value, strings.Repeat("A", 43)} {
-		w := hz.doWeb("DELETE", "/v0/session", "", c, csrf)
+		w := hz.doWeb("DELETE", "/api/v0/session", "", c, csrf)
 		if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), `"csrf_failed"`) {
 			t.Fatalf("CSRF %q : %d %s", csrf, w.Code, w.Body)
 		}
 	}
-	if w := hz.doWeb("GET", "/v0/whoami", "", c, ""); w.Code != 200 {
+	if w := hz.doWeb("GET", "/api/v0/whoami", "", c, ""); w.Code != 200 {
 		t.Fatalf("session fermée par une requête sans jeton anti-CSRF : %d", w.Code)
 	}
 
 	// Déconnexion : le cookie est effacé, la session détruite.
-	w = hz.doWeb("DELETE", "/v0/session", "", c, lr.CSRFToken)
+	w = hz.doWeb("DELETE", "/api/v0/session", "", c, lr.CSRFToken)
 	gone := sessionCookie(w)
 	if w.Code != http.StatusNoContent || gone == nil || gone.MaxAge >= 0 || gone.Value != "" {
 		t.Fatalf("déconnexion : %d, cookie %+v", w.Code, gone)
 	}
-	w = hz.doWeb("GET", "/v0/whoami", "", c, "")
+	w = hz.doWeb("GET", "/api/v0/whoami", "", c, "")
 	if gone := sessionCookie(w); w.Code != http.StatusUnauthorized || gone == nil || gone.MaxAge >= 0 {
 		t.Fatalf("cookie accepté après déconnexion, ou non effacé : %d %+v", w.Code, gone)
 	}
 
 	ev := strings.Join(hz.audit.Snapshot(), "\n")
 	for _, want := range []string{"event=session.opened user=alice", "transport=cookie",
-		"event=session.csrf_refused user=alice origin=192.0.2.50 method=DELETE path=/v0/session",
+		"event=session.csrf_refused user=alice origin=192.0.2.50 method=DELETE path=/api/v0/session",
 		"event=session.closed user=alice"} {
 		if !strings.Contains(ev, want) {
 			t.Errorf("audit sans %q :\n%s", want, ev)
@@ -513,23 +815,23 @@ func TestBearerUnchangedByCookie(t *testing.T) {
 	hz := newHarness(t)
 	for _, body := range []string{login("alice", "bonne", "123456"),
 		`{"user":"alice","password":"bonne","code":"123456","transport":"bearer"}`} {
-		w := hz.do("POST", "/v0/session", body, "")
+		w := hz.do("POST", "/api/v0/session", body, "")
 		var lr loginResponse
 		_ = json.Unmarshal(w.Body.Bytes(), &lr)
 		if w.Code != http.StatusCreated || len(lr.Token) != 43 || lr.CSRFToken != "" ||
 			len(w.Header().Values("Set-Cookie")) != 0 {
 			t.Fatalf("connexion Bearer : %d %s %v", w.Code, w.Body, w.Header().Values("Set-Cookie"))
 		}
-		w = hz.do("GET", "/v0/whoami", "", lr.Token)
+		w = hz.do("GET", "/api/v0/whoami", "", lr.Token)
 		if w.Code != 200 || strings.Contains(w.Body.String(), "csrf_token") {
 			t.Fatalf("whoami Bearer : %d %s", w.Code, w.Body)
 		}
 		// Bearer : aucun jeton anti-CSRF exigé, le navigateur ne le joint pas de lui-même.
-		if w := hz.do("DELETE", "/v0/session", "", lr.Token); w.Code != http.StatusNoContent {
+		if w := hz.do("DELETE", "/api/v0/session", "", lr.Token); w.Code != http.StatusNoContent {
 			t.Fatalf("déconnexion Bearer : %d", w.Code)
 		}
 	}
-	if w := hz.do("POST", "/v0/session",
+	if w := hz.do("POST", "/api/v0/session",
 		`{"user":"alice","password":"bonne","code":"123456","transport":"autre"}`, ""); w.Code != http.StatusBadRequest {
 		t.Fatalf("transport inconnu : %d", w.Code)
 	}
@@ -538,9 +840,9 @@ func TestBearerUnchangedByCookie(t *testing.T) {
 	}
 
 	// Authorization présent : le cookie est ignoré, même valide.
-	w := hz.doWeb("POST", "/v0/session", webLogin("alice", "bonne", "123456"), nil, "")
+	w := hz.doWeb("POST", "/api/v0/session", webLogin("alice", "bonne", "123456"), nil, "")
 	c := sessionCookie(w)
-	r := httptest.NewRequest("GET", "/v0/whoami", nil)
+	r := httptest.NewRequest("GET", "/api/v0/whoami", nil)
 	r.AddCookie(&http.Cookie{Name: c.Name, Value: c.Value})
 	r.Header.Set("Authorization", "Bearer "+strings.Repeat("A", 43))
 	rec := httptest.NewRecorder()
@@ -549,7 +851,7 @@ func TestBearerUnchangedByCookie(t *testing.T) {
 		t.Fatalf("cookie pris malgré un en-tête Authorization : %d", rec.Code)
 	}
 	// Seul le cookie de session, par son nom exact, est lu.
-	if w := hz.doWeb("GET", "/v0/whoami", "", &http.Cookie{Name: "session", Value: c.Value}, ""); w.Code != http.StatusUnauthorized {
+	if w := hz.doWeb("GET", "/api/v0/whoami", "", &http.Cookie{Name: "session", Value: c.Value}, ""); w.Code != http.StatusUnauthorized {
 		t.Fatalf("cookie d'un autre nom accepté : %d", w.Code)
 	}
 }
@@ -560,8 +862,8 @@ func TestBearerUnchangedByCookie(t *testing.T) {
 // réel (vrai cloison-authd, compte hors du groupe) est dans test/e2e.
 func TestInitialAccountRefusedOnWeb(t *testing.T) {
 	hz := newHarness(t)
-	ref := hz.doWeb("POST", "/v0/session", webLogin("alice", "mauvaise", "123456"), nil, "")
-	w := hz.doWeb("POST", "/v0/session", webLogin("initial", "bonne", "123456"), nil, "")
+	ref := hz.doWeb("POST", "/api/v0/session", webLogin("alice", "mauvaise", "123456"), nil, "")
+	w := hz.doWeb("POST", "/api/v0/session", webLogin("initial", "bonne", "123456"), nil, "")
 	if w.Code != http.StatusUnauthorized || w.Body.String() != ref.Body.String() {
 		t.Fatalf("compte initial : %d %s", w.Code, w.Body)
 	}
@@ -614,9 +916,31 @@ func TestWebInterfaceHeaders(t *testing.T) {
 	if w := hz.do("POST", "/", `{}`, ""); w.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("POST / : %d", w.Code)
 	}
-	w := hz.do("GET", "/v0/inconnu", "", "")
-	if w.Code != http.StatusNotFound || w.Header().Get("Content-Security-Policy") != "default-src 'none'; frame-ancestors 'none'" ||
-		!strings.Contains(w.Header().Get("Content-Type"), "application/json") {
-		t.Fatalf("/v0/inconnu : %d %v", w.Code, w.Header())
+	w := hz.do("GET", "/api/v0/inconnu", "", "")
+	problemOf(t, w, http.StatusNotFound, apiv0.CodeNotFound)
+	if w.Header().Get("Content-Security-Policy") != "default-src 'none'; frame-ancestors 'none'" {
+		t.Fatalf("/api/v0/inconnu : %v", w.Header())
+	}
+}
+
+// Type RFC 9457 : URI propre à chaque code qui porte une information ;
+// « about:blank » pour les erreurs génériques seulement.
+func TestProblemTypes(t *testing.T) {
+	seen := map[string]bool{}
+	for _, c := range apiv0.Codes() {
+		if seen[c] {
+			t.Errorf("code %s en double", c)
+		}
+		seen[c] = true
+		want := apiv0.ProblemBase + c
+		if c == apiv0.CodeNotFound || c == apiv0.CodeMethodNotAllowed {
+			want = "about:blank"
+		}
+		if got := apiv0.TypeOf(c); got != want {
+			t.Errorf("%s : %s", c, got)
+		}
+	}
+	if apiv0.ProblemBase != "https://cloison-os.fr/api/problemes/" || len(seen) != 16 {
+		t.Errorf("base %s, %d codes", apiv0.ProblemBase, len(seen))
 	}
 }

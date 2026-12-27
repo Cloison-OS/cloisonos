@@ -168,7 +168,7 @@ func TestAccessibilityBasics(t *testing.T) {
 }
 
 // Les chemins de l'API ne sont écrits que dans js/api.js, avec le chemin de base
-// en un seul endroit (il change avec cloisonos#46).
+// /api/v0 en un seul endroit (A32.6, cloisonos#46).
 func TestAPIPathsInOneModule(t *testing.T) {
 	src := sources(t)
 	re := regexp.MustCompile(`/(?:api/)?v0\b|fetch\s*\(`)
@@ -178,9 +178,20 @@ func TestAPIPathsInOneModule(t *testing.T) {
 		}
 	}
 	api := src["/js/api.js"]
-	if strings.Count(api, "/v0") != 2 || !strings.Contains(api, "const BASE = '/v0';") ||
-		strings.Count(api, "fetch(") != 1 {
-		t.Errorf("js/api.js : chemin de base attendu une seule fois (constante BASE et son commentaire), un seul fetch")
+	if strings.Count(api, "/v0") != 1 || !strings.Contains(api, "const BASE = '/api/v0';") ||
+		strings.Count(api, "fetch(") != 1 || strings.Count(api, "fetch(BASE + ") != 1 {
+		t.Errorf("js/api.js : chemin de base attendu une seule fois (constante BASE), un seul fetch")
+	}
+	// Erreurs lues au format RFC 9457 seulement : code stable et explication.
+	for _, want := range []string{`'application/problem+json'`, `body.code`, `body.detail`, `body.title`} {
+		if !strings.Contains(api, want) {
+			t.Errorf("js/api.js : lecture RFC 9457 sans %s", want)
+		}
+	}
+	for _, old := range []string{`body.error`, `body.message`} {
+		if strings.Contains(api, old) {
+			t.Errorf("js/api.js : ancienne forme d'erreur lue (%s)", old)
+		}
 	}
 }
 

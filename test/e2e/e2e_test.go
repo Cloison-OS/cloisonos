@@ -48,6 +48,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Cloison-OS/cloisonos/internal/apiv0"
 	"github.com/Cloison-OS/cloisonos/internal/initstate"
 	"github.com/Cloison-OS/cloisonos/internal/pki"
 	"github.com/Cloison-OS/cloisonos/internal/proxyproto"
@@ -328,6 +329,8 @@ func (e *env) client(origin string, minTLS uint16, maxTLS uint16) *http.Client {
 
 type reply struct {
 	code    int
+	ctype   string
+	header  http.Header
 	body    map[string]any
 	elapsed time.Duration
 }
@@ -339,7 +342,7 @@ func (e *env) call(t *testing.T, c *http.Client, method, path, token string, bod
 		b, _ := json.Marshal(body)
 		rd = bytes.NewReader(b)
 	}
-	req, _ := http.NewRequest(method, "https://cloisonos"+path, rd)
+	req, _ := http.NewRequest(method, "https://cloisonos"+apiv0.Base+path, rd)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -352,7 +355,7 @@ func (e *env) call(t *testing.T, c *http.Client, method, path, token string, bod
 		t.Fatalf("%s %s : %v", method, path, err)
 	}
 	defer resp.Body.Close()
-	r := reply{code: resp.StatusCode, elapsed: time.Since(start)}
+	r := reply{code: resp.StatusCode, ctype: resp.Header.Get("Content-Type"), header: resp.Header, elapsed: time.Since(start)}
 	_ = json.NewDecoder(resp.Body).Decode(&r.body)
 	return r
 }
@@ -372,19 +375,44 @@ func TestEndToEnd(t *testing.T) {
 	}
 
 	t.Run("sans session", func(t *testing.T) {
-		if r := e.call(t, c, "GET", "/v0/status", "", nil); r.code != 401 {
-			t.Fatalf("%d", r.code)
+		if r := e.call(t, c, "GET", "/status", "", nil); r.code != 401 || r.body["code"] != apiv0.CodeUnauthenticated ||
+			r.ctype != apiv0.ProblemType {
+			t.Fatalf("%d %s %v", r.code, r.ctype, r.body)
+		}
+	})
+	t.Run("erreurs RFC 9457", func(t *testing.T) {
+		for _, c2 := range []struct {
+			method, path string
+			body         any
+			code         int
+			kind         string
+		}{
+			{"GET", "/inconnu", nil, 404, apiv0.CodeNotFound},
+			{"PUT", apiv0.PathStatus, nil, 405, apiv0.CodeMethodNotAllowed},
+			{"POST", apiv0.PathAutomatic, nil, 405, apiv0.CodeMethodNotAllowed},
+			{"POST", apiv0.PathSession, map[string]string{"user": strings.Repeat("a", 5000)}, 413, apiv0.CodePayloadTooLarge},
+			{"PUT", "/inconnu", map[string]string{"x": strings.Repeat("a", 64<<10)}, 413, apiv0.CodePayloadTooLarge},
+			{"POST", apiv0.PathSession, map[string]string{"user": "a", "transport": "autre"}, 400, apiv0.CodeInvalidField},
+		} {
+			r := e.call(t, c, c2.method, c2.path, "", c2.body)
+			if r.code != c2.code || r.body["code"] != c2.kind || r.ctype != apiv0.ProblemType ||
+				r.body["status"] != float64(c2.code) || r.body["type"] != apiv0.TypeOf(c2.kind) {
+				t.Errorf("%s %s : %d %s %v", c2.method, c2.path, r.code, r.ctype, r.body)
+			}
+			if c2.code == 405 && r.header.Get("Allow") == "" {
+				t.Errorf("%s %s : sans Allow", c2.method, c2.path)
+			}
 		}
 	})
 	t.Run("TLS 1.2 refusé", func(t *testing.T) {
-		_, err := e.client("10.20.30.40", tls.VersionTLS12, tls.VersionTLS12).Get("https://cloisonos/v0/status")
+		_, err := e.client("10.20.30.40", tls.VersionTLS12, tls.VersionTLS12).Get("https://cloisonos" + apiv0.Base + apiv0.PathStatus)
 		if err == nil {
 			t.Fatal("poignée de main TLS 1.2 acceptée")
 		}
 	})
 	t.Run("origine hors des plages d'administration", func(t *testing.T) {
 		for _, o := range []string{"198.51.100.9", "2001:db8::9"} {
-			if _, err := e.client(o, tls.VersionTLS13, 0).Get("https://cloisonos/v0/status"); err == nil {
+			if _, err := e.client(o, tls.VersionTLS13, 0).Get("https://cloisonos" + apiv0.Base + apiv0.PathStatus); err == nil {
 				t.Fatalf("%s : connexion acceptée", o)
 			}
 		}
@@ -405,9 +433,9 @@ func TestEndToEnd(t *testing.T) {
 	var token string
 	code := totpCode(e.secret[alice], time.Now())
 	t.Run("membre, TOTP", func(t *testing.T) {
-		r := e.call(t, c, "POST", "/v0/session", "", login(alice, e.pass[alice], code))
+		r := e.call(t, c, "POST", "/session", "", login(alice, e.pass[alice], code))
 		if r.code != 201 || r.body["second_factor"] != "totp" {
-			t.Fatalf("%d %v", r.code, r.body["error"])
+			t.Fatalf("%d %v", r.code, r.body["code"])
 		}
 		if r.elapsed < 1500*time.Millisecond {
 			t.Fatalf("réponse en %v, sous le plancher", r.elapsed)
@@ -415,11 +443,11 @@ func TestEndToEnd(t *testing.T) {
 		token, _ = r.body["token"].(string)
 	})
 	t.Run("whoami et status", func(t *testing.T) {
-		r := e.call(t, c, "GET", "/v0/whoami", token, nil)
+		r := e.call(t, c, "GET", "/whoami", token, nil)
 		if r.code != 200 || r.body["user"] != alice {
 			t.Fatalf("whoami %d %v", r.code, r.body)
 		}
-		r = e.call(t, c, "GET", "/v0/status", token, nil)
+		r = e.call(t, c, "GET", "/status", token, nil)
 		if r.code != 200 || r.body["time_sync"] == nil || r.body["dns"] == nil {
 			t.Fatalf("status %d %v", r.code, r.body)
 		}
@@ -427,7 +455,7 @@ func TestEndToEnd(t *testing.T) {
 
 	refused := func(t *testing.T, r reply) {
 		t.Helper()
-		if r.code != 401 || r.body["error"] != "authentication_failed" {
+		if r.code != 401 || r.body["code"] != apiv0.CodeAuthenticationFailed || r.ctype != apiv0.ProblemType {
 			t.Fatalf("%d %v", r.code, r.body)
 		}
 		if r.elapsed < 1500*time.Millisecond {
@@ -435,45 +463,45 @@ func TestEndToEnd(t *testing.T) {
 		}
 	}
 	t.Run("TOTP rejoué", func(t *testing.T) {
-		refused(t, e.call(t, c, "POST", "/v0/session", "", login(alice, e.pass[alice], code)))
+		refused(t, e.call(t, c, "POST", "/session", "", login(alice, e.pass[alice], code)))
 	})
 	t.Run("phrase fausse", func(t *testing.T) {
-		refused(t, e.call(t, c, "POST", "/v0/session", "", login(alice, "fausse", totpCode(e.secret[alice], time.Now().Add(30*time.Second)))))
+		refused(t, e.call(t, c, "POST", "/session", "", login(alice, "fausse", totpCode(e.secret[alice], time.Now().Add(30*time.Second)))))
 	})
 	t.Run("code de secours", func(t *testing.T) {
-		r := e.call(t, c, "POST", "/v0/session", "", login(alice, e.pass[alice], e.recovery[alice][0]))
+		r := e.call(t, c, "POST", "/session", "", login(alice, e.pass[alice], e.recovery[alice][0]))
 		if r.code != 201 || r.body["second_factor"] != "recovery" || r.body["recovery_codes_left"] != float64(9) {
 			t.Fatalf("%d %v", r.code, r.body)
 		}
-		refused(t, e.call(t, c, "POST", "/v0/session", "", login(alice, e.pass[alice], e.recovery[alice][0])))
+		refused(t, e.call(t, c, "POST", "/session", "", login(alice, e.pass[alice], e.recovery[alice][0])))
 	})
 	t.Run("hors du groupe", func(t *testing.T) {
 		before := run(t, "", filepath.Join(e.helpers, "pam_cloison_totp/cloison-totp"), "status", bob)
-		refused(t, e.call(t, c, "POST", "/v0/session", "", login(bob, e.pass[bob], totpCode(e.secret[bob], time.Now()))))
+		refused(t, e.call(t, c, "POST", "/session", "", login(bob, e.pass[bob], totpCode(e.secret[bob], time.Now()))))
 		if after := run(t, "", filepath.Join(e.helpers, "pam_cloison_totp/cloison-totp"), "status", bob); after != before {
 			t.Fatal("second facteur du compte hors groupe modifié")
 		}
 	})
 	t.Run("compte inconnu", func(t *testing.T) {
-		refused(t, e.call(t, c, "POST", "/v0/session", "", login("zte2einconnu", "x", "123456")))
+		refused(t, e.call(t, c, "POST", "/session", "", login("zte2einconnu", "x", "123456")))
 	})
 	t.Run("déconnexion", func(t *testing.T) {
-		if r := e.call(t, c, "DELETE", "/v0/session", token, nil); r.code != 204 {
+		if r := e.call(t, c, "DELETE", "/session", token, nil); r.code != 204 {
 			t.Fatalf("%d", r.code)
 		}
-		if r := e.call(t, c, "GET", "/v0/whoami", token, nil); r.code != 401 {
+		if r := e.call(t, c, "GET", "/whoami", token, nil); r.code != 401 {
 			t.Fatalf("jeton accepté après déconnexion : %d", r.code)
 		}
 	})
 	t.Run("limitation par origine", func(t *testing.T) {
 		other := e.client("172.16.5.6", tls.VersionTLS13, 0)
 		for i := 0; i < 10; i++ {
-			e.call(t, other, "POST", "/v0/session", "", login("zte2epersonne", "x", "000000"))
+			e.call(t, other, "POST", "/session", "", login("zte2epersonne", "x", "000000"))
 		}
-		if r := e.call(t, other, "POST", "/v0/session", "", login(alice, e.pass[alice], e.recovery[alice][1])); r.code != 429 {
+		if r := e.call(t, other, "POST", "/session", "", login(alice, e.pass[alice], e.recovery[alice][1])); r.code != 429 {
 			t.Fatalf("11e essai de la même origine : %d", r.code)
 		}
-		if r := e.call(t, c, "POST", "/v0/session", "", login(alice, e.pass[alice], e.recovery[alice][1])); r.code != 201 {
+		if r := e.call(t, c, "POST", "/session", "", login(alice, e.pass[alice], e.recovery[alice][1])); r.code != 201 {
 			t.Fatalf("autre origine bloquée : %d", r.code)
 		}
 	})

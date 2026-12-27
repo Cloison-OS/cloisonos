@@ -59,6 +59,10 @@ type Server struct {
 	Floor time.Duration
 	// Web : fichiers statiques de l'interface web (cloisonos#22) ; nil si absent.
 	Web http.Handler
+	// Ready dit si l'appliance est initialisée (compte initial créé sur la console,
+	// B29) ; tant qu'elle ne l'est pas, toute requête reçoit 503 not_initialized,
+	// sans atteindre aucune route ni cloison-authd. nil : toujours prête (tests).
+	Ready func() bool
 
 	sleep func(context.Context, time.Duration)
 }
@@ -99,7 +103,21 @@ func (s *Server) Handler() http.Handler {
 	if s.Web != nil {
 		mux.Handle("GET /", webHeaders(s.Web))
 	}
-	return apiHeaders(mux)
+	return apiHeaders(s.initialized(mux))
+}
+
+// initialized ferme l'API tant que l'appliance n'est pas initialisée (B29,
+// cloisonos#17) : même réponse pour toute route, avant tout traitement.
+func (s *Server) initialized(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.Ready != nil && !s.Ready() {
+			w.Header().Set("Retry-After", "30")
+			writeError(w, http.StatusServiceUnavailable, "not_initialized",
+				"Appliance non initialisée : le compte initial se crée sur la console.")
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
 }
 
 // apiHeaders : en-têtes communs ; CSP fermée pour l'API (aucun contenu actif).

@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package main
+
+import (
+	"errors"
+	"os"
+	"regexp"
+	"syscall"
+	"unsafe"
+)
+
+var ttyName = regexp.MustCompile(`^tty[a-z0-9.]{1,16}$`)
+
+func ioctl(fd int, req uintptr, arg unsafe.Pointer) error {
+	if _, _, e := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), req, uintptr(arg)); e != 0 {
+		return e
+	}
+	return nil
+}
+
+// attachTTY fait de la console le terminal de contrôle du processus, comme
+// login_tty(3) dans getty : nouvelle session, TIOCSCTTY, puis la console en entrée
+// et sorties standard (cloison-totp en hérite). Mode canonique avec écho, fins de
+// ligne CR/LF, et CLOCAL : une console série sans signal de porteuse (« 3wire »)
+// ne bloque ni l'ouverture ni la lecture. La vitesse posée par le démarrage est
+// gardée.
+func attachTTY(name string) (*os.File, error) {
+	if !ttyName.MatchString(name) {
+		return nil, errors.New("nom de console refusé")
+	}
+	_, _ = syscall.Setsid() // déjà chef de session si init l'a fait
+	fd, err := syscall.Open("/dev/"+name, syscall.O_RDWR|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	if err := ioctl(fd, syscall.TIOCSCTTY, nil); err != nil {
+		syscall.Close(fd)
+		return nil, err
+	}
+	var t syscall.Termios
+	if err := ioctl(fd, syscall.TIOCGETA, unsafe.Pointer(&t)); err != nil {
+		syscall.Close(fd)
+		return nil, err
+	}
+	t.Cflag |= syscall.CLOCAL | syscall.CREAD
+	t.Iflag = syscall.BRKINT | syscall.ICRNL | syscall.IXON | syscall.IMAXBEL
+	t.Oflag = syscall.OPOST | syscall.ONLCR
+	t.Lflag = syscall.ICANON | syscall.ISIG | syscall.IEXTEN | syscall.ECHO | syscall.ECHOE |
+		syscall.ECHOK | syscall.ECHOKE | syscall.ECHOCTL
+	if err := ioctl(fd, syscall.TIOCSETA, unsafe.Pointer(&t)); err != nil {
+		syscall.Close(fd)
+		return nil, err
+	}
+	if err := syscall.SetNonblock(fd, false); err != nil {
+		syscall.Close(fd)
+		return nil, err
+	}
+	for _, std := range []int{0, 1, 2} {
+		if err := syscall.Dup2(fd, std); err != nil {
+			return nil, err
+		}
+	}
+	if fd > 2 {
+		syscall.Close(fd)
+	}
+	return os.Stdin, nil
+}

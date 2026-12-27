@@ -48,6 +48,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Cloison-OS/cloisonos/internal/initstate"
 	"github.com/Cloison-OS/cloisonos/internal/pki"
 	"github.com/Cloison-OS/cloisonos/internal/proxyproto"
 )
@@ -240,8 +241,15 @@ func setup(t *testing.T) *env {
 	if err := os.WriteFile(flavorFile, []byte("Flex\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// Appliance initialisée (compte initial créé sur la console, B29) : sans ce
+	// marqueur, l'API répond 503 not_initialized à toute requête.
+	marker := filepath.Join(e.dir, "initialized")
+	if err := initstate.Write(marker, initstate.Marker{Version: initstate.Version, Account: "zte2einit",
+		InitializedAt: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
 	apid := exec.Command(e.apid, "-socket", filepath.Join(runDir, "api.sock"), "-socket-group", relayer, "-authd", authdSock,
-		"-data", apiDir, "-flavor", flavorFile,
+		"-data", apiDir, "-flavor", flavorFile, "-initialized", marker,
 		"-hosts", "localhost", "-os-release", "/var/run/os-release")
 	apid.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid),
 		Groups: []uint32{uint32(gid), uint32(relayGid)}}}

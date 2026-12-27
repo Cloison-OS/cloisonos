@@ -89,3 +89,8 @@ func (s *Source) Get(ctx context.Context) Status {
 	}
 	return st
 }
+
+// KernelSync dit si le noyau tient l'horloge pour synchronisée (ntp_gettime(2),
+// sans privilège) ; known est faux si l'état est inconnu (hors FreeBSD). La
+// console l'affiche à côté de l'heure (ADR-0029 § 3).
+func KernelSync() (synced, known bool) { return kernelSync() }

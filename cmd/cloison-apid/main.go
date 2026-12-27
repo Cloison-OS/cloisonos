@@ -30,6 +30,7 @@ import (
 	"github.com/Cloison-OS/cloisonos/internal/audit"
 	"github.com/Cloison-OS/cloisonos/internal/authd"
 	"github.com/Cloison-OS/cloisonos/internal/flavor"
+	"github.com/Cloison-OS/cloisonos/internal/initstate"
 	"github.com/Cloison-OS/cloisonos/internal/listener"
 	"github.com/Cloison-OS/cloisonos/internal/ratelimit"
 	"github.com/Cloison-OS/cloisonos/internal/session"
@@ -60,6 +61,7 @@ func main() {
 		dnsServer  = flag.String("dns-server", "127.0.0.1:53", "résolveur local sondé par status")
 		dnsProbe   = flag.String("dns-probe", "fdn.fr", "nom résolu par la sonde DNS")
 		webDir     = flag.String("web", "", "répertoire de l'interface web (vide : aucune)")
+		initMarker = flag.String("initialized", initstate.DefaultMarker, "marqueur de l'appliance initialisée (compte initial créé sur la console) ; API fermée sans lui")
 		showVer    = flag.Bool("version", false, "affiche la version")
 	)
 	flag.Parse()
@@ -148,6 +150,18 @@ func main() {
 	}
 	ln.Rejected = func(err error) { aud.Event("connection.rejected", "reason", err.Error()) }
 
+	// Appliance non initialisée (B29) : l'API répond 503 not_initialized à toute
+	// requête jusqu'à ce que le compte initial soit créé sur la console.
+	gate := &initstate.Gate{Path: *initMarker, Opened: func(m initstate.Marker) {
+		aud.Event("api.opened", "reason", "initialized", "account", m.Account)
+		log.Printf("appliance initialisée (compte initial %s) : API ouverte", m.Account)
+	}}
+	if !gate.Open() {
+		_, reason := initstate.Read(*initMarker)
+		aud.Event("api.closed", "reason", "not_initialized", "marker", reason)
+		log.Printf("appliance non initialisée (marqueur %s : %s) : API fermée jusqu'à la création du compte initial sur la console", *initMarker, reason)
+	}
+
 	srv := &api.Server{
 		Auth:      &authd.Client{Socket: *authdSock, Timeout: 10 * time.Second},
 		Sessions:  store,
@@ -156,6 +170,7 @@ func main() {
 		Status:    &status.Source{OSRelease: *osRelease, Flavor: string(fl), DNSServer: *dnsServer, DNSProbe: *dnsProbe},
 		Audit:     aud,
 		Floor:     *floor,
+		Ready:     gate.Open,
 	}
 	if *webDir != "" {
 		root, err := os.OpenRoot(*webDir)
@@ -186,6 +201,18 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
+	// Ouverture journalisée dès la pose du marqueur, sans attendre une requête.
+	go func() {
+		t := time.NewTicker(5 * time.Second)
+		defer t.Stop()
+		for !gate.Open() {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+			}
+		}
+	}()
 	go func() {
 		t := time.NewTicker(time.Minute)
 		defer t.Stop()

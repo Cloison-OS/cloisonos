@@ -205,6 +205,7 @@ type Client struct {
 	// verified : au moins une connexion a passé la vérification standard
 	// (chaîne jusqu'à root et nom) et reçu une réponse.
 	verified bool
+	leaf     *x509.Certificate // certificat de l'API de la dernière connexion vérifiée
 }
 
 // New prépare un client pour addr (« hôte » ou « hôte:port », 443 par défaut).
@@ -248,6 +249,10 @@ func (c *Client) Verified() bool { return c.verified }
 
 // Root renvoie la racine de confiance (nil tant qu'elle n'est pas obtenue).
 func (c *Client) Root() *x509.Certificate { return c.root }
+
+// Leaf renvoie le certificat de l'API vu sur la dernière connexion vérifiée (nil
+// avant) : la CLI en tire le nom de l'appliance.
+func (c *Client) Leaf() *x509.Certificate { return c.leaf }
 
 // profile : profil TLS de l'ADR-0009, indépendant de l'ancre.
 func profile() *tls.Config {
@@ -364,6 +369,9 @@ func (c *Client) do(ctx context.Context, method, path, token string, in any, wan
 		return nil, err
 	}
 	c.verified = true
+	if resp.TLS != nil && len(resp.TLS.PeerCertificates) > 0 {
+		c.leaf = resp.TLS.PeerCertificates[0]
+	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, MaxBody+1))
 	if err != nil {

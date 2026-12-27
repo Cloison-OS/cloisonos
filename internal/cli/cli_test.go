@@ -87,7 +87,10 @@ type bench struct {
 	audit     *audit.Memory
 	now       func() time.Time // horloge du poste (nil : time.Now)
 	dir       string           // répertoire des sessions du poste
+	profile   string           // profil créé au premier login (nom du certificat)
 	tty       bool             // l'entrée est un terminal
+	bare      bool             // ni adresse ni ancre passées : profil seul
+	vars      map[string]string
 }
 
 func newBench(t *testing.T, ttl time.Duration) *bench {
@@ -120,7 +123,7 @@ func newBench(t *testing.T, ttl time.Duration) *bench {
 		t.Fatal(err)
 	}
 	b := &bench{pin: fp, rootFile: filepath.Join(dir, "root.crt"), auth: &fakeAuth{}, store: store, audit: &audit.Memory{},
-		dir: filepath.Join(t.TempDir(), "cloison"), tty: true}
+		dir: filepath.Join(t.TempDir(), "cloison"), profile: "localhost", tty: true}
 	srv := &api.Server{
 		Auth: b.auth, Sessions: store,
 		PerOrigin: ratelimit.New(3, 5*time.Minute), PerUser: ratelimit.New(10, 5*time.Minute),
@@ -162,7 +165,8 @@ type result struct {
 // env prépare un lancement de la CLI ; b.tty simule un terminal en entrée.
 func (b *bench) env(stdin io.Reader, out, errOut io.Writer, args ...string) Env {
 	e := Env{Args: append(b.trust(), args...),
-		Stdin: stdin, Stdout: out, Stderr: errOut, Version: "test", Now: b.now, TokenDir: b.dir}
+		Stdin: stdin, Stdout: out, Stderr: errOut, Version: "test", Now: b.now, TokenDir: b.dir,
+		Getenv: func(k string) string { return b.vars[k] }}
 	if b.tty {
 		e.NoEcho = func() (func(), error) { return func() {}, nil }
 	}
@@ -171,6 +175,9 @@ func (b *bench) env(stdin io.Reader, out, errOut io.Writer, args ...string) Env 
 
 // trust : adresse et ancre de confiance passées à la CLI.
 func (b *bench) trust() []string {
+	if b.bare {
+		return nil
+	}
 	args := []string{"-api", b.addr}
 	switch {
 	case b.ca != "":
@@ -198,7 +205,8 @@ func (b *bench) login(t *testing.T) {
 	}
 }
 
-// file renvoie le fichier de session du poste pour l'appliance du banc.
+// file renvoie le fichier de session du poste pour l'appliance du banc, dans le
+// répertoire de son profil.
 func (b *bench) file(t *testing.T) string {
 	t.Helper()
 	fp, err := apiclient.ParseFingerprint(b.pin)
@@ -209,7 +217,7 @@ func (b *bench) file(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return tokenstore.Store{Dir: b.dir}.Path(sessionKey(c))
+	return tokenstore.Store{Dir: b.dir}.Profile(b.profile).Path(sessionKey(c))
 }
 
 func exists(path string) bool {
@@ -684,7 +692,7 @@ func TestRootStored(t *testing.T) {
 	if n := b.conns.Load() - before; n != 2 {
 		t.Fatalf("premier contact : %d connexions, 2 attendues", n)
 	}
-	files, _ := filepath.Glob(filepath.Join(b.dir, "root-*.pem"))
+	files, _ := filepath.Glob(filepath.Join(b.dir, "profiles", "*", "root-*.pem"))
 	if len(files) != 1 {
 		t.Fatalf("%d racines enregistrées", len(files))
 	}
@@ -722,7 +730,7 @@ func TestRootStored(t *testing.T) {
 func TestRootStoredMismatch(t *testing.T) {
 	b := newBench(t, session.DefaultTTL)
 	b.login(t)
-	files, _ := filepath.Glob(filepath.Join(b.dir, "root-*.pem"))
+	files, _ := filepath.Glob(filepath.Join(b.dir, "profiles", "*", "root-*.pem"))
 	kept, _ := os.ReadFile(files[0])
 	other := newBench(t, session.DefaultTTL) // autre autorité
 	calls, conns := b.auth.calls.Load(), b.conns.Load()
@@ -747,19 +755,45 @@ func TestRootStoredServerChanged(t *testing.T) {
 	b := newBench(t, session.DefaultTTL)
 	other := newBench(t, session.DefaultTTL)
 	b.login(t)
-	files, _ := filepath.Glob(filepath.Join(b.dir, "root-*.pem"))
+	files, _ := filepath.Glob(filepath.Join(b.dir, "profiles", "*", "root-*.pem"))
 	pemOther, _ := os.ReadFile(other.rootFile)
 	if err := os.WriteFile(files[0], pemOther, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	b.noPin = true
-	calls := b.auth.calls.Load()
+	calls, conns := b.auth.calls.Load(), b.conns.Load()
+	// Racine enregistrée qui n'a plus l'empreinte du profil : refus avant toute connexion.
 	r := b.run(goodPass+"\n"+goodCode+"\n", "-user", "alice", "login")
+	if r.code != ExitFailure || !strings.Contains(r.errOut, "n'a pas l'empreinte du profil") || b.conns.Load() != conns {
+		t.Fatalf("code %d\n%s", r.code, r.errOut)
+	}
+	// Profil et racine de l'autre autorité, l'API présente toujours la sienne.
+	b.editProfile(t, func(p *tokenstore.Profile) { p.Fingerprint = other.pin })
+	r = b.run(goodPass+"\n"+goodCode+"\n", "-user", "alice", "login")
 	if r.code != ExitFailure || !strings.Contains(r.errOut, "certificat de l'API refusé") || !strings.Contains(r.errOut, "forget-root") {
 		t.Fatalf("code %d\n%s", r.code, r.errOut)
 	}
 	if b.auth.calls.Load() != calls {
 		t.Fatal("identifiants envoyés à une API d'une autre autorité")
+	}
+}
+
+// editProfile modifie le profil du banc dans le fichier de profils.
+func (b *bench) editProfile(t *testing.T, fn func(*tokenstore.Profile)) {
+	t.Helper()
+	s := tokenstore.Store{Dir: b.dir}
+	pf, err := s.LoadProfiles()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, ok := pf.Profiles[b.profile]
+	if !ok {
+		t.Fatalf("profil %s absent", b.profile)
+	}
+	fn(&p)
+	pf.Profiles[b.profile] = p
+	if err := s.SaveProfiles(pf); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -778,7 +812,7 @@ func TestForgetRoot(t *testing.T) {
 	if r.code != ExitOK || !strings.Contains(r.errOut, "Racine oubliée pour https://"+b.addr) || !strings.Contains(r.errOut, b.pin) {
 		t.Fatalf("code %d\n%s", r.code, r.errOut)
 	}
-	if files, _ := filepath.Glob(filepath.Join(b.dir, "*")); len(files) != 0 || b.auth.calls.Load() != 1 {
+	if files, _ := filepath.Glob(filepath.Join(b.dir, "profiles", "*", "*")); len(files) != 0 || b.auth.calls.Load() != 1 {
 		t.Fatalf("restent %v", files)
 	}
 	if r := b.run("", "whoami"); r.code != ExitUsage || !strings.Contains(r.errOut, "aucune racine enregistrée pour cette API") {
@@ -790,7 +824,7 @@ func TestForgetRoot(t *testing.T) {
 func TestRootStoredUnsafe(t *testing.T) {
 	b := newBench(t, session.DefaultTTL)
 	b.login(t)
-	files, _ := filepath.Glob(filepath.Join(b.dir, "root-*.pem"))
+	files, _ := filepath.Glob(filepath.Join(b.dir, "profiles", "*", "root-*.pem"))
 	b.noPin = true
 	conns := b.conns.Load()
 	_ = os.Chmod(files[0], 0o644)

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 // Package cli porte la CLI cloison minimale (squelette v0, cloisonos#21) :
-// login, whoami, status, logout. Lecture seule, aucune commande de configuration.
+// login, whoami, status, logout, forget-root, profile. Lecture seule, aucune commande de configuration.
 //
 // Session (ADR-0018, révision du 2026-12-24) : « cloison login » ouvre la session
 // et range son jeton dans un fichier propre à l'utilisateur (paquet tokenstore) ;
@@ -9,6 +9,11 @@
 // s'il manque, a expiré ou est refusé ; « logout » révoque le jeton côté API puis
 // supprime le fichier. Chaque commande rend la main, comme le font les outils
 // équivalents : pas d'invite gardée.
+//
+// Profils (ADR-0018, révision du 2026-12-27, cloisonos#64) : le premier login
+// réussi crée le profil de l'appliance (adresse, nom vérifié, empreinte, compte
+// par défaut ; aucun secret), devenu le profil courant ; les commandes suivantes
+// n'ont plus besoin d'options. Voir profile.go.
 //
 // Confiance (ADR-0026, révision du 2026-12-25, point 7) : l'empreinte SHA-256 de
 // la racine de l'appliance, lue à la console (-fingerprint), ou la racine
@@ -77,17 +82,31 @@ Commandes :
   logout    révoque la session et supprime son jeton
   forget-root
             oublie la racine enregistrée pour cette API (et sa session locale)
+  profile   profils d'appliance : add, set, list, show, use, rm (« cloison profile -h »)
   version   version de la CLI
 
+Premier contact, puis commandes sans option :
+
+  cloison -api 10.0.3.15 -fingerprint AA:BB:… login
+  cloison status
+
+Le premier login réussi crée le profil de l'appliance, nommé d'après le nom que
+porte son certificat, et en fait le profil courant : adresse, nom vérifié,
+empreinte de la racine et compte par défaut y sont gardés, sans aucun secret.
+Chaque réglage se prend, dans l'ordre : options, variables d'environnement,
+profil choisi (-profile ou CLOISON_PROFILE), profil courant. Une adresse donnée
+(-api) désigne le profil qui la porte.
+
 Le jeton de session (15 min par défaut) est gardé dans un fichier propre à
-l'utilisateur, en 0600 ; ni phrase de passe ni code n'y sont écrits.
+l'utilisateur, en 0600, dans le répertoire du profil ; ni phrase de passe ni
+code n'y sont écrits.
 
 Confiance : au premier contact, l'empreinte SHA-256 de la racine de
 l'appliance, affichée à sa console (-fingerprint), ou la racine elle-même
 (-ca root.crt). Le certificat de l'API est vérifié jusqu'à cette racine, nom
-d'hôte compris ; la racine est alors enregistrée pour cette adresse et ce nom,
-et sert seule aux commandes suivantes. Une autre racine est refusée : pour la
-remplacer, « cloison forget-root », puis -fingerprint ou -ca.
+d'hôte compris ; la racine est alors enregistrée dans le profil, et sert seule
+aux commandes suivantes. Une autre racine est refusée : pour la remplacer,
+« cloison forget-root », puis -fingerprint ou -ca.
 
 Options :
 `
@@ -102,13 +121,21 @@ type lineResult struct {
 type app struct {
 	Env
 	client  *apiclient.Client
-	store   tokenstore.Store
+	base    tokenstore.Store // répertoire des sessions : fichier de profils, rangement par adresse d'avant les profils
+	store   tokenstore.Store // rangement de la session et de la racine : celui du profil en vigueur, sinon base
+	ep      apiclient.Endpoint
 	key     [sha256.Size]byte // racine, adresse et nom de l'API : une session par API
 	rootKey [sha256.Size]byte // adresse et nom de l'API : sa racine enregistrée
 	user    string
 	json    bool
 	stdin   bool
 	timeout time.Duration
+
+	name            string             // profil en vigueur ; vide : aucun (premier contact)
+	prof            tokenstore.Profile // son contenu
+	recorded        *[sha256.Size]byte // empreinte du profil, s'il en a une
+	userFromProfile bool               // compte par défaut du profil
+	notes           []string           // messages de fin : profil créé, racine et session reprises
 
 	req chan struct{}
 	res chan lineResult
@@ -128,12 +155,13 @@ func Run(e Env) int {
 	fs.SetOutput(e.Stderr)
 	fs.Usage = func() { fmt.Fprint(e.Stderr, usage); fs.PrintDefaults() }
 	var (
-		api     = fs.String("api", e.Getenv("CLOISON_API"), "adresse de l'API, « hôte » ou « hôte:port » (ou CLOISON_API)")
+		prof    = fs.String("profile", e.Getenv("CLOISON_PROFILE"), "profil d'appliance (ou CLOISON_PROFILE ; à défaut, le profil courant)")
+		api     = fs.String("api", e.Getenv("CLOISON_API"), "adresse de l'API, « hôte » ou « hôte:port » (ou CLOISON_API ; à défaut, celle du profil)")
 		pin     = fs.String("fingerprint", e.Getenv("CLOISON_FINGERPRINT"), "empreinte SHA-256 de la racine de l'appliance, lue sur la console (ou CLOISON_FINGERPRINT)")
 		caFile  = fs.String("ca", e.Getenv("CLOISON_CA"), "racine de l'appliance en PEM (root.crt, profil), au lieu de -fingerprint ou avec lui (ou CLOISON_CA)")
 		server  = fs.String("server-name", e.Getenv("CLOISON_SERVER_NAME"), "nom vérifié dans le certificat de l'API, si -api n'en est pas un (ou CLOISON_SERVER_NAME)")
-		user    = fs.String("user", e.Getenv("CLOISON_USER"), "compte local (ou CLOISON_USER ; demandé sinon)")
-		asJSON  = fs.Bool("json", false, "réponses de whoami et status en JSON")
+		user    = fs.String("user", e.Getenv("CLOISON_USER"), "compte local (ou CLOISON_USER ; à défaut, le compte du profil ; demandé sinon)")
+		asJSON  = fs.Bool("json", false, "réponses de whoami, status, profile list et profile show en JSON")
 		timeout = fs.Duration("timeout", 30*time.Second, "délai d'une requête")
 	)
 	if stdinCompiled {
@@ -146,7 +174,7 @@ func Run(e Env) int {
 		return ExitUsage
 	}
 	a.json, a.timeout, a.user = *asJSON, *timeout, *user
-	if fs.NArg() != 1 {
+	if fs.NArg() == 0 || (fs.Arg(0) != "profile" && fs.NArg() != 1) {
 		fs.Usage()
 		return ExitUsage
 	}
@@ -158,27 +186,86 @@ func Run(e Env) int {
 	case "help":
 		fs.Usage()
 		return ExitOK
-	case "login", "whoami", "status", "logout", "forget-root":
+	case "login", "whoami", "status", "logout", "forget-root", "profile":
 	default:
 		fmt.Fprintf(e.Stderr, "cloison : commande inconnue : %s\n\n", clean(cmd))
 		fs.Usage()
-		return ExitUsage
-	}
-
-	if *api == "" {
-		fmt.Fprintln(e.Stderr, "cloison : -api est obligatoire (ou CLOISON_API).")
 		return ExitUsage
 	}
 	if *timeout <= 0 || *timeout > 5*time.Minute {
 		fmt.Fprintln(e.Stderr, "cloison : -timeout hors de ]0, 5 min]")
 		return ExitUsage
 	}
-	ep, err := apiclient.ParseEndpoint(*api, *server)
+	var err error
+	a.base.Dir = e.TokenDir
+	if a.base.Dir == "" {
+		if a.base.Dir, err = tokenstore.DefaultDir(); err != nil {
+			fmt.Fprintln(e.Stderr, "cloison : répertoire des sessions introuvable :", err)
+			return ExitFailure
+		}
+	}
+	if cmd == "profile" {
+		// Seules les options données avant « profile » valent pour add et set ;
+		// les variables d'environnement n'y entrent pas.
+		explicit := map[string]string{}
+		fs.Visit(func(f *flag.Flag) { explicit[f.Name] = f.Value.String() })
+		return a.cmdProfile(fs.Args()[1:], explicit)
+	}
+
+	// Profil en vigueur, puis chaque réglage : options > variables d'environnement >
+	// profil choisi (-profile, CLOISON_PROFILE) > profil courant.
+	pf, err := a.base.LoadProfiles()
 	if err != nil {
+		return a.fail(err)
+	}
+	if a.name, err = pickProfile(pf, *prof, *api, *server); err != nil {
+		fmt.Fprintln(e.Stderr, "cloison :", clean(err.Error()))
+		return ExitUsage
+	}
+	addr, name := *api, *server
+	if a.name != "" {
+		a.prof = pf.Profiles[a.name]
+		if addr == "" {
+			addr = a.prof.API
+		}
+		if name == "" {
+			name = a.prof.ServerName
+		}
+		if a.user == "" && a.prof.User != "" {
+			a.user, a.userFromProfile = a.prof.User, true
+		}
+	}
+	if addr == "" {
+		fmt.Fprintln(e.Stderr, "cloison : -api est obligatoire (ou CLOISON_API) : aucun profil courant.\n"+
+			"  Premier contact : « cloison -api <adresse> -fingerprint <empreinte> login » crée le profil de l'appliance.")
+		return ExitUsage
+	}
+	if a.ep, err = apiclient.ParseEndpoint(addr, name); err != nil {
 		fmt.Fprintln(e.Stderr, "cloison :", err)
 		return ExitUsage
 	}
-	trust := apiclient.Trust{Server: *server}
+	if a.name != "" {
+		own, err := apiclient.ParseEndpoint(a.prof.API, a.prof.ServerName)
+		if err != nil {
+			fmt.Fprintf(e.Stderr, "cloison : profil %s invalide : %v\n", a.name, err)
+			return ExitFailure
+		}
+		if own.Base != a.ep.Base || own.Server != a.ep.Server {
+			fmt.Fprintf(e.Stderr, "cloison : l'API désignée (%s, nom vérifié %s) n'est pas celle du profil %s (%s, nom vérifié %s).\n"+
+				"  Omettez -profile, ou « cloison profile set %s » pour modifier le profil.\n",
+				clean(a.ep.Base), clean(a.ep.Server), a.name, clean(own.Base), clean(own.Server), a.name)
+			return ExitUsage
+		}
+		if a.prof.Fingerprint != "" {
+			fp, err := apiclient.ParseFingerprint(a.prof.Fingerprint)
+			if err != nil {
+				fmt.Fprintf(e.Stderr, "cloison : profil %s invalide : %v\n", a.name, err)
+				return ExitFailure
+			}
+			a.recorded = &fp
+		}
+	}
+	trust := apiclient.Trust{Server: a.ep.Server}
 	if *pin != "" {
 		fp, err := apiclient.ParseFingerprint(*pin)
 		if err != nil {
@@ -193,17 +280,17 @@ func Run(e Env) int {
 			return ExitUsage
 		}
 	}
-	a.store.Dir = e.TokenDir
-	if a.store.Dir == "" {
-		if a.store.Dir, err = tokenstore.DefaultDir(); err != nil {
-			fmt.Fprintln(e.Stderr, "cloison : répertoire des sessions introuvable :", err)
-			return ExitFailure
+	a.rootKey = rootKey(a.ep)
+	a.store = a.base
+	if a.name != "" {
+		a.store = a.base.Profile(a.name)
+		if err := a.adopt(); err != nil {
+			return a.fail(err)
 		}
 	}
-	a.rootKey = rootKey(ep)
 	stored, err := a.storedRoot()
 	if cmd == "forget-root" {
-		return a.cmdForgetRoot(ep, stored, err)
+		return a.cmdForgetRoot(stored, err)
 	}
 	if err != nil {
 		return a.fail(err)
@@ -212,22 +299,31 @@ func Run(e Env) int {
 	case stored != nil:
 		// La racine enregistrée fait foi ; une ancre donnée doit lui être identique.
 		fp := apiclient.RootFingerprint(stored)
-		if (trust.Root != nil && !trust.Root.Equal(stored)) || (trust.Pin != nil && *trust.Pin != fp) {
-			fmt.Fprintf(e.Stderr, "cloison : la racine donnée diffère de celle enregistrée pour %s (nom vérifié : %s).\n"+
-				"  Enregistrée : %s\n"+
-				"  Rien n'est remplacé. Si l'appliance a vraiment changé de racine (vérifiez à sa console),\n"+
-				"  lancez « cloison forget-root », puis reprenez avec -fingerprint ou -ca.\n",
-				clean(ep.Base), clean(ep.Server), apiclient.FormatFingerprint(fp))
+		if a.recorded != nil && *a.recorded != fp {
+			fmt.Fprintf(e.Stderr, "cloison : la racine enregistrée du profil %s n'a pas l'empreinte du profil (%s) : rien n'est envoyé.\n"+
+				"  Lancez « cloison forget-root », puis reprenez avec -fingerprint ou -ca.\n", a.name, a.prof.Fingerprint)
 			return ExitFailure
 		}
+		if (trust.Root != nil && !trust.Root.Equal(stored)) || (trust.Pin != nil && *trust.Pin != fp) {
+			return a.refuseOther(fp)
+		}
 		trust.Root, trust.Pin = stored, nil
+	case a.recorded != nil:
+		// Empreinte du profil, racine pas encore obtenue : même règle.
+		if (trust.Root != nil && apiclient.RootFingerprint(trust.Root) != *a.recorded) ||
+			(trust.Pin != nil && *trust.Pin != *a.recorded) {
+			return a.refuseOther(*a.recorded)
+		}
+		if trust.Root == nil {
+			trust.Pin = a.recorded
+		}
 	case trust.Pin == nil && trust.Root == nil:
 		fmt.Fprintln(e.Stderr, "cloison : aucune racine enregistrée pour cette API : -fingerprint (ou -ca) est obligatoire\n"+
 			"au premier contact (ou CLOISON_FINGERPRINT, CLOISON_CA). L'empreinte de la racine de l'appliance\n"+
 			"se lit sur sa console ; sans elle, aucune connexion n'est tentée.")
 		return ExitUsage
 	}
-	if a.client, err = apiclient.New(*api, trust, *timeout); err != nil {
+	if a.client, err = apiclient.New(a.ep.Addr, trust, *timeout); err != nil {
 		fmt.Fprintln(e.Stderr, "cloison :", describe(err))
 		return ExitUsage
 	}
@@ -243,10 +339,35 @@ func Run(e Env) int {
 	default:
 		code = a.cmdRead(cmd)
 	}
-	if stored == nil && a.client.Verified() {
+	// Session rangée par adresse, d'avant les profils, reprise avec succès : le
+	// profil de l'appliance est créé, et la reprend.
+	if a.name == "" && code == ExitOK && cmd != "logout" && a.client.Verified() {
+		if err := a.ensureProfile(""); err != nil {
+			code = a.fail(err)
+		}
+	}
+	if stored == nil && a.name != "" && a.client.Verified() {
 		a.saveRoot()
 	}
+	for _, n := range a.notes {
+		fmt.Fprintln(e.Stderr, n)
+	}
 	return code
+}
+
+// refuseOther refuse une ancre donnée qui diffère de celle enregistrée : rien
+// n'est remplacé sans « forget-root ».
+func (a *app) refuseOther(fp [sha256.Size]byte) int {
+	where := ""
+	if a.name != "" {
+		where = ", profil " + a.name
+	}
+	fmt.Fprintf(a.Stderr, "cloison : la racine donnée diffère de celle enregistrée pour %s (nom vérifié : %s%s).\n"+
+		"  Enregistrée : %s\n"+
+		"  Rien n'est remplacé. Si l'appliance a vraiment changé de racine (vérifiez à sa console),\n"+
+		"  lancez « cloison forget-root », puis reprenez avec -fingerprint ou -ca.\n",
+		clean(a.ep.Base), clean(a.ep.Server), where, apiclient.FormatFingerprint(fp))
+	return ExitFailure
 }
 
 // rootKey nomme le fichier de la racine enregistrée : adresse et nom vérifié.
@@ -260,18 +381,23 @@ var errBadRoot = errors.New("racine enregistrée illisible")
 // storedRoot renvoie la racine enregistrée pour cette API, ou nil. Un fichier
 // présent mais illisible comme racine est refusé, pas remplacé.
 func (a *app) storedRoot() (*x509.Certificate, error) {
-	raw, ok, err := a.store.LoadRoot(a.rootKey)
+	return loadRoot(a.store, a.rootKey)
+}
+
+func loadRoot(s tokenstore.Store, key [sha256.Size]byte) (*x509.Certificate, error) {
+	raw, ok, err := s.LoadRoot(key)
 	if !ok || err != nil {
 		return nil, err
 	}
 	c, err := apiclient.ParseRoot(raw)
 	if err != nil {
-		return nil, fmt.Errorf("%w (%s) : %v ; « cloison forget-root » l'oublie", errBadRoot, a.store.RootPath(a.rootKey), err)
+		return nil, fmt.Errorf("%w (%s) : %v ; « cloison forget-root » l'oublie", errBadRoot, s.RootPath(key), err)
 	}
 	return c, nil
 }
 
-// saveRoot enregistre la racine après une première connexion vérifiée.
+// saveRoot enregistre la racine après une première connexion vérifiée, et son
+// empreinte dans le profil s'il n'en avait pas.
 func (a *app) saveRoot() {
 	root := a.client.Root()
 	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: root.Raw})
@@ -279,40 +405,66 @@ func (a *app) saveRoot() {
 		fmt.Fprintln(a.Stderr, "cloison : racine non enregistrée :", describe(err))
 		return
 	}
+	fp := apiclient.RootFingerprint(root)
 	fmt.Fprintf(a.Stderr, "Racine de l'appliance enregistrée pour %s (empreinte %s) : -fingerprint n'est plus nécessaire.\n",
-		clean(a.client.Server()), apiclient.FormatFingerprint(apiclient.RootFingerprint(root)))
+		clean(a.client.Server()), apiclient.FormatFingerprint(fp))
+	if a.prof.Fingerprint == "" {
+		a.prof.Fingerprint = apiclient.FormatFingerprint(fp)
+		if err := a.saveProfile(); err != nil {
+			fmt.Fprintln(a.Stderr, "cloison : empreinte non enregistrée dans le profil :", describe(err))
+		}
+	}
 }
 
 // cmdForgetRoot oublie la racine enregistrée, et la session locale qui lui est
-// liée (son jeton n'est pas révoqué : il expire de lui-même).
-func (a *app) cmdForgetRoot(ep apiclient.Endpoint, stored *x509.Certificate, err error) int {
+// liée (son jeton n'est pas révoqué : il expire de lui-même). Le profil est
+// gardé, sans empreinte : la connexion suivante redemande -fingerprint ou -ca.
+// Ce qui restait rangé par adresse pour cette API est oublié aussi.
+func (a *app) cmdForgetRoot(stored *x509.Certificate, err error) int {
+	ep := a.ep
 	switch {
 	case errors.Is(err, errBadRoot):
 		// Illisible : pas d'empreinte, donc pas de session à retrouver.
 		if err := a.store.DeleteRoot(a.rootKey); err != nil {
 			return a.fail(err)
 		}
+		if err := a.clearFingerprint(); err != nil {
+			return a.fail(err)
+		}
 		fmt.Fprintf(a.Stderr, "Racine enregistrée illisible oubliée pour %s (nom vérifié : %s).\n", clean(ep.Base), clean(ep.Server))
 		return ExitOK
 	case err != nil:
 		return a.fail(err) // droits trop larges : rien n'est touché
-	case stored == nil:
+	case stored == nil && a.recorded == nil:
 		fmt.Fprintln(a.Stderr, "Aucune racine enregistrée pour cette API.")
 		return ExitOK
 	}
-	fp := apiclient.RootFingerprint(stored)
-	c, err := apiclient.New(ep.Addr, apiclient.Trust{Root: stored, Server: ep.Server}, a.timeout)
-	if err != nil {
-		return a.fail(err)
+	var fp [sha256.Size]byte
+	if stored != nil {
+		fp = apiclient.RootFingerprint(stored)
+	} else {
+		fp = *a.recorded
 	}
-	if err := a.store.Delete(sessionKey(c)); err != nil {
-		return a.fail(err)
+	stores := []tokenstore.Store{a.store}
+	if a.name != "" {
+		stores = append(stores, a.base)
 	}
-	if err := a.store.DeleteRoot(a.rootKey); err != nil {
+	for _, s := range stores {
+		if err := s.Delete(sessionKeyFor(fp, ep.Base, ep.Server)); err != nil {
+			return a.fail(err)
+		}
+		if err := s.DeleteRoot(a.rootKey); err != nil {
+			return a.fail(err)
+		}
+	}
+	if err := a.clearFingerprint(); err != nil {
 		return a.fail(err)
 	}
 	fmt.Fprintf(a.Stderr, "Racine oubliée pour %s (nom vérifié : %s, empreinte %s), avec la session locale éventuelle.\n",
 		clean(ep.Base), clean(ep.Server), apiclient.FormatFingerprint(fp))
+	if a.name != "" {
+		fmt.Fprintf(a.Stderr, "Profil %s gardé, sans empreinte : la prochaine connexion demande -fingerprint ou -ca.\n", a.name)
+	}
 	return ExitOK
 }
 
@@ -340,11 +492,14 @@ const maxRoot = 64 << 10
 // un cluster, les nœuds partagent la racine mais pas leurs sessions ; un jeton
 // n'est ainsi rendu qu'à l'API qui l'a émis.
 func sessionKey(c *apiclient.Client) [sha256.Size]byte {
-	pin := c.Pin()
+	return sessionKeyFor(c.Pin(), c.Base(), c.Server())
+}
+
+func sessionKeyFor(pin [sha256.Size]byte, base, server string) [sha256.Size]byte {
 	h := sha256.New()
 	h.Write([]byte("cloison/session/v1\x00"))
 	h.Write(pin[:])
-	h.Write([]byte("\x00" + c.Base() + "\x00" + c.Server()))
+	h.Write([]byte("\x00" + base + "\x00" + server))
 	var k [sha256.Size]byte
 	h.Sum(k[:0])
 	return k
@@ -424,6 +579,9 @@ func (a *app) authenticate() (tokenstore.Session, error) {
 		return none, errors.New("l'entrée n'est pas un terminal : les identifiants ne se saisissent que sur un terminal, sans écho.")
 	}
 	user, err := a.user, error(nil)
+	if a.userFromProfile {
+		fmt.Fprintf(a.Stderr, "Compte du profil %s : %s (-user pour un autre)\n", a.name, clean(user))
+	}
 	if user == "" {
 		if user, err = a.line("Compte : ", false); err != nil {
 			return none, err
@@ -447,6 +605,12 @@ func (a *app) authenticate() (tokenstore.Session, error) {
 		return none, err
 	}
 	kept := tokenstore.Session{Token: sess.Token, ExpiresAt: sess.ExpiresAt}
+	// Premier login réussi : le profil de l'appliance est créé (ou reçoit son
+	// compte par défaut), et la session y est rangée.
+	if err := a.ensureProfile(user); err != nil {
+		a.revoke(sess.Token)
+		return none, err
+	}
 	if err := a.store.Save(a.key, kept); err != nil {
 		// Jeton impossible à garder : il est révoqué plutôt que laissé sans maître.
 		a.revoke(sess.Token)

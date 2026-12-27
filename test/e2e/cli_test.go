@@ -70,6 +70,7 @@ type cliBench struct {
 	ca          string // fichier de la racine : -ca au lieu de -fingerprint si non vide
 	server      string // -server-name
 	noPin       bool   // ni -fingerprint ni -ca : racine enregistrée seule
+	bare        bool   // aucune option de connexion : profil seul
 	uid, gid    int
 }
 
@@ -79,6 +80,8 @@ func (b *cliBench) cli(t *testing.T, bin, input string, args ...string) cliRun {
 	t.Helper()
 	trust := []string{"-api", b.addr, "-server-name", b.server}
 	switch {
+	case b.bare:
+		trust = nil
 	case b.ca != "":
 		trust = append(trust, "-ca", b.ca)
 	case !b.noPin:
@@ -104,10 +107,17 @@ func (b *cliBench) cli(t *testing.T, bin, input string, args ...string) cliRun {
 	return r
 }
 
-// sessionFiles renvoie les fichiers de session du poste (un par API, nommés par
-// un condensat de la racine, de l'adresse et du nom vérifié).
+// sessionFiles renvoie les fichiers de session du poste (un par API dans le
+// répertoire de son profil, nommés par un condensat de la racine, de l'adresse
+// et du nom vérifié).
 func (b *cliBench) sessionFiles() []string {
-	m, _ := filepath.Glob(filepath.Join(b.cfg, "cloison", "session-*.json"))
+	m, _ := filepath.Glob(filepath.Join(b.cfg, "cloison", "profiles", "*", "session-*.json"))
+	return m
+}
+
+// roots renvoie les racines enregistrées du poste.
+func (b *cliBench) roots() []string {
+	m, _ := filepath.Glob(filepath.Join(b.cfg, "cloison", "profiles", "*", "root-*.pem"))
 	return m
 }
 
@@ -309,11 +319,27 @@ func TestCLIThroughRelay(t *testing.T) {
 	t.Run("login, whoami, status, logout", func(t *testing.T) {
 		r := run(t, creds(e.pass[alice], totpCode(e.secret[alice], time.Now())), "-user", alice, "login")
 		if r.code != 0 || !strings.Contains(r.errOut, "Session ouverte pour "+alice) ||
-			!strings.Contains(r.errOut, "Racine de l'appliance enregistrée pour localhost (empreinte "+b.fingerprint+")") {
+			!strings.Contains(r.errOut, "Racine de l'appliance enregistrée pour localhost (empreinte "+b.fingerprint+")") ||
+			!strings.Contains(r.errOut, "Profil localhost créé et devenu le profil courant (API "+addr+", nom vérifié localhost, compte "+alice+")") {
 			t.Fatalf("login : code %d", r.code)
 		}
+		// Profil créé au premier login : 0600, à l'utilisateur, sans secret ni jeton.
+		pfile := filepath.Join(b.cfg, "cloison", "profiles.json")
+		if fi, err := os.Lstat(pfile); err != nil || fi.Mode() != 0o600 || int(fi.Sys().(*syscall.Stat_t).Uid) != b.uid {
+			t.Fatalf("fichier de profils : %v", err)
+		}
+		praw, _ := os.ReadFile(pfile)
+		var pf struct {
+			Current  string                       `json:"current"`
+			Profiles map[string]map[string]string `json:"profiles"`
+		}
+		if json.Unmarshal(praw, &pf) != nil || pf.Current != "localhost" || pf.Profiles["localhost"]["user"] != alice ||
+			pf.Profiles["localhost"]["fingerprint"] != b.fingerprint || bytes.Contains(praw, []byte(e.pass[alice])) ||
+			bytes.Contains(praw, []byte("token")) {
+			t.Fatal("contenu du fichier de profils")
+		}
 		// Racine enregistrée : 0600, à l'utilisateur, identique à root.crt.
-		roots, _ := filepath.Glob(filepath.Join(b.cfg, "cloison", "root-*.pem"))
+		roots := b.roots()
 		if len(roots) != 1 {
 			t.Fatalf("%d racines enregistrées", len(roots))
 		}
@@ -337,8 +363,10 @@ func TestCLIThroughRelay(t *testing.T) {
 		if err != nil || fi.Mode() != 0o600 || int(fi.Sys().(*syscall.Stat_t).Uid) != b.uid {
 			t.Fatalf("fichier de session : %v", err)
 		}
-		if di, err := os.Lstat(filepath.Dir(file)); err != nil || di.Mode().Perm() != 0o700 || !di.IsDir() {
-			t.Fatalf("répertoire des sessions : %v", err)
+		for _, d := range []string{filepath.Dir(file), filepath.Dir(filepath.Dir(file)), filepath.Join(b.cfg, "cloison")} {
+			if di, err := os.Lstat(d); err != nil || di.Mode().Perm() != 0o700 || !di.IsDir() {
+				t.Fatalf("répertoire des sessions : %v", err)
+			}
 		}
 		raw, _ := os.ReadFile(file)
 		var kept map[string]string
@@ -364,6 +392,15 @@ func TestCLIThroughRelay(t *testing.T) {
 				t.Errorf("status sans %q", want)
 			}
 		}
+
+		// Profil seul, sans aucune option : même API, même session.
+		b.bare = true
+		for _, cmd := range []string{"whoami", "status"} {
+			if r = run(t, "", cmd); r.code != 0 || r.errOut != "" || r.out == "" {
+				t.Fatalf("%s sans option : code %d", cmd, r.code)
+			}
+		}
+		b.bare = false
 
 		// Racine enregistrée seule, sans -fingerprint : même API, même session.
 		b.noPin = true
@@ -421,8 +458,8 @@ func TestCLIThroughRelay(t *testing.T) {
 		}
 	})
 	t.Run("code de secours", func(t *testing.T) {
-		// Le compte saisi à l'invite ; whoami ouvre la session faute de jeton gardé.
-		r := run(t, alice+"\n"+creds(e.pass[alice], e.recovery[alice][0]), "-json", "whoami")
+		// Le compte du profil, sans le demander ; whoami ouvre la session faute de jeton gardé.
+		r := run(t, creds(e.pass[alice], e.recovery[alice][0]), "-json", "whoami")
 		var w map[string]any
 		if r.code != 0 || json.Unmarshal([]byte(r.out), &w) != nil {
 			t.Fatalf("code %d", r.code)
@@ -432,6 +469,81 @@ func TestCLIThroughRelay(t *testing.T) {
 		}
 		if !strings.Contains(r.errOut, "il en reste 9.") {
 			t.Error("codes restants non annoncés")
+		}
+		if strings.Contains(r.errOut, "Compte : ") || !strings.Contains(r.errOut, "Compte du profil localhost : "+alice) {
+			t.Error("compte du profil non repris")
+		}
+		if r = run(t, "", "logout"); r.code != 0 {
+			t.Fatalf("logout : code %d", r.code)
+		}
+	})
+	t.Run("profils : commandes sans option, list, show, use, rm", func(t *testing.T) {
+		b.bare = true
+		defer func() { b.bare = false }()
+		r := run(t, "", "profile", "list")
+		if r.code != 0 || !strings.Contains(r.out, "* localhost") || !strings.Contains(r.out, "aucune") {
+			t.Fatalf("list : code %d\n%s", r.code, r.out)
+		}
+		r = run(t, creds(e.pass[alice], e.recovery[alice][3]), "login")
+		if r.code != 0 || strings.Contains(r.errOut, "Compte : ") || !strings.Contains(r.errOut, "Session ouverte pour "+alice) {
+			t.Fatalf("login sans option : code %d", r.code)
+		}
+		for _, cmd := range []string{"whoami", "status"} {
+			if r = run(t, "", cmd); r.code != 0 || r.errOut != "" {
+				t.Fatalf("%s sans option : code %d", cmd, r.code)
+			}
+		}
+		if r = run(t, "", "profile", "show"); r.code != 0 || !strings.Contains(r.out, "Profil      : localhost (profil courant)") ||
+			!strings.Contains(r.out, "Session     : ouverte jusqu'à") {
+			t.Fatalf("show : code %d\n%s", r.code, r.out)
+		}
+		files := b.sessionFiles()
+		if len(files) != 1 {
+			t.Fatalf("%d fichiers de session", len(files))
+		}
+		raw, _ := os.ReadFile(files[0])
+		var kept map[string]string
+		_ = json.Unmarshal(raw, &kept)
+		if bearer(t, kept["token"]) != 200 {
+			t.Fatal("jeton refusé avant rm")
+		}
+		// Second profil, même API : ajouté sans connexion, puis courant.
+		r = run(t, "", "profile", "add", "autre", "-api", addr, "-server-name", "localhost", "-fingerprint", b.fingerprint)
+		if r.code != 0 || !strings.Contains(r.errOut, "Profil courant inchangé (localhost)") {
+			t.Fatalf("add : code %d", r.code)
+		}
+		if r = run(t, "", "profile", "use", "autre"); r.code != 0 {
+			t.Fatalf("use : code %d", r.code)
+		}
+		// Profil courant sans session : rien n'est rendu de l'autre profil.
+		if r = run(t, "", "whoami"); r.code != 1 || r.out != "" {
+			t.Fatalf("whoami sur le profil sans session : code %d", r.code)
+		}
+		if r = run(t, "", "-profile", "localhost", "whoami"); r.code != 0 || r.errOut != "" {
+			t.Fatalf("whoami -profile : code %d", r.code)
+		}
+		if r = run(t, "", "profile", "rm", "autre"); r.code != 0 {
+			t.Fatalf("rm sans session : code %d", r.code)
+		}
+		// rm, appliance joignable : session révoquée, jeton et racine effacés.
+		r = run(t, "", "profile", "rm", "localhost")
+		if r.code != 0 || !strings.Contains(r.errOut, "Session fermée.") || !strings.Contains(r.errOut, "Profil localhost supprimé") {
+			t.Fatalf("rm : code %d", r.code)
+		}
+		if bearer(t, kept["token"]) != 401 {
+			t.Fatal("jeton accepté après rm")
+		}
+		if len(b.sessionFiles()) != 0 || len(b.roots()) != 0 {
+			t.Fatal("session ou racine restée après rm")
+		}
+		if r = run(t, "", "whoami"); r.code != 2 || !strings.Contains(r.errOut, "aucun profil courant") {
+			t.Fatalf("whoami sans profil : code %d", r.code)
+		}
+		// Premier login de nouveau : profil recréé, racine enregistrée (suite : forget-root).
+		b.bare = false
+		r = run(t, creds(e.pass[alice], e.recovery[alice][4]), "-user", alice, "login")
+		if r.code != 0 || !strings.Contains(r.errOut, "Profil localhost créé et devenu le profil courant") || len(b.roots()) != 1 {
+			t.Fatalf("login après rm : code %d", r.code)
 		}
 		if r = run(t, "", "logout"); r.code != 0 {
 			t.Fatalf("logout : code %d", r.code)
@@ -467,10 +579,11 @@ func TestCLIThroughRelay(t *testing.T) {
 		b.noPin = true
 		defer func() { b.noPin = false }()
 		r := run(t, "", "forget-root")
-		if r.code != 0 || !strings.Contains(r.errOut, "Racine oubliée pour https://"+addr) {
+		if r.code != 0 || !strings.Contains(r.errOut, "Racine oubliée pour https://"+addr) ||
+			!strings.Contains(r.errOut, "Profil localhost gardé, sans empreinte") {
 			t.Fatalf("forget-root : code %d", r.code)
 		}
-		if roots, _ := filepath.Glob(filepath.Join(b.cfg, "cloison", "root-*.pem")); len(roots) != 0 || len(b.sessionFiles()) != 0 {
+		if len(b.roots()) != 0 || len(b.sessionFiles()) != 0 {
 			t.Fatal("racine ou session restée après forget-root")
 		}
 		// Premier contact de nouveau : l'empreinte est exigée.

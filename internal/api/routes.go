@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package api
+
+import (
+	"net/http"
+	"strings"
+
+	"github.com/Cloison-OS/cloisonos/internal/apiv0"
+	"github.com/Cloison-OS/cloisonos/internal/naming"
+	"github.com/Cloison-OS/cloisonos/internal/schema"
+	"github.com/Cloison-OS/cloisonos/internal/status"
+)
+
+// route déclare une route de l'API : le routeur l'enregistre (Handler) et la
+// spécification OpenAPI en est produite (OpenAPI), depuis cette seule table. Les
+// codes d'erreur communs se déduisent de la déclaration (corps, session,
+// paramètres de chemin, méthode) ; errors ne porte que ceux propres à la route.
+type route struct {
+	method, path string // path : relatif à apiv0.Base, motif du ServeMux
+	id, summary  string
+	description  string
+	tag          string
+	// Un seul des deux gestionnaires : public (aucune session) ou session (session
+	// exigée, par withSession). La sécurité de la spécification s'en déduit.
+	public  func(*Server, http.ResponseWriter, *http.Request)
+	session func(*Server, http.ResponseWriter, *http.Request, authed)
+	// request : prototype du corps reçu (nil : aucun) ; maxBody : sa limite.
+	request any
+	maxBody int64
+	// status : statut de la réponse réussie ; response : prototype de son corps
+	// (nil : aucun corps) ; headers : en-têtes de cette réponse (components/headers).
+	status   int
+	response any
+	okDesc   string
+	headers  []string
+	errors   []string
+}
+
+// params rend les paramètres du chemin ({enclave}…), dans l'ordre.
+func (rt route) params() []string {
+	var out []string
+	for _, seg := range strings.Split(rt.path, "/") {
+		if p, ok := strings.CutPrefix(seg, "{"); ok {
+			out = append(out, strings.TrimSuffix(p, "}"))
+		}
+	}
+	return out
+}
+
+// codes rend tous les codes d'erreur que la route peut rendre, dans l'ordre de
+// apiv0.Codes.
+func (rt route) codes() []string {
+	set := map[string]bool{apiv0.CodePayloadTooLarge: true, apiv0.CodeNotInitialized: true}
+	if rt.request != nil {
+		set[apiv0.CodeInvalidBody], set[apiv0.CodeUnsupportedMediaType] = true, true
+	}
+	if rt.session != nil {
+		set[apiv0.CodeUnauthenticated], set[apiv0.CodeInvalidToken] = true, true
+		if !safeMethod(rt.method) {
+			set[apiv0.CodeCSRFFailed] = true
+		}
+	}
+	if len(rt.params()) > 0 {
+		set[apiv0.CodeInvalidReference], set[apiv0.CodeReservedName], set[apiv0.CodeNotFound] = true, true, true
+	}
+	for _, c := range rt.errors {
+		set[c] = true
+	}
+	var out []string
+	for _, c := range apiv0.Codes() {
+		if set[c] {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// handler rend le gestionnaire de la route pour s.
+func (rt route) handler(s *Server) http.HandlerFunc {
+	if rt.session != nil {
+		return s.withSession(func(w http.ResponseWriter, r *http.Request, a authed) { rt.session(s, w, r, a) })
+	}
+	return func(w http.ResponseWriter, r *http.Request) { rt.public(s, w, r) }
+}
+
+// safeMethod : méthode sûre (RFC 9110 § 9.2.1), sans jeton anti-CSRF.
+func safeMethod(m string) bool {
+	return m == http.MethodGet || m == http.MethodHead || m == http.MethodOptions
+}
+
+// Étiquettes des opérations.
+const (
+	tagSession   = "session"
+	tagStatus    = "status"
+	tagAutomatic = "automatic"
+	tagSpec      = "openapi"
+)
+
+// routes : toutes les routes de l'API v0 (référentiel des routes, § 7).
+var routes = []route{
+	{method: "POST", path: apiv0.PathSession, id: "createSession", tag: tagSession,
+		summary: "Ouvrir une session",
+		description: "Compte local membre de cloison-admin, phrase de passe, puis code TOTP ou code de secours (A15). " +
+			"Échecs indistincts, quel que soit le motif, avec un délai plancher commun (1,5 s) ; 10 échecs par 5 min " +
+			"par origine et par compte, puis 429. Le compte initial est toujours refusé (ADR-0018). " +
+			"Transport bearer (défaut) : jeton dans le corps. Transport cookie (interface web, A33) : cookie " +
+			SessionCookie + " et csrf_token dans le corps, aucun jeton.",
+		public: (*Server).login, request: loginRequest{}, maxBody: MaxSessionBody,
+		status: http.StatusCreated, response: loginResponse{}, okDesc: "Session ouverte.", headers: []string{hdrSetCookie},
+		errors: []string{apiv0.CodeInvalidField, apiv0.CodeAuthenticationFailed, apiv0.CodeTooManyAttempts,
+			apiv0.CodeAuthUnavailable}},
+	{method: "DELETE", path: apiv0.PathSession, id: "deleteSession", tag: tagSession,
+		summary:     "Fermer la session",
+		description: "Ferme la session présentée. Par cookie : X-CSRF-Token exigé, cookie effacé (Max-Age=0).",
+		session:     (*Server).logout, status: http.StatusNoContent, okDesc: "Session fermée.",
+		headers: []string{hdrSetCookie}},
+	{method: "GET", path: apiv0.PathWhoami, id: "getWhoami", tag: tagSession,
+		summary:     "Identité de la session",
+		description: "Compte, second facteur et échéance de la session ; par cookie, le jeton anti-CSRF en plus.",
+		session:     (*Server).whoami, status: http.StatusOK, response: whoamiResponse{}, okDesc: "Session en cours."},
+	{method: "GET", path: apiv0.PathStatus, id: "getStatus", tag: tagStatus,
+		summary: "État de l'appliance",
+		description: "Produit, version, flavor, FreeBSD, heure et DNS. Forme revue par A38.2 (route d'état publique " +
+			"minimale et détail authentifié, cloisonos#57) : cette spécification décrit la forme actuelle.",
+		session: (*Server).status, status: http.StatusOK, response: status.Status{}, okDesc: "État courant."},
+	{method: "GET", path: apiv0.PathAutomatic, id: "listAutomatic", tag: tagAutomatic,
+		summary:     "Objets automatiques de toutes les Enclaves",
+		description: "Alias et règles en lecture seule, regroupés par parent (ADR-0034). Aucun paramètre de requête admis.",
+		session:     (*Server).automatic, status: http.StatusOK, response: automaticResponse{}, okDesc: "Objets automatiques.",
+		errors: []string{apiv0.CodeInvalidParameter}},
+	{method: "GET", path: apiv0.PathEnclaveAutomatic, id: "listEnclaveAutomatic", tag: tagAutomatic,
+		summary:     "Objets automatiques d'une Enclave",
+		description: "Enclave désignée par son nom, son UUID (forme longue ou courte) ou son identifiant numérique (A32.1).",
+		session:     (*Server).automatic, status: http.StatusOK, response: automaticResponse{}, okDesc: "Objets automatiques.",
+		errors: []string{apiv0.CodeInvalidParameter}},
+	{method: "GET", path: apiv0.PathTunnelAutomatic, id: "listTunnelAutomatic", tag: tagAutomatic,
+		summary:     "Objets automatiques d'un tunnel",
+		description: "Enclave et tunnel désignés chacun par son nom, son UUID ou son identifiant numérique (A32.1).",
+		session:     (*Server).automatic, status: http.StatusOK, response: automaticResponse{}, okDesc: "Objets automatiques.",
+		errors: []string{apiv0.CodeInvalidParameter}},
+	{method: "GET", path: apiv0.PathOpenAPI, id: "getOpenAPI", tag: tagSpec,
+		summary: "Spécification OpenAPI de l'API",
+		description: "Ce document, tel qu'il est versionné dans le dépôt (apispec/openapi.json), Flex comme Locked, " +
+			"après authentification (A32.21).",
+		session: (*Server).spec, status: http.StatusOK, response: openAPIDocument{}, okDesc: "Spécification OpenAPI 3.1."},
+}
+
+// Paramètres de chemin et désignation qu'ils admettent (A32.1 à A32.4).
+var pathParams = map[string]string{
+	"enclave": "Enclave : nom, UUID (forme longue ou courte, casse indifférente) ou identifiant numérique (0 à 65 535).",
+	"tunnel":  "Tunnel de l'Enclave : nom, UUID (forme longue ou courte, casse indifférente) ou identifiant numérique (0 à 65 535).",
+}
+
+// anchorRef : schéma d'une désignation d'objet à ancre pf (identifiant sur 16
+// bits), depuis les motifs du paquet naming.
+func anchorRef() *schema.Schema {
+	return &schema.Schema{Type: "string", Description: "Désignation d'un objet à ancre pf (Enclave, tunnel, Perimeter) : " +
+		"nom, UUID ou identifiant numérique (A32.1 à A32.4). Les trois formes ne se recouvrent jamais.",
+		MinLength: 1, MaxLength: 36,
+		AnyOf: []*schema.Schema{
+			{Title: "nom", Pattern: naming.NamePattern, Not: &schema.Schema{Enum: naming.Reserved()},
+				Description: "Minuscules, chiffres, « - » et « _ », commence par une lettre, 31 caractères au plus ; " +
+					"jamais un mot réservé (400 reserved_name)."},
+			{Title: "UUID, forme longue", Pattern: naming.UUIDLongPattern},
+			{Title: "UUID, forme courte", Pattern: naming.UUIDShortPattern},
+			{Title: "identifiant numérique", Pattern: naming.IDPattern(naming.MaxAnchorID),
+				Description: "Décimal sans zéro de tête, 0 à 65 535."},
+		}}
+}
+
+// Schémas des types de l'API (paquet schema, ADR-0041).
+
+func (loginRequest) Schema() schema.Object {
+	return schema.Object{Name: "SessionRequest", Description: "Ouverture de session (A15, A33).",
+		Fields: map[string]schema.Field{
+			// Bornes de cloison-authd (paquet authd), en octets ; au-delà, refus
+			// indistinct (401).
+			"user": {Description: "Compte local, membre de cloison-admin (32 octets au plus).", MinLength: 1, MaxLength: 32},
+			"password": {Description: "Phrase de passe (256 octets au plus). Jamais journalisée.", MinLength: 1,
+				MaxLength: 256},
+			"code": {Description: "Code TOTP à 6 chiffres, ou code de secours (64 octets au plus).", MinLength: 1,
+				MaxLength: 64},
+			"transport": {Description: "Transport de la session : bearer (jeton dans le corps) ou cookie (interface web).",
+				Enum: []string{transportBearer, transportCookie}, Optional: true, Default: transportBearer},
+		}}
+}
+
+var secondFactorField = schema.Field{Description: "Second facteur de la session : totp, ou recovery (code de secours).",
+	Enum: []string{"totp", "recovery"}}
+
+var tokenField = schema.Field{Pattern: `^[A-Za-z0-9_-]{43}$`}
+
+func (loginResponse) Schema() schema.Object {
+	f := func(fl schema.Field, d string) schema.Field { fl.Description = d; return fl }
+	return schema.Object{Name: "SessionResponse", Description: "Session ouverte ; token ou csrf_token selon le transport.",
+		Fields: map[string]schema.Field{
+			"token": f(tokenField, "Jeton Bearer (32 octets aléatoires en base64url) ; transport bearer seulement. "+
+				"Valable 15 min par défaut, 60 au plus, non renouvelable."),
+			"csrf_token":          f(tokenField, "Jeton anti-CSRF, à joindre en X-CSRF-Token ; transport cookie seulement."),
+			"expires_at":          {Description: "Échéance de la session, UTC."},
+			"second_factor":       secondFactorField,
+			"recovery_codes_left": {Description: "Codes de secours restants ; présent après un code de secours.", Min: schema.Int(0)},
+		}}
+}
+
+func (whoamiResponse) Schema() schema.Object {
+	f := func(fl schema.Field, d string) schema.Field { fl.Description = d; return fl }
+	return schema.Object{Name: "Whoami", Description: "Identité de la session en cours.",
+		Fields: map[string]schema.Field{
+			"user":                {Description: "Compte de la session."},
+			"second_factor":       secondFactorField,
+			"recovery_codes_left": {Description: "Codes de secours restants ; présent si la session s'est ouverte par l'un d'eux.", Min: schema.Int(0)},
+			"expires_at":          {Description: "Échéance de la session, UTC."},
+			"csrf_token":          f(tokenField, "Jeton anti-CSRF ; session par cookie seulement (page rechargée)."),
+		}}
+}
+
+func (automaticResponse) Schema() schema.Object {
+	return schema.Object{Name: "AutomaticList", Description: "Objets automatiques, regroupés par parent.",
+		Fields: map[string]schema.Field{
+			"parents": {Description: "Parents, triés par identifiant numérique.", MaxItems: 65536},
+		}}
+}
+
+// openAPIDocument : corps de GET /api/v0/openapi.json, ce document lui-même.
+type openAPIDocument struct{}
+
+func (openAPIDocument) Schema() schema.Object {
+	return schema.Object{Name: "OpenAPIDocument", Open: true,
+		Description: "Document OpenAPI 3.1 (https://spec.openapis.org/oas/v3.1.1)."}
+}

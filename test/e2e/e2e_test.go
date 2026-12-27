@@ -48,6 +48,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Cloison-OS/cloisonos/apispec"
 	"github.com/Cloison-OS/cloisonos/internal/apiv0"
 	"github.com/Cloison-OS/cloisonos/internal/initstate"
 	"github.com/Cloison-OS/cloisonos/internal/pki"
@@ -450,6 +451,22 @@ func TestEndToEnd(t *testing.T) {
 		r = e.call(t, c, "GET", "/status", token, nil)
 		if r.code != 200 || r.body["time_sync"] == nil || r.body["dns"] == nil {
 			t.Fatalf("status %d %v", r.code, r.body)
+		}
+	})
+	t.Run("spécification OpenAPI", func(t *testing.T) {
+		if r := e.call(t, c, "GET", apiv0.PathOpenAPI, "", nil); r.code != 401 || r.body["code"] != apiv0.CodeUnauthenticated {
+			t.Fatalf("sans session : %d %v", r.code, r.body)
+		}
+		req, _ := http.NewRequest("GET", "https://cloisonos"+apiv0.Base+apiv0.PathOpenAPI, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := c.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != 200 || resp.Header.Get("Cache-Control") != "no-store" || !bytes.Equal(b, apispec.OpenAPIJSON) {
+			t.Fatalf("%d %q, %d octets", resp.StatusCode, resp.Header.Get("Cache-Control"), len(b))
 		}
 	})
 

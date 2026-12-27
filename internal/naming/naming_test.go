@@ -4,6 +4,8 @@ package naming
 
 import (
 	"errors"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -96,6 +98,38 @@ func TestMatches(t *testing.T) {
 	} {
 		if got := c.r.Matches(2, u1, "edge"); got != c.want {
 			t.Errorf("%+v : %v", c.r, got)
+		}
+	}
+}
+
+// Les motifs exportés décrivent exactement ce que ParseRef accepte.
+func TestPatternsMatchParseRef(t *testing.T) {
+	name := regexp.MustCompile(NamePattern)
+	long, short := regexp.MustCompile(UUIDLongPattern), regexp.MustCompile(UUIDShortPattern)
+	for _, max := range []uint32{0, 1, 9, 10, 99, 100, 255, 1000, MaxAnchorID, MaxID} {
+		id := regexp.MustCompile(IDPattern(max))
+		accept := func(s string) bool {
+			if name.MatchString(s) {
+				return !IsReserved(s)
+			}
+			return long.MatchString(s) || short.MatchString(s) || id.MatchString(s)
+		}
+		samples := []string{"", "a", "edge", "Edge", "a-b_c", "-a", "_a", "1a", strings.Repeat("a", 31),
+			strings.Repeat("a", 32), "automatic", "status", "service-accounts", "é", "a.b", "a b",
+			"019b59e8-2c41-7e82-8a19-3c7b5d0f2a41", "019B59E8-2C41-7E82-8A19-3C7B5D0F2A41",
+			"019b59e82c417e828a193c7b5d0f2a41", "019b59e82c417e828a193c7b5d0f2a4", "019b59e8-2c41-7e82-8a19-3c7b5d0f2a4g",
+			"00", "01", "007", "-1", "+1", "1e3", "4294967296", "18446744073709551616", "65536", "65535"}
+		for n := uint64(0); n <= 70000; n++ {
+			samples = append(samples, strconv.FormatUint(n, 10))
+		}
+		for _, n := range []uint64{uint64(max), uint64(max) + 1, 1 << 31, 1<<32 - 1, 1 << 32, 99999999999} {
+			samples = append(samples, strconv.FormatUint(n, 10))
+		}
+		for _, s := range samples {
+			_, err := ParseRef(s, max)
+			if got := accept(s); got != (err == nil) {
+				t.Errorf("max %d, %q : motifs %v, ParseRef %v (%s)", max, s, got, err, IDPattern(max))
+			}
 		}
 	}
 }

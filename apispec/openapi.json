@@ -1,0 +1,1846 @@
+{
+  "openapi": "3.1.1",
+  "info": {
+    "title": "API CloisonOS",
+    "version": "v0",
+    "summary": "Administration de l'appliance CloisonOS (routeur et pare-feu FreeBSD durci).",
+    "description": "API de l'appliance CloisonOS, version v0 (instable jusqu'au MVP, ADR-0038). Cette spécification est produite depuis le code Go (types, déclarations de routes et de contraintes) et fait foi pour les schémas ; le référentiel des routes (dépôt docs, docs/architecture/api-routes.md) fait foi pour les statuts et les arbitrages.\n\nFrontière : toutes les routes sont sous /api/v0/. Tout chemin sous /api/ relève de l'API (erreurs RFC 9457, CSP fermée, Cache-Control: no-store) ; l'interface web (GET / et ses fichiers statiques) est servie à la racine, hors de cette spécification. Une route GET admet aussi HEAD. Une autre méthode sur un chemin connu reçoit 405 method_not_allowed avec Allow ; un chemin inconnu, 404 not_found.\n\nDésignation (A32.1 à A32.4) : un objet se désigne dans son parent par son nom, son UUID v7 (forme longue ou courte, casse indifférente en entrée ; rendu toujours en forme longue minuscule) ou son identifiant numérique.\n\nCorps (A32.20, ADR-0041) : JSON seulement (415 sinon), racine objet, aucun champ inconnu (400 invalid_body). Tailles : 4 Kio pour la session, 64 Kio pour un objet, 2 Mio pour une opération groupée ; aucun corps de plus de 64 Kio sans en-tête d'opération groupée (X-Force-Create: true ou X-Force-Delete: true, valeur insensible à la casse), plafond absolu compilé de 2 Mio ; contrôle avant le routage et l'authentification, 413 payload_too_large avec max_bytes. Un en-tête de groupe sur une route qui n'admet pas d'opération groupée n'ouvre rien. Aucune route v0 n'admet encore d'opération groupée (en-têtes déclarés dans components/parameters). Dates RFC 3339 UTC, durées ISO 8601, binaire en base64url.\n\nErreurs (RFC 9457) : application/problem+json, code stable (seul lu par les clients), type propre à chaque code (lien vers sa page de la base de connaissances ; about:blank pour not_found et method_not_allowed). Appliance non initialisée : toute route reçoit 503 not_initialized (Retry-After: 30), sauf un corps annoncé au-delà de sa limite (413 d'abord).\n\nAuthentification : jeton Bearer (POST /session, transport bearer), ou cookie de session __Host-cloison-session avec X-CSRF-Token sur toute méthode non sûre (transport cookie, interface web, A33) ; Authorization l'emporte sur le cookie. Certificat client mTLS des automates : DÉCIDÉ, pas encore accepté.",
+    "license": {
+      "name": "BSD-2-Clause",
+      "identifier": "BSD-2-Clause"
+    }
+  },
+  "jsonSchemaDialect": "https://spec.openapis.org/oas/3.1/dialect/base",
+  "servers": [
+    {
+      "url": "/api/v0",
+      "description": "API de l'appliance, derrière le relais de mgmt (TLS 1.3)."
+    }
+  ],
+  "tags": [
+    {
+      "name": "session",
+      "description": "Sessions humaines : compte local et TOTP (A15, A33)."
+    },
+    {
+      "name": "status",
+      "description": "État de l'appliance."
+    },
+    {
+      "name": "automatic",
+      "description": "Objets automatiques en lecture seule (ADR-0034)."
+    },
+    {
+      "name": "openapi",
+      "description": "Cette spécification (A32.21)."
+    }
+  ],
+  "paths": {
+    "/enclaves/automatic": {
+      "get": {
+        "operationId": "listAutomatic",
+        "summary": "Objets automatiques de toutes les Enclaves",
+        "description": "Alias et règles en lecture seule, regroupés par parent (ADR-0034). Aucun paramètre de requête admis.",
+        "tags": [
+          "automatic"
+        ],
+        "responses": {
+          "200": {
+            "description": "Objets automatiques.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AutomaticList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_parameter : Paramètre de requête non admis par la route (errors[].parameter).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.invalid_parameter"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated : Aucune session présentée (WWW-Authenticate). invalid_token : Session inconnue, expirée ou fermée (WWW-Authenticate avec error=\"invalid_token\" ; par cookie : cookie effacé).",
+            "headers": {
+              "Set-Cookie": {
+                "$ref": "#/components/headers/Set-Cookie",
+                "description": "Avec invalid_token."
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate",
+                "description": "Avec invalid_token, unauthenticated."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.unauthenticated"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_token"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "payload_too_large : Corps au-delà de sa limite (max_bytes : la limite dépassée).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.payload_too_large"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "not_initialized : Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After).",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After",
+                "description": "Avec not_initialized."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.not_initialized"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "cookie": []
+          }
+        ]
+      }
+    },
+    "/enclaves/{enclave}/automatic": {
+      "get": {
+        "operationId": "listEnclaveAutomatic",
+        "summary": "Objets automatiques d'une Enclave",
+        "description": "Enclave désignée par son nom, son UUID (forme longue ou courte) ou son identifiant numérique (A32.1).",
+        "tags": [
+          "automatic"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/enclave"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Objets automatiques.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AutomaticList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_parameter : Paramètre de requête non admis par la route (errors[].parameter). invalid_reference : Désignation illisible : ni nom valide, ni UUID, ni identifiant dans ses bornes (errors[].parameter). reserved_name : Mot réservé employé comme nom ou désignation (errors[].parameter).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_parameter"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_reference"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.reserved_name"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated : Aucune session présentée (WWW-Authenticate). invalid_token : Session inconnue, expirée ou fermée (WWW-Authenticate avec error=\"invalid_token\" ; par cookie : cookie effacé).",
+            "headers": {
+              "Set-Cookie": {
+                "$ref": "#/components/headers/Set-Cookie",
+                "description": "Avec invalid_token."
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate",
+                "description": "Avec invalid_token, unauthenticated."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.unauthenticated"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_token"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found : Route ou objet inconnu (générique).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.not_found"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "payload_too_large : Corps au-delà de sa limite (max_bytes : la limite dépassée).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.payload_too_large"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "not_initialized : Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After).",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After",
+                "description": "Avec not_initialized."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.not_initialized"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "cookie": []
+          }
+        ]
+      }
+    },
+    "/enclaves/{enclave}/tunnels/{tunnel}/automatic": {
+      "get": {
+        "operationId": "listTunnelAutomatic",
+        "summary": "Objets automatiques d'un tunnel",
+        "description": "Enclave et tunnel désignés chacun par son nom, son UUID ou son identifiant numérique (A32.1).",
+        "tags": [
+          "automatic"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/enclave"
+          },
+          {
+            "$ref": "#/components/parameters/tunnel"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Objets automatiques.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AutomaticList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_parameter : Paramètre de requête non admis par la route (errors[].parameter). invalid_reference : Désignation illisible : ni nom valide, ni UUID, ni identifiant dans ses bornes (errors[].parameter). reserved_name : Mot réservé employé comme nom ou désignation (errors[].parameter).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_parameter"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_reference"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.reserved_name"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated : Aucune session présentée (WWW-Authenticate). invalid_token : Session inconnue, expirée ou fermée (WWW-Authenticate avec error=\"invalid_token\" ; par cookie : cookie effacé).",
+            "headers": {
+              "Set-Cookie": {
+                "$ref": "#/components/headers/Set-Cookie",
+                "description": "Avec invalid_token."
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate",
+                "description": "Avec invalid_token, unauthenticated."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.unauthenticated"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_token"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found : Route ou objet inconnu (générique).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.not_found"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "payload_too_large : Corps au-delà de sa limite (max_bytes : la limite dépassée).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.payload_too_large"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "not_initialized : Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After).",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After",
+                "description": "Avec not_initialized."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.not_initialized"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "cookie": []
+          }
+        ]
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "operationId": "getOpenAPI",
+        "summary": "Spécification OpenAPI de l'API",
+        "description": "Ce document, tel qu'il est versionné dans le dépôt (apispec/openapi.json), Flex comme Locked, après authentification (A32.21).",
+        "tags": [
+          "openapi"
+        ],
+        "responses": {
+          "200": {
+            "description": "Spécification OpenAPI 3.1.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OpenAPIDocument"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated : Aucune session présentée (WWW-Authenticate). invalid_token : Session inconnue, expirée ou fermée (WWW-Authenticate avec error=\"invalid_token\" ; par cookie : cookie effacé).",
+            "headers": {
+              "Set-Cookie": {
+                "$ref": "#/components/headers/Set-Cookie",
+                "description": "Avec invalid_token."
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate",
+                "description": "Avec invalid_token, unauthenticated."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.unauthenticated"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_token"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "payload_too_large : Corps au-delà de sa limite (max_bytes : la limite dépassée).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.payload_too_large"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "not_initialized : Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After).",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After",
+                "description": "Avec not_initialized."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.not_initialized"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "cookie": []
+          }
+        ]
+      }
+    },
+    "/session": {
+      "post": {
+        "operationId": "createSession",
+        "summary": "Ouvrir une session",
+        "description": "Compte local membre de cloison-admin, phrase de passe, puis code TOTP ou code de secours (A15). Échecs indistincts, quel que soit le motif, avec un délai plancher commun (1,5 s) ; 10 échecs par 5 min par origine et par compte, puis 429. Le compte initial est toujours refusé (ADR-0018). Transport bearer (défaut) : jeton dans le corps. Transport cookie (interface web, A33) : cookie __Host-cloison-session et csrf_token dans le corps, aucun jeton.",
+        "tags": [
+          "session"
+        ],
+        "requestBody": {
+          "description": "Objet JSON, 4096 octets au plus (413 au-delà).",
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Session ouverte.",
+            "headers": {
+              "Set-Cookie": {
+                "$ref": "#/components/headers/Set-Cookie"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_body : Corps JSON illisible, vide, qui n'est pas un objet, avec un champ inconnu ou suivi d'une seconde valeur. invalid_field : Valeur d'un champ refusée (errors[].pointer).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_body"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_field"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "authentication_failed : Identifiants refusés ; le motif n'est jamais dit (réponse indistincte, délai plancher).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.authentication_failed"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "payload_too_large : Corps au-delà de sa limite (max_bytes : la limite dépassée).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.payload_too_large"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "unsupported_media_type : Corps d'un autre type que application/json.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.unsupported_media_type"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "too_many_attempts : Trop d'échecs de connexion, par origine ou par compte (Retry-After).",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After",
+                "description": "Avec too_many_attempts."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.too_many_attempts"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "auth_unavailable : Vérification des identifiants indisponible (cloison-authd). not_initialized : Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After).",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After",
+                "description": "Avec not_initialized."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.auth_unavailable"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.not_initialized"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "security": [],
+        "x-cloison-max-body": 4096
+      },
+      "delete": {
+        "operationId": "deleteSession",
+        "summary": "Fermer la session",
+        "description": "Ferme la session présentée. Par cookie : X-CSRF-Token exigé, cookie effacé (Max-Age=0).",
+        "tags": [
+          "session"
+        ],
+        "responses": {
+          "204": {
+            "description": "Session fermée.",
+            "headers": {
+              "Set-Cookie": {
+                "$ref": "#/components/headers/Set-Cookie"
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated : Aucune session présentée (WWW-Authenticate). invalid_token : Session inconnue, expirée ou fermée (WWW-Authenticate avec error=\"invalid_token\" ; par cookie : cookie effacé).",
+            "headers": {
+              "Set-Cookie": {
+                "$ref": "#/components/headers/Set-Cookie",
+                "description": "Avec invalid_token."
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate",
+                "description": "Avec invalid_token, unauthenticated."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.unauthenticated"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_token"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "csrf_failed : Écriture par cookie sans jeton anti-CSRF valable (X-CSRF-Token).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.csrf_failed"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "payload_too_large : Corps au-delà de sa limite (max_bytes : la limite dépassée).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.payload_too_large"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "not_initialized : Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After).",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After",
+                "description": "Avec not_initialized."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.not_initialized"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "cookie": [],
+            "csrf": []
+          }
+        ]
+      }
+    },
+    "/status": {
+      "get": {
+        "operationId": "getStatus",
+        "summary": "État de l'appliance",
+        "description": "Produit, version, flavor, FreeBSD, heure et DNS. Forme revue par A38.2 (route d'état publique minimale et détail authentifié, cloisonos#57) : cette spécification décrit la forme actuelle.",
+        "tags": [
+          "status"
+        ],
+        "responses": {
+          "200": {
+            "description": "État courant.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated : Aucune session présentée (WWW-Authenticate). invalid_token : Session inconnue, expirée ou fermée (WWW-Authenticate avec error=\"invalid_token\" ; par cookie : cookie effacé).",
+            "headers": {
+              "Set-Cookie": {
+                "$ref": "#/components/headers/Set-Cookie",
+                "description": "Avec invalid_token."
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate",
+                "description": "Avec invalid_token, unauthenticated."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.unauthenticated"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_token"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "payload_too_large : Corps au-delà de sa limite (max_bytes : la limite dépassée).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.payload_too_large"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "not_initialized : Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After).",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After",
+                "description": "Avec not_initialized."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.not_initialized"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "cookie": []
+          }
+        ]
+      }
+    },
+    "/whoami": {
+      "get": {
+        "operationId": "getWhoami",
+        "summary": "Identité de la session",
+        "description": "Compte, second facteur et échéance de la session ; par cookie, le jeton anti-CSRF en plus.",
+        "tags": [
+          "session"
+        ],
+        "responses": {
+          "200": {
+            "description": "Session en cours.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Whoami"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated : Aucune session présentée (WWW-Authenticate). invalid_token : Session inconnue, expirée ou fermée (WWW-Authenticate avec error=\"invalid_token\" ; par cookie : cookie effacé).",
+            "headers": {
+              "Set-Cookie": {
+                "$ref": "#/components/headers/Set-Cookie",
+                "description": "Avec invalid_token."
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate",
+                "description": "Avec invalid_token, unauthenticated."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.unauthenticated"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_token"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "payload_too_large : Corps au-delà de sa limite (max_bytes : la limite dépassée).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.payload_too_large"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "not_initialized : Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After).",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After",
+                "description": "Avec not_initialized."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.not_initialized"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "cookie": []
+          }
+        ]
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "AnchorRef": {
+        "type": "string",
+        "description": "Désignation d'un objet à ancre pf (Enclave, tunnel, Perimeter) : nom, UUID ou identifiant numérique (A32.1 à A32.4). Les trois formes ne se recouvrent jamais.",
+        "minLength": 1,
+        "maxLength": 36,
+        "anyOf": [
+          {
+            "title": "nom",
+            "description": "Minuscules, chiffres, « - » et « _ », commence par une lettre, 31 caractères au plus ; jamais un mot réservé (400 reserved_name).",
+            "pattern": "^[a-z][a-z0-9_-]{0,30}$",
+            "not": {
+              "enum": [
+                "automatic",
+                "bindings",
+                "certificates",
+                "clients",
+                "enclaves",
+                "interfaces",
+                "perimeters",
+                "service-accounts",
+                "status",
+                "tunnels"
+              ]
+            }
+          },
+          {
+            "title": "UUID, forme longue",
+            "pattern": "^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"
+          },
+          {
+            "title": "UUID, forme courte",
+            "pattern": "^[0-9A-Fa-f]{32}$"
+          },
+          {
+            "title": "identifiant numérique",
+            "description": "Décimal sans zéro de tête, 0 à 65 535.",
+            "pattern": "^(0|[1-9]|[1-9][0-9]|[1-9][0-9]{2}|[1-9][0-9]{3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-4]|65535)$"
+          }
+        ]
+      },
+      "AutomaticList": {
+        "type": "object",
+        "description": "Objets automatiques, regroupés par parent.",
+        "properties": {
+          "parents": {
+            "type": "array",
+            "description": "Parents, triés par identifiant numérique.",
+            "items": {
+              "$ref": "#/components/schemas/AutomaticParent"
+            },
+            "maxItems": 65536
+          }
+        },
+        "required": [
+          "parents"
+        ],
+        "additionalProperties": false
+      },
+      "AutomaticObject": {
+        "type": "object",
+        "description": "Objet automatique (alias ou règle pf), en lecture seule, rattaché à son parent.",
+        "properties": {
+          "anchor": {
+            "type": "string",
+            "description": "Ancre pf, en identifiants numériques : cloison/enclaves/<id>/tunnels/<id>…"
+          },
+          "description": {
+            "type": "string",
+            "description": "Description de l'objet."
+          },
+          "entries": {
+            "type": "array",
+            "description": "Contenu déclaré de l'alias des sources ; absent pour une règle.",
+            "items": {
+              "type": "string",
+              "description": "Adresse ou préfixe."
+            },
+            "maxItems": 1000
+          },
+          "kind": {
+            "type": "string",
+            "description": "alias : table pf ; rule : règle pf.",
+            "enum": [
+              "alias",
+              "rule"
+            ]
+          },
+          "managed_by": {
+            "type": "string",
+            "description": "UUID du parent.",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          "managed_by_id": {
+            "type": "integer",
+            "description": "Identifiant numérique du parent.",
+            "minimum": 0,
+            "maximum": 65535
+          },
+          "name": {
+            "type": "string",
+            "description": "Nom de la table, ou texte pf de la règle."
+          },
+          "read_only": {
+            "type": "boolean",
+            "description": "Toujours vrai : l'objet ne se modifie que par son parent."
+          }
+        },
+        "required": [
+          "anchor",
+          "description",
+          "kind",
+          "managed_by",
+          "managed_by_id",
+          "name",
+          "read_only"
+        ],
+        "additionalProperties": false
+      },
+      "AutomaticParent": {
+        "type": "object",
+        "description": "Parent d'objets automatiques (ADR-0034) : un tunnel, avec ses alias et ses règles en lecture seule.",
+        "properties": {
+          "any": {
+            "type": "boolean",
+            "description": "Mode ANY (remote « * », ADR-0034)."
+          },
+          "enclave": {
+            "$ref": "#/components/schemas/EnclaveRef",
+            "description": "Enclave du tunnel."
+          },
+          "id": {
+            "type": "integer",
+            "description": "Identifiant numérique du tunnel.",
+            "minimum": 0,
+            "maximum": 65535
+          },
+          "kind": {
+            "type": "string",
+            "description": "Nature du parent.",
+            "enum": [
+              "tunnel"
+            ]
+          },
+          "name": {
+            "type": "string",
+            "description": "Nom affiché du tunnel."
+          },
+          "objects": {
+            "type": "array",
+            "description": "Objets automatiques du tunnel.",
+            "items": {
+              "$ref": "#/components/schemas/AutomaticObject"
+            },
+            "maxItems": 1000
+          },
+          "peers": {
+            "type": "array",
+            "description": "Pairs désignés par un nom DNS et leur résolution ; absent s'il n'y en a pas.",
+            "items": {
+              "$ref": "#/components/schemas/AutomaticPeer"
+            },
+            "maxItems": 1000
+          },
+          "uuid": {
+            "type": "string",
+            "description": "UUID du tunnel.",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          }
+        },
+        "required": [
+          "any",
+          "enclave",
+          "id",
+          "kind",
+          "name",
+          "objects",
+          "uuid"
+        ],
+        "additionalProperties": false
+      },
+      "AutomaticPeer": {
+        "type": "object",
+        "description": "Pair désigné par un nom DNS : dernière résolution.",
+        "properties": {
+          "addresses": {
+            "type": "array",
+            "description": "Adresses résolues.",
+            "items": {
+              "type": "string",
+              "description": "Adresse IPv4 ou IPv6."
+            },
+            "maxItems": 1000
+          },
+          "failures": {
+            "type": "integer",
+            "description": "Échecs depuis la dernière réussite.",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "name": {
+            "type": "string",
+            "description": "Nom DNS du pair."
+          },
+          "next_resolution_at": {
+            "type": "string",
+            "description": "Prochaine résolution prévue, UTC.",
+            "format": "date-time"
+          },
+          "resolved_at": {
+            "type": "string",
+            "description": "Dernière résolution réussie, UTC.",
+            "format": "date-time"
+          },
+          "stale": {
+            "type": "boolean",
+            "description": "Panne installée : une alerte a été émise."
+          }
+        },
+        "required": [
+          "addresses",
+          "failures",
+          "name",
+          "next_resolution_at",
+          "resolved_at",
+          "stale"
+        ],
+        "additionalProperties": false
+      },
+      "EnclaveRef": {
+        "type": "object",
+        "description": "Enclave, sous ses trois désignations.",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "Identifiant numérique de l'Enclave.",
+            "minimum": 0,
+            "maximum": 65535
+          },
+          "name": {
+            "type": "string",
+            "description": "Nom de l'Enclave."
+          },
+          "uuid": {
+            "type": "string",
+            "description": "UUID de l'Enclave.",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "uuid"
+        ],
+        "additionalProperties": false
+      },
+      "FieldError": {
+        "type": "object",
+        "description": "Champ du corps (pointer) ou paramètre (parameter) fautif ; l'un ou l'autre.",
+        "properties": {
+          "detail": {
+            "type": "string",
+            "description": "Raison du refus, sans la valeur reçue."
+          },
+          "parameter": {
+            "type": "string",
+            "description": "Paramètre du chemin ou de la requête : enclave, tunnel…"
+          },
+          "pointer": {
+            "type": "string",
+            "description": "Pointeur JSON (RFC 6901) du champ, en fragment d'URI : #/transport.",
+            "pattern": "^#(/.*)?$"
+          }
+        },
+        "required": [
+          "detail"
+        ],
+        "additionalProperties": false
+      },
+      "OpenAPIDocument": {
+        "type": "object",
+        "description": "Document OpenAPI 3.1 (https://spec.openapis.org/oas/v3.1.1).",
+        "x-cloison-open": true
+      },
+      "Problem": {
+        "type": "object",
+        "description": "Erreur au format RFC 9457 (application/problem+json). Les clients ne lisent que code (et le statut), jamais type ni detail.",
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Code stable de l'erreur, seul lu par les clients.",
+            "enum": [
+              "invalid_body",
+              "invalid_field",
+              "invalid_parameter",
+              "invalid_reference",
+              "reserved_name",
+              "unauthenticated",
+              "invalid_token",
+              "authentication_failed",
+              "csrf_failed",
+              "not_found",
+              "method_not_allowed",
+              "payload_too_large",
+              "unsupported_media_type",
+              "too_many_attempts",
+              "auth_unavailable",
+              "not_initialized"
+            ]
+          },
+          "detail": {
+            "type": "string",
+            "description": "Explication pour un humain, sans valeur reçue ; jamais lue par un client."
+          },
+          "errors": {
+            "type": "array",
+            "description": "Champs du corps ou paramètres fautifs.",
+            "items": {
+              "$ref": "#/components/schemas/FieldError"
+            },
+            "maxItems": 64
+          },
+          "max_bytes": {
+            "type": "integer",
+            "description": "Limite dépassée, en octets (413 payload_too_large).",
+            "minimum": 1,
+            "maximum": 2097152
+          },
+          "status": {
+            "type": "integer",
+            "description": "Statut HTTP de la réponse.",
+            "minimum": 400,
+            "maximum": 599
+          },
+          "title": {
+            "type": "string",
+            "description": "Texte du statut HTTP.",
+            "minLength": 1
+          },
+          "type": {
+            "type": "string",
+            "description": "Lien vers la page de l'erreur dans la base de connaissances (https://cloison-os.fr/api/problemes/<code>) ; about:blank pour une erreur générique.",
+            "format": "uri"
+          }
+        },
+        "required": [
+          "code",
+          "status",
+          "title",
+          "type"
+        ],
+        "additionalProperties": false
+      },
+      "Problem.auth_unavailable": {
+        "description": "Vérification des identifiants indisponible (cloison-authd).",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Problem"
+          },
+          {
+            "properties": {
+              "code": {
+                "const": "auth_unavailable"
+              },
+              "status": {
+                "const": 503
+              },
+              "type": {
+                "const": "https://cloison-os.fr/api/problemes/auth_unavailable"
+              }
+            }
+          }
+        ]
+      },
+      "Problem.authentication_failed": {
+        "description": "Identifiants refusés ; le motif n'est jamais dit (réponse indistincte, délai plancher).",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Problem"
+          },
+          {
+            "properties": {
+              "code": {
+                "const": "authentication_failed"
+              },
+              "status": {
+                "const": 401
+              },
+              "type": {
+                "const": "https://cloison-os.fr/api/problemes/authentication_failed"
+              }
+            }
+          }
+        ]
+      },
+      "Problem.csrf_failed": {
+        "description": "Écriture par cookie sans jeton anti-CSRF valable (X-CSRF-Token).",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Problem"
+          },
+          {
+            "properties": {
+              "code": {
+                "const": "csrf_failed"
+              },
+              "status": {
+                "const": 403
+              },
+              "type": {
+                "const": "https://cloison-os.fr/api/problemes/csrf_failed"
+              }
+            }
+          }
+        ]
+      },
+      "Problem.invalid_body": {
+        "description": "Corps JSON illisible, vide, qui n'est pas un objet, avec un champ inconnu ou suivi d'une seconde valeur.",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Problem"
+          },
+          {
+            "properties": {
+              "code": {
+                "const": "invalid_body"
+              },
+              "status": {
+                "const": 400
+              },
+              "type": {
+                "const": "https://cloison-os.fr/api/problemes/invalid_body"
+              }
+            }
+          }
+        ]
+      },
+      "Problem.invalid_field": {
+        "description": "Valeur d'un champ refusée (errors[].pointer).",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Problem"
+          },
+          {
+            "properties": {
+              "code": {
+                "const": "invalid_field"
+              },
+              "status": {
+                "const": 400
+              },
+              "type": {
+                "const": "https://cloison-os.fr/api/problemes/invalid_field"
+              }
+            }
+          }
+        ]
+      },
+      "Problem.invalid_parameter": {
+        "description": "Paramètre de requête non admis par la route (errors[].parameter).",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Problem"
+          },
+          {
+            "properties": {
+              "code": {
+                "const": "invalid_parameter"
+              },
+              "status": {
+                "const": 400
+              },
+              "type": {
+                "const": "https://cloison-os.fr/api/problemes/invalid_parameter"
+              }
+            }
+          }
+        ]
+      },
+      "Problem.invalid_reference": {
+        "description": "Désignation illisible : ni nom valide, ni UUID, ni identifiant dans ses bornes (errors[].parameter).",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Problem"
+          },
+          {
+            "properties": {
+              "code": {
+                "const": "invalid_reference"
+              },
+              "status": {
+                "const": 400
+              },
+              "type": {
+                "const": "https://cloison-os.fr/api/problemes/invalid_reference"
+              }
+            }
+          }
+        ]
+      },
+      "Problem.invalid_token": {
+        "description": "Session inconnue, expirée ou fermée (WWW-Authenticate avec error=\"invalid_token\" ; par cookie : cookie effacé).",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Problem"
+          },
+          {
+            "properties": {
+              "code": {
+                "const": "invalid_token"
+              },
+              "status": {
+                "const": 401
+              },
+              "type": {
+                "const": "https://cloison-os.fr/api/problemes/invalid_token"
+              }
+            }
+          }
+        ]
+      },
+      "Problem.method_not_allowed": {
+        "description": "Méthode non admise sur une route connue (générique, en-tête Allow).",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Problem"
+          },
+          {
+            "properties": {
+              "code": {
+                "const": "method_not_allowed"
+              },
+              "status": {
+                "const": 405
+              },
+              "type": {
+                "const": "about:blank"
+              }
+            }
+          }
+        ]
+      },
+      "Problem.not_found": {
+        "description": "Route ou objet inconnu (générique).",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Problem"
+          },
+          {
+            "properties": {
+              "code": {
+                "const": "not_found"
+              },
+              "status": {
+                "const": 404
+              },
+              "type": {
+                "const": "about:blank"
+              }
+            }
+          }
+        ]
+      },
+      "Problem.not_initialized": {
+        "description": "Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After).",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Problem"
+          },
+          {
+            "properties": {
+              "code": {
+                "const": "not_initialized"
+              },
+              "status": {
+                "const": 503
+              },
+              "type": {
+                "const": "https://cloison-os.fr/api/problemes/not_initialized"
+              }
+            }
+          }
+        ]
+      },
+      "Problem.payload_too_large": {
+        "description": "Corps au-delà de sa limite (max_bytes : la limite dépassée).",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Problem"
+          },
+          {
+            "properties": {
+              "code": {
+                "const": "payload_too_large"
+              },
+              "max_bytes": {
+                "minimum": 1
+              },
+              "status": {
+                "const": 413
+              },
+              "type": {
+                "const": "https://cloison-os.fr/api/problemes/payload_too_large"
+              }
+            },
+            "required": [
+              "max_bytes"
+            ]
+          }
+        ]
+      },
+      "Problem.reserved_name": {
+        "description": "Mot réservé employé comme nom ou désignation (errors[].parameter).",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Problem"
+          },
+          {
+            "properties": {
+              "code": {
+                "const": "reserved_name"
+              },
+              "status": {
+                "const": 400
+              },
+              "type": {
+                "const": "https://cloison-os.fr/api/problemes/reserved_name"
+              }
+            }
+          }
+        ]
+      },
+      "Problem.too_many_attempts": {
+        "description": "Trop d'échecs de connexion, par origine ou par compte (Retry-After).",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Problem"
+          },
+          {
+            "properties": {
+              "code": {
+                "const": "too_many_attempts"
+              },
+              "status": {
+                "const": 429
+              },
+              "type": {
+                "const": "https://cloison-os.fr/api/problemes/too_many_attempts"
+              }
+            }
+          }
+        ]
+      },
+      "Problem.unauthenticated": {
+        "description": "Aucune session présentée (WWW-Authenticate).",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Problem"
+          },
+          {
+            "properties": {
+              "code": {
+                "const": "unauthenticated"
+              },
+              "status": {
+                "const": 401
+              },
+              "type": {
+                "const": "https://cloison-os.fr/api/problemes/unauthenticated"
+              }
+            }
+          }
+        ]
+      },
+      "Problem.unsupported_media_type": {
+        "description": "Corps d'un autre type que application/json.",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Problem"
+          },
+          {
+            "properties": {
+              "code": {
+                "const": "unsupported_media_type"
+              },
+              "status": {
+                "const": 415
+              },
+              "type": {
+                "const": "https://cloison-os.fr/api/problemes/unsupported_media_type"
+              }
+            }
+          }
+        ]
+      },
+      "SessionRequest": {
+        "type": "object",
+        "description": "Ouverture de session (A15, A33).",
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Code TOTP à 6 chiffres, ou code de secours (64 octets au plus).",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "password": {
+            "type": "string",
+            "description": "Phrase de passe (256 octets au plus). Jamais journalisée.",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "transport": {
+            "type": "string",
+            "description": "Transport de la session : bearer (jeton dans le corps) ou cookie (interface web).",
+            "enum": [
+              "bearer",
+              "cookie"
+            ],
+            "default": "bearer"
+          },
+          "user": {
+            "type": "string",
+            "description": "Compte local, membre de cloison-admin (32 octets au plus).",
+            "minLength": 1,
+            "maxLength": 32
+          }
+        },
+        "required": [
+          "code",
+          "password",
+          "user"
+        ],
+        "additionalProperties": false
+      },
+      "SessionResponse": {
+        "type": "object",
+        "description": "Session ouverte ; token ou csrf_token selon le transport.",
+        "properties": {
+          "csrf_token": {
+            "type": "string",
+            "description": "Jeton anti-CSRF, à joindre en X-CSRF-Token ; transport cookie seulement.",
+            "pattern": "^[A-Za-z0-9_-]{43}$"
+          },
+          "expires_at": {
+            "type": "string",
+            "description": "Échéance de la session, UTC.",
+            "format": "date-time"
+          },
+          "recovery_codes_left": {
+            "type": "integer",
+            "description": "Codes de secours restants ; présent après un code de secours.",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "second_factor": {
+            "type": "string",
+            "description": "Second facteur de la session : totp, ou recovery (code de secours).",
+            "enum": [
+              "totp",
+              "recovery"
+            ]
+          },
+          "token": {
+            "type": "string",
+            "description": "Jeton Bearer (32 octets aléatoires en base64url) ; transport bearer seulement. Valable 15 min par défaut, 60 au plus, non renouvelable.",
+            "pattern": "^[A-Za-z0-9_-]{43}$"
+          }
+        },
+        "required": [
+          "expires_at",
+          "second_factor"
+        ],
+        "additionalProperties": false
+      },
+      "Status": {
+        "type": "object",
+        "description": "État de l'appliance, en lecture seule. Forme revue par A38.2 (référentiel des routes, § 7 ; cloisonos#57).",
+        "properties": {
+          "dns": {
+            "$ref": "#/components/schemas/StatusDNS",
+            "description": "Sonde du résolveur local (ADR-0031)."
+          },
+          "flavor": {
+            "type": "string",
+            "description": "Flavor en vigueur : Flex ou Locked (Locked au moindre doute, ADR-0010)."
+          },
+          "freebsd": {
+            "type": "string",
+            "description": "Version de FreeBSD (os-release FREEBSD_VERSION)."
+          },
+          "product": {
+            "type": "string",
+            "description": "Nom du produit (os-release NAME) ; vide s'il est illisible."
+          },
+          "time": {
+            "type": "string",
+            "description": "Heure de l'appliance, UTC, à la seconde.",
+            "format": "date-time"
+          },
+          "time_sync": {
+            "type": "string",
+            "description": "Synchronisation de l'horloge par le noyau (ADR-0030).",
+            "enum": [
+              "synchronized",
+              "unsynchronized",
+              "unknown"
+            ]
+          },
+          "version": {
+            "type": "string",
+            "description": "Version de l'image (os-release VERSION_ID)."
+          }
+        },
+        "required": [
+          "dns",
+          "flavor",
+          "freebsd",
+          "product",
+          "time",
+          "time_sync",
+          "version"
+        ],
+        "additionalProperties": false
+      },
+      "StatusDNS": {
+        "type": "object",
+        "description": "État du résolveur local (ADR-0031).",
+        "properties": {
+          "probe": {
+            "type": "string",
+            "description": "Nom résolu par la sonde."
+          },
+          "state": {
+            "type": "string",
+            "description": "validated : réponse authentifiée DNSSEC ; unvalidated : sans bit AD ; failing : SERVFAIL ou refus ; unreachable : aucune réponse.",
+            "enum": [
+              "validated",
+              "unvalidated",
+              "failing",
+              "unreachable"
+            ]
+          }
+        },
+        "required": [
+          "probe",
+          "state"
+        ],
+        "additionalProperties": false
+      },
+      "Whoami": {
+        "type": "object",
+        "description": "Identité de la session en cours.",
+        "properties": {
+          "csrf_token": {
+            "type": "string",
+            "description": "Jeton anti-CSRF ; session par cookie seulement (page rechargée).",
+            "pattern": "^[A-Za-z0-9_-]{43}$"
+          },
+          "expires_at": {
+            "type": "string",
+            "description": "Échéance de la session, UTC.",
+            "format": "date-time"
+          },
+          "recovery_codes_left": {
+            "type": "integer",
+            "description": "Codes de secours restants ; présent si la session s'est ouverte par l'un d'eux.",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "second_factor": {
+            "type": "string",
+            "description": "Second facteur de la session : totp, ou recovery (code de secours).",
+            "enum": [
+              "totp",
+              "recovery"
+            ]
+          },
+          "user": {
+            "type": "string",
+            "description": "Compte de la session."
+          }
+        },
+        "required": [
+          "expires_at",
+          "second_factor",
+          "user"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "responses": {
+      "MethodNotAllowed": {
+        "description": "method_not_allowed : Méthode non admise sur une route connue (générique, en-tête Allow).",
+        "headers": {
+          "Allow": {
+            "$ref": "#/components/headers/Allow",
+            "description": "Avec method_not_allowed."
+          }
+        },
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem.method_not_allowed"
+            }
+          }
+        }
+      }
+    },
+    "parameters": {
+      "X-Force-Create": {
+        "name": "X-Force-Create",
+        "in": "header",
+        "description": "Opération groupée (A32.13) : seule valeur admise true, casse indifférente ; ouvre la limite du corps au-delà de 64 Kio, jusqu'à 2 Mio, sur une route qui admet l'opération groupée. Aucune route v0.",
+        "schema": {
+          "type": "string",
+          "pattern": "^[Tt][Rr][Uu][Ee]$"
+        }
+      },
+      "X-Force-Delete": {
+        "name": "X-Force-Delete",
+        "in": "header",
+        "description": "Opération groupée (A32.13) : seule valeur admise true, casse indifférente ; ouvre la limite du corps au-delà de 64 Kio, jusqu'à 2 Mio, sur une route qui admet l'opération groupée. Aucune route v0.",
+        "schema": {
+          "type": "string",
+          "pattern": "^[Tt][Rr][Uu][Ee]$"
+        }
+      },
+      "enclave": {
+        "name": "enclave",
+        "in": "path",
+        "description": "Enclave : nom, UUID (forme longue ou courte, casse indifférente) ou identifiant numérique (0 à 65 535).",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/AnchorRef"
+        }
+      },
+      "tunnel": {
+        "name": "tunnel",
+        "in": "path",
+        "description": "Tunnel de l'Enclave : nom, UUID (forme longue ou courte, casse indifférente) ou identifiant numérique (0 à 65 535).",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/AnchorRef"
+        }
+      }
+    },
+    "headers": {
+      "Allow": {
+        "description": "Méthodes admises sur le chemin (GET, HEAD ; DELETE, POST).",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "Retry-After": {
+        "description": "Délai avant un nouvel essai, en secondes (429 too_many_attempts ; 503 not_initialized : 30).",
+        "schema": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      },
+      "Set-Cookie": {
+        "description": "Transport cookie : pose (ouverture) ou efface (fermeture, session inconnue) le cookie __Host-cloison-session : Secure, HttpOnly, SameSite=Strict, Path=/, sans Domain, Max-Age égal à la durée restante.",
+        "schema": {
+          "type": "string"
+        }
+      },
+      "WWW-Authenticate": {
+        "description": "Défi Bearer (RFC 6750) : Bearer realm=\"cloisonos\", avec error=\"invalid_token\" pour une session inconnue ou expirée.",
+        "schema": {
+          "type": "string"
+        }
+      }
+    },
+    "securitySchemes": {
+      "bearer": {
+        "type": "http",
+        "description": "Jeton de session rendu par POST /session (transport bearer) : 15 min par défaut, 60 au plus, non renouvelable ; seule son empreinte SHA-256 est gardée.",
+        "scheme": "bearer",
+        "bearerFormat": "base64url, 43 caractères"
+      },
+      "cookie": {
+        "type": "apiKey",
+        "description": "Session de l'interface web (transport cookie, A33). Ignoré si Authorization est présent.",
+        "name": "__Host-cloison-session",
+        "in": "cookie"
+      },
+      "csrf": {
+        "type": "apiKey",
+        "description": "Jeton anti-CSRF (csrf_token), exigé avec le cookie sur toute méthode non sûre ; absent ou faux : 403 csrf_failed.",
+        "name": "X-CSRF-Token",
+        "in": "header"
+      },
+      "mtls": {
+        "type": "mutualTLS",
+        "description": "Certificat client mTLS de 24 h au plus, émis à un compte de service (A32.23) : DÉCIDÉ, pas encore accepté ; aucune opération ne l'exige encore."
+      }
+    }
+  },
+  "x-cloison-body-limits": {
+    "absolute": 2097152,
+    "bulk": 2097152,
+    "object": 65536,
+    "session": 4096
+  }
+}

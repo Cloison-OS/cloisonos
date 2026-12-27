@@ -518,8 +518,10 @@ func TestBodySizes(t *testing.T) {
 		}
 	}
 	// Sans en-tête de groupe : 64 Kio au plus, sur tout chemin (API, interface web,
-	// chemins inconnus), avant le routage et l'authentification ; avec X-Force-Create
-	// ou X-Force-Delete à « true » : plafond absolu de 2 Mio.
+	// chemins inconnus), avant le routage et l'authentification ; avec
+	// CloisonOS-API-Force-Create ou CloisonOS-API-Force-Delete à « true » (noms
+	// insensibles à la casse) : plafond absolu de 2 Mio. Les anciens noms
+	// X-Force-Create et X-Force-Delete n'ouvrent plus rien (A43, sans alias).
 	limited := func(method, path string, length int64, hdr ...string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(method, path, strings.NewReader("{}"))
 		r.Header.Set("Content-Type", "application/json")
@@ -541,9 +543,13 @@ func TestBodySizes(t *testing.T) {
 			{MaxObjectBody + 1, nil, MaxObjectBody},
 			{MaxObjectBody + 1, []string{ForceCreateHeader, "false"}, MaxObjectBody},
 			{MaxObjectBody + 1, []string{"X-Force", "true"}, MaxObjectBody},
+			{MaxObjectBody + 1, []string{"X-Force-Create", "true"}, MaxObjectBody},
+			{MaxObjectBody + 1, []string{"X-Force-Delete", "true"}, MaxObjectBody},
+			{MaxRequestBody + 1, []string{"X-Force-Create", "true"}, MaxObjectBody},
 			{MaxRequestBody + 1, nil, MaxObjectBody},
 			{MaxRequestBody + 1, []string{ForceCreateHeader, "true"}, MaxRequestBody},
 			{MaxRequestBody + 1, []string{ForceDeleteHeader, "TRUE"}, MaxRequestBody},
+			{MaxRequestBody + 1, []string{"cloisonos-api-force-create", "True"}, MaxRequestBody},
 		} {
 			w := limited(rq[0], rq[1], c.length, c.hdr...)
 			p := problemOf(t, w, http.StatusRequestEntityTooLarge, apiv0.CodePayloadTooLarge)
@@ -1128,7 +1134,7 @@ func TestProblemTypes(t *testing.T) {
 			t.Errorf("%s : %s", c, got)
 		}
 	}
-	if apiv0.ProblemBase != "https://cloison-os.fr/api/problemes/" || len(seen) != 16 {
+	if apiv0.ProblemBase != "https://cloison-os.fr/api/problemes/" || len(seen) != 17 {
 		t.Errorf("base %s, %d codes", apiv0.ProblemBase, len(seen))
 	}
 }

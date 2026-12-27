@@ -114,12 +114,13 @@ var catalog = []struct {
 	{CodeInvalidBody, http.StatusBadRequest, "Corps JSON illisible, vide, qui n'est pas un objet, avec un champ inconnu ou suivi d'une seconde valeur."},
 	{CodeInvalidField, http.StatusBadRequest, "Valeur d'un champ refusée (errors[].pointer)."},
 	{CodeInvalidParameter, http.StatusBadRequest, "Paramètre de requête non admis par la route (errors[].parameter)."},
+	{CodeInvalidHeader, http.StatusBadRequest, "En-tête CloisonOS-* qu'un client n'a pas à envoyer, ou répété (errors[].parameter : son nom, jamais sa valeur)."},
 	{CodeInvalidReference, http.StatusBadRequest, "Désignation illisible : ni nom valide, ni UUID, ni identifiant dans ses bornes (errors[].parameter)."},
 	{CodeReservedName, http.StatusBadRequest, "Mot réservé employé comme nom ou désignation (errors[].parameter)."},
 	{CodeUnauthenticated, http.StatusUnauthorized, "Aucune session présentée (WWW-Authenticate)."},
 	{CodeInvalidToken, http.StatusUnauthorized, "Session inconnue, expirée ou fermée (WWW-Authenticate avec error=\"invalid_token\" ; par cookie : cookie effacé)."},
 	{CodeAuthenticationFailed, http.StatusUnauthorized, "Identifiants refusés ; le motif n'est jamais dit (réponse indistincte, délai plancher)."},
-	{CodeCSRFFailed, http.StatusForbidden, "Écriture par cookie sans jeton anti-CSRF valable (X-CSRF-Token)."},
+	{CodeCSRFFailed, http.StatusForbidden, "Écriture par cookie sans jeton anti-CSRF valable (CloisonOS-API-CSRF-Token)."},
 	{CodeNotFound, http.StatusNotFound, "Route ou objet inconnu (générique)."},
 	{CodeMethodNotAllowed, http.StatusMethodNotAllowed, "Méthode non admise sur une route connue (générique, en-tête Allow)."},
 	{CodePayloadTooLarge, http.StatusRequestEntityTooLarge, "Corps au-delà de sa limite (max_bytes : la limite dépassée)."},
@@ -130,8 +131,9 @@ var catalog = []struct {
 }
 
 // FieldError désigne un champ du corps (Pointer, pointeur JSON de la RFC 6901
-// sous forme de fragment, « #/transport ») ou un paramètre du chemin ou de la
-// requête (Parameter, « enclave »), avec la raison du refus.
+// sous forme de fragment, « #/transport ») ou un paramètre du chemin, de la
+// requête ou un en-tête (Parameter, « enclave », « Cloisonos-Inconnu »), avec
+// la raison du refus.
 type FieldError struct {
 	Pointer   string `json:"pointer,omitempty"`
 	Parameter string `json:"parameter,omitempty"`
@@ -144,6 +146,7 @@ const (
 	CodeInvalidBody          = "invalid_body"           // 400 : JSON illisible, champ inconnu, second objet
 	CodeInvalidField         = "invalid_field"          // 400 : valeur d'un champ refusée
 	CodeInvalidParameter     = "invalid_parameter"      // 400 : paramètre de requête non admis
+	CodeInvalidHeader        = "invalid_header"         // 400 : en-tête CloisonOS-* non admis d'un client (A43)
 	CodeInvalidReference     = "invalid_reference"      // 400 : ni nom, ni UUID, ni identifiant numérique
 	CodeReservedName         = "reserved_name"          // 400 : mot réservé employé comme nom
 	CodeUnauthenticated      = "unauthenticated"        // 401 : aucune session
@@ -182,7 +185,7 @@ func (FieldError) Schema() schema.Object {
 		"l'un ou l'autre.", Fields: map[string]schema.Field{
 		"pointer": {Description: "Pointeur JSON (RFC 6901) du champ, en fragment d'URI : #/transport.",
 			Pattern: `^#(/.*)?$`},
-		"parameter": {Description: "Paramètre du chemin ou de la requête : enclave, tunnel…"},
+		"parameter": {Description: "Paramètre du chemin ou de la requête (enclave, tunnel…), ou nom d'en-tête (invalid_header)."},
 		"detail":    {Description: "Raison du refus, sans la valeur reçue."},
 	}}
 }

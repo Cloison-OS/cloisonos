@@ -4,7 +4,7 @@
     "title": "API CloisonOS",
     "version": "v0",
     "summary": "Administration de l'appliance CloisonOS (routeur et pare-feu FreeBSD durci).",
-    "description": "API de l'appliance CloisonOS, version v0 (instable jusqu'au MVP, ADR-0038). Cette spécification est produite depuis le code Go (types, déclarations de routes et de contraintes) et fait foi pour les schémas ; le référentiel des routes (dépôt docs, docs/architecture/api-routes.md) fait foi pour les statuts et les arbitrages.\n\nFrontière : toutes les routes sont sous /api/v0/. Tout chemin sous /api/ relève de l'API (erreurs RFC 9457, CSP fermée, Cache-Control: no-store) ; l'interface web (GET / et ses fichiers statiques) est servie à la racine, hors de cette spécification. Une route GET admet aussi HEAD. Une autre méthode sur un chemin connu reçoit 405 method_not_allowed avec Allow ; un chemin inconnu, 404 not_found.\n\nDésignation (A32.1 à A32.4) : un objet se désigne dans son parent par son nom, son UUID v7 (forme longue ou courte, casse indifférente en entrée ; rendu toujours en forme longue minuscule) ou son identifiant numérique.\n\nCorps (A32.20, ADR-0041) : JSON seulement (415 sinon), racine objet, aucun champ inconnu (400 invalid_body). Tailles : 4 Kio pour la session, 64 Kio pour un objet, 2 Mio pour une opération groupée ; aucun corps de plus de 64 Kio sans en-tête d'opération groupée (X-Force-Create: true ou X-Force-Delete: true, valeur insensible à la casse), plafond absolu compilé de 2 Mio ; contrôle avant le routage et l'authentification, 413 payload_too_large avec max_bytes. Un en-tête de groupe sur une route qui n'admet pas d'opération groupée n'ouvre rien. Aucune route v0 n'admet encore d'opération groupée (en-têtes déclarés dans components/parameters). Dates RFC 3339 UTC, durées ISO 8601, binaire en base64url.\n\nErreurs (RFC 9457) : application/problem+json, code stable (seul lu par les clients), type propre à chaque code (lien vers sa page de la base de connaissances ; about:blank pour not_found et method_not_allowed). Appliance non initialisée : toute route reçoit 503 not_initialized (Retry-After: 30), sauf un corps annoncé au-delà de sa limite (413 d'abord).\n\nAuthentification : jeton Bearer (POST /session, transport bearer), ou cookie de session __Host-cloison-session avec X-CSRF-Token sur toute méthode non sûre (transport cookie, interface web, A33) ; Authorization l'emporte sur le cookie. Certificat client mTLS des automates : DÉCIDÉ, pas encore accepté.",
+    "description": "API de l'appliance CloisonOS, version v0 (instable jusqu'au MVP, ADR-0038). Cette spécification est produite depuis le code Go (types, déclarations de routes et de contraintes) et fait foi pour les schémas ; le référentiel des routes (dépôt docs, docs/architecture/api-routes.md) fait foi pour les statuts et les arbitrages.\n\nFrontière : toutes les routes sont sous /api/v0/. Tout chemin sous /api/ relève de l'API (erreurs RFC 9457, CSP fermée, Cache-Control: no-store) ; l'interface web (GET / et ses fichiers statiques) est servie à la racine, hors de cette spécification. Une route GET admet aussi HEAD. Une autre méthode sur un chemin connu reçoit 405 method_not_allowed avec Allow ; un chemin inconnu, 404 not_found.\n\nDésignation (A32.1 à A32.4) : un objet se désigne dans son parent par son nom, son UUID v7 (forme longue ou courte, casse indifférente en entrée ; rendu toujours en forme longue minuscule) ou son identifiant numérique.\n\nCorps (A32.20, ADR-0041) : JSON seulement (415 sinon), racine objet, aucun champ inconnu (400 invalid_body). Tailles : 4 Kio pour la session, 64 Kio pour un objet, 2 Mio pour une opération groupée ; aucun corps de plus de 64 Kio sans en-tête d'opération groupée (CloisonOS-API-Force-Create: true ou CloisonOS-API-Force-Delete: true, valeur insensible à la casse), plafond absolu compilé de 2 Mio ; contrôle avant le routage et l'authentification, 413 payload_too_large avec max_bytes. Un en-tête de groupe sur une route qui n'admet pas d'opération groupée n'ouvre rien. Aucune route v0 n'admet encore d'opération groupée (en-têtes déclarés dans components/parameters). Dates RFC 3339 UTC, durées ISO 8601, binaire en base64url.\n\nEn-têtes (A43) : standard quand une norme existe ; sinon CloisonOS-<DOMAINE>-<Nom>, jamais X- (RFC 6648). Noms insensibles à la casse (RFC 9110), forme canonique donnée ici. Seuls CloisonOS-API-Force-Create, CloisonOS-API-Force-Delete et CloisonOS-API-CSRF-Token viennent d'un client ; tout autre en-tête CloisonOS-* (CloisonOS-HTTP-* et CloisonOS-ALLOY-*, réservés à nos services, compris ; CloisonOS-API-Version tant que les révisions ne sont pas servies), ou l'un d'eux répété, reçoit 400 invalid_header (son nom dans errors[].parameter), sur tout chemin, après le contrôle des tailles et avant le routage et l'authentification. Les anciens noms X-Force-Create, X-Force-Delete et X-CSRF-Token n'ont aucun effet. CORS jamais ouvert : aucun en-tête Access-Control-*, jamais Vary: Origin. Compression : jamais sur une réponse authentifiée qui porte un secret (BREACH) ; aucune réponse n'est compressée aujourd'hui.\n\nErreurs (RFC 9457) : application/problem+json, code stable (seul lu par les clients), type propre à chaque code (lien vers sa page de la base de connaissances ; about:blank pour not_found et method_not_allowed). Appliance non initialisée : toute route reçoit 503 not_initialized (Retry-After: 30), sauf un corps annoncé au-delà de sa limite (413 d'abord) ou un en-tête CloisonOS-* non admis (400 invalid_header d'abord).\n\nAuthentification : jeton Bearer (POST /session, transport bearer), ou cookie de session __Host-cloison-session avec CloisonOS-API-CSRF-Token sur toute méthode non sûre (transport cookie, interface web, A33) ; Authorization l'emporte sur le cookie. Certificat client mTLS des automates : DÉCIDÉ, pas encore accepté.",
     "license": {
       "name": "BSD-2-Clause",
       "identifier": "BSD-2-Clause"
@@ -56,11 +56,18 @@
             }
           },
           "400": {
-            "description": "invalid_parameter : Paramètre de requête non admis par la route (errors[].parameter).",
+            "description": "invalid_parameter : Paramètre de requête non admis par la route (errors[].parameter). invalid_header : En-tête CloisonOS-* qu'un client n'a pas à envoyer, ou répété (errors[].parameter : son nom, jamais sa valeur).",
             "content": {
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem.invalid_parameter"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_parameter"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_header"
+                    }
+                  ]
                 }
               }
             }
@@ -160,13 +167,16 @@
             }
           },
           "400": {
-            "description": "invalid_parameter : Paramètre de requête non admis par la route (errors[].parameter). invalid_reference : Désignation illisible : ni nom valide, ni UUID, ni identifiant dans ses bornes (errors[].parameter). reserved_name : Mot réservé employé comme nom ou désignation (errors[].parameter).",
+            "description": "invalid_parameter : Paramètre de requête non admis par la route (errors[].parameter). invalid_header : En-tête CloisonOS-* qu'un client n'a pas à envoyer, ou répété (errors[].parameter : son nom, jamais sa valeur). invalid_reference : Désignation illisible : ni nom valide, ni UUID, ni identifiant dans ses bornes (errors[].parameter). reserved_name : Mot réservé employé comme nom ou désignation (errors[].parameter).",
             "content": {
               "application/problem+json": {
                 "schema": {
                   "oneOf": [
                     {
                       "$ref": "#/components/schemas/Problem.invalid_parameter"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_header"
                     },
                     {
                       "$ref": "#/components/schemas/Problem.invalid_reference"
@@ -287,13 +297,16 @@
             }
           },
           "400": {
-            "description": "invalid_parameter : Paramètre de requête non admis par la route (errors[].parameter). invalid_reference : Désignation illisible : ni nom valide, ni UUID, ni identifiant dans ses bornes (errors[].parameter). reserved_name : Mot réservé employé comme nom ou désignation (errors[].parameter).",
+            "description": "invalid_parameter : Paramètre de requête non admis par la route (errors[].parameter). invalid_header : En-tête CloisonOS-* qu'un client n'a pas à envoyer, ou répété (errors[].parameter : son nom, jamais sa valeur). invalid_reference : Désignation illisible : ni nom valide, ni UUID, ni identifiant dans ses bornes (errors[].parameter). reserved_name : Mot réservé employé comme nom ou désignation (errors[].parameter).",
             "content": {
               "application/problem+json": {
                 "schema": {
                   "oneOf": [
                     {
                       "$ref": "#/components/schemas/Problem.invalid_parameter"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_header"
                     },
                     {
                       "$ref": "#/components/schemas/Problem.invalid_reference"
@@ -405,6 +418,16 @@
               }
             }
           },
+          "400": {
+            "description": "invalid_header : En-tête CloisonOS-* qu'un client n'a pas à envoyer, ou répété (errors[].parameter : son nom, jamais sa valeur).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.invalid_header"
+                }
+              }
+            }
+          },
           "401": {
             "description": "unauthenticated : Aucune session présentée (WWW-Authenticate). invalid_token : Session inconnue, expirée ou fermée (WWW-Authenticate avec error=\"invalid_token\" ; par cookie : cookie effacé).",
             "headers": {
@@ -511,7 +534,7 @@
             }
           },
           "400": {
-            "description": "invalid_body : Corps JSON illisible, vide, qui n'est pas un objet, avec un champ inconnu ou suivi d'une seconde valeur. invalid_field : Valeur d'un champ refusée (errors[].pointer).",
+            "description": "invalid_body : Corps JSON illisible, vide, qui n'est pas un objet, avec un champ inconnu ou suivi d'une seconde valeur. invalid_field : Valeur d'un champ refusée (errors[].pointer). invalid_header : En-tête CloisonOS-* qu'un client n'a pas à envoyer, ou répété (errors[].parameter : son nom, jamais sa valeur).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -521,6 +544,9 @@
                     },
                     {
                       "$ref": "#/components/schemas/Problem.invalid_field"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_header"
                     }
                   ]
                 }
@@ -609,7 +635,7 @@
       "delete": {
         "operationId": "deleteSession",
         "summary": "Fermer la session",
-        "description": "Ferme la session présentée. Par cookie : X-CSRF-Token exigé, cookie effacé (Max-Age=0).",
+        "description": "Ferme la session présentée. Par cookie : CloisonOS-API-CSRF-Token exigé, cookie effacé (Max-Age=0).",
         "tags": [
           "session"
         ],
@@ -619,6 +645,16 @@
             "headers": {
               "Set-Cookie": {
                 "$ref": "#/components/headers/Set-Cookie"
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_header : En-tête CloisonOS-* qu'un client n'a pas à envoyer, ou répété (errors[].parameter : son nom, jamais sa valeur).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.invalid_header"
+                }
               }
             }
           },
@@ -650,7 +686,7 @@
             }
           },
           "403": {
-            "description": "csrf_failed : Écriture par cookie sans jeton anti-CSRF valable (X-CSRF-Token).",
+            "description": "csrf_failed : Écriture par cookie sans jeton anti-CSRF valable (CloisonOS-API-CSRF-Token).",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -718,6 +754,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_header : En-tête CloisonOS-* qu'un client n'a pas à envoyer, ou répété (errors[].parameter : son nom, jamais sa valeur).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.invalid_header"
                 }
               }
             }
@@ -807,6 +853,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Whoami"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_header : En-tête CloisonOS-* qu'un client n'a pas à envoyer, ou répété (errors[].parameter : son nom, jamais sa valeur).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.invalid_header"
                 }
               }
             }
@@ -1152,7 +1208,7 @@
           },
           "parameter": {
             "type": "string",
-            "description": "Paramètre du chemin ou de la requête : enclave, tunnel…"
+            "description": "Paramètre du chemin ou de la requête (enclave, tunnel…), ou nom d'en-tête (invalid_header)."
           },
           "pointer": {
             "type": "string",
@@ -1181,6 +1237,7 @@
               "invalid_body",
               "invalid_field",
               "invalid_parameter",
+              "invalid_header",
               "invalid_reference",
               "reserved_name",
               "unauthenticated",
@@ -1282,7 +1339,7 @@
         ]
       },
       "Problem.csrf_failed": {
-        "description": "Écriture par cookie sans jeton anti-CSRF valable (X-CSRF-Token).",
+        "description": "Écriture par cookie sans jeton anti-CSRF valable (CloisonOS-API-CSRF-Token).",
         "allOf": [
           {
             "$ref": "#/components/schemas/Problem"
@@ -1339,6 +1396,27 @@
               },
               "type": {
                 "const": "https://cloison-os.fr/api/problemes/invalid_field"
+              }
+            }
+          }
+        ]
+      },
+      "Problem.invalid_header": {
+        "description": "En-tête CloisonOS-* qu'un client n'a pas à envoyer, ou répété (errors[].parameter : son nom, jamais sa valeur).",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Problem"
+          },
+          {
+            "properties": {
+              "code": {
+                "const": "invalid_header"
+              },
+              "status": {
+                "const": 400
+              },
+              "type": {
+                "const": "https://cloison-os.fr/api/problemes/invalid_header"
               }
             }
           }
@@ -1626,7 +1704,7 @@
         "properties": {
           "csrf_token": {
             "type": "string",
-            "description": "Jeton anti-CSRF, à joindre en X-CSRF-Token ; transport cookie seulement.",
+            "description": "Jeton anti-CSRF, à joindre en CloisonOS-API-CSRF-Token ; transport cookie seulement.",
             "pattern": "^[A-Za-z0-9_-]{43}$"
           },
           "expires_at": {
@@ -1795,8 +1873,8 @@
       }
     },
     "parameters": {
-      "X-Force-Create": {
-        "name": "X-Force-Create",
+      "CloisonOS-API-Force-Create": {
+        "name": "CloisonOS-API-Force-Create",
         "in": "header",
         "description": "Opération groupée (A32.13) : seule valeur admise true, casse indifférente ; ouvre la limite du corps au-delà de 64 Kio, jusqu'à 2 Mio, sur une route qui admet l'opération groupée. Aucune route v0.",
         "schema": {
@@ -1804,8 +1882,8 @@
           "pattern": "^[Tt][Rr][Uu][Ee]$"
         }
       },
-      "X-Force-Delete": {
-        "name": "X-Force-Delete",
+      "CloisonOS-API-Force-Delete": {
+        "name": "CloisonOS-API-Force-Delete",
         "in": "header",
         "description": "Opération groupée (A32.13) : seule valeur admise true, casse indifférente ; ouvre la limite du corps au-delà de 64 Kio, jusqu'à 2 Mio, sur une route qui admet l'opération groupée. Aucune route v0.",
         "schema": {
@@ -1883,7 +1961,7 @@
       "csrf": {
         "type": "apiKey",
         "description": "Jeton anti-CSRF (csrf_token), exigé avec le cookie sur toute méthode non sûre ; absent ou faux : 403 csrf_failed.",
-        "name": "X-CSRF-Token",
+        "name": "CloisonOS-API-CSRF-Token",
         "in": "header"
       },
       "mtls": {

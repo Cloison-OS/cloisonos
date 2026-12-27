@@ -51,7 +51,7 @@ func (rt route) params() []string {
 // codes rend tous les codes d'erreur que la route peut rendre, dans l'ordre de
 // apiv0.Codes.
 func (rt route) codes() []string {
-	set := map[string]bool{apiv0.CodePayloadTooLarge: true, apiv0.CodeNotInitialized: true}
+	set := map[string]bool{apiv0.CodePayloadTooLarge: true, apiv0.CodeInvalidHeader: true, apiv0.CodeNotInitialized: true}
 	if rt.request != nil {
 		set[apiv0.CodeInvalidBody], set[apiv0.CodeUnsupportedMediaType] = true, true
 	}
@@ -114,7 +114,7 @@ var routes = []route{
 			apiv0.CodeAuthUnavailable}},
 	{method: "DELETE", path: apiv0.PathSession, id: "deleteSession", tag: tagSession,
 		summary:     "Fermer la session",
-		description: "Ferme la session présentée. Par cookie : X-CSRF-Token exigé, cookie effacé (Max-Age=0).",
+		description: "Ferme la session présentée. Par cookie : " + CSRFHeader + " exigé, cookie effacé (Max-Age=0).",
 		session:     (*Server).logout, status: http.StatusNoContent, okDesc: "Session fermée.",
 		headers: []string{hdrSetCookie}},
 	{method: "GET", path: apiv0.PathWhoami, id: "getWhoami", tag: tagSession,
@@ -199,7 +199,7 @@ func (loginResponse) Schema() schema.Object {
 		Fields: map[string]schema.Field{
 			"token": f(tokenField, "Jeton Bearer (32 octets aléatoires en base64url) ; transport bearer seulement. "+
 				"Valable 15 min par défaut, 60 au plus, non renouvelable."),
-			"csrf_token":          f(tokenField, "Jeton anti-CSRF, à joindre en X-CSRF-Token ; transport cookie seulement."),
+			"csrf_token":          f(tokenField, "Jeton anti-CSRF, à joindre en "+CSRFHeader+" ; transport cookie seulement."),
 			"expires_at":          {Description: "Échéance de la session, UTC."},
 			"second_factor":       secondFactorField,
 			"recovery_codes_left": {Description: "Codes de secours restants ; présent après un code de secours.", Min: schema.Int(0)},

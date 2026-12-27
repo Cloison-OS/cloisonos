@@ -10,7 +10,8 @@
 // Chemin de base de l'API, défini ici et nulle part ailleurs (A32.6).
 const BASE = '/api/v0';
 
-const CSRF_HEADER = 'X-CSRF-Token';
+// En-tête du jeton anti-CSRF (norme A43 : CloisonOS-<DOMAINE>-<Nom>).
+const CSRF_HEADER = 'CloisonOS-API-CSRF-Token';
 
 let csrfToken = '';
 

@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+// Client de l'API pour l'interface web (cloisonos#22). Seul module qui connaît
+// les chemins de l'API : les vues n'appellent que les fonctions exportées ici.
+//
+// Session par cookie HttpOnly (transport « cookie ») : le jeton de session n'est
+// jamais lisible par ce script. Le jeton anti-CSRF, rendu à l'ouverture et par
+// whoami, n'est gardé qu'en mémoire.
+
+// Chemin de base de l'API, défini ici et nulle part ailleurs. Il passera à
+// « /api/v0 » avec la mise en conformité A32 (cloisonos#46).
+const BASE = '/v0';
+
+const CSRF_HEADER = 'X-CSRF-Token';
+
+let csrfToken = '';
+
+// Erreur rendue par l'API ou par le réseau. status vaut 0 si l'API n'a pas
+// répondu ; code est le code stable de l'erreur ; retryAfter est en secondes.
+export class ApiError extends Error {
+  constructor(status, code, message, retryAfter = 0) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.code = code;
+    this.retryAfter = retryAfter;
+  }
+}
+
+// Lit une erreur au format RFC 9457 (application/problem+json : code, detail,
+// title), cible de la révision A32, ou au format actuel ({error, message}).
+async function readError(resp) {
+  let code = '';
+  let message = '';
+  const type = resp.headers.get('Content-Type') || '';
+  if (type.includes('json')) {
+    try {
+      const body = await resp.json();
+      code = String(body.code || body.error || '');
+      message = String(body.detail || body.title || body.message || '');
+    } catch {
+      // Corps illisible : le statut suffit.
+    }
+  }
+  const retryAfter = Number.parseInt(resp.headers.get('Retry-After') || '0', 10) || 0;
+  return new ApiError(resp.status, code, message || `Erreur ${resp.status}.`, retryAfter);
+}
+
+async function call(method, path, body) {
+  const headers = { Accept: 'application/json' };
+  if (body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+  }
+  if (method !== 'GET' && csrfToken) {
+    headers[CSRF_HEADER] = csrfToken;
+  }
+  let resp;
+  try {
+    resp = await fetch(BASE + path, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      credentials: 'same-origin',
+      cache: 'no-store',
+      redirect: 'error',
+      referrerPolicy: 'no-referrer',
+    });
+  } catch {
+    throw new ApiError(0, 'network', "L'API ne répond pas.");
+  }
+  if (!resp.ok) {
+    throw await readError(resp);
+  }
+  return resp.status === 204 ? null : resp.json();
+}
+
+// Ouvre une session. code : TOTP ou code de secours.
+export async function login(user, password, code) {
+  const session = await call('POST', '/session', { user, password, code, transport: 'cookie' });
+  csrfToken = session.csrf_token || '';
+  return session;
+}
+
+// Ferme la session ; le jeton anti-CSRF est oublié même si l'API ne répond pas.
+export async function logout() {
+  try {
+    await call('DELETE', '/session');
+  } finally {
+    csrfToken = '';
+  }
+}
+
+// Identité de la session en cours ; retrouve le jeton anti-CSRF après un
+// rechargement de la page.
+export async function whoami() {
+  const who = await call('GET', '/whoami');
+  csrfToken = who.csrf_token || '';
+  return who;
+}
+
+// État de l'appliance.
+export function status() {
+  return call('GET', '/status');
+}

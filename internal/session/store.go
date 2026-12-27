@@ -7,6 +7,7 @@
 package session
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -120,3 +121,12 @@ func (s *Store) Len() int {
 
 // Equal compare deux jetons en temps constant (utile aux appelants).
 func Equal(a, b string) bool { return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1 }
+
+// CSRFToken dérive du jeton de session le jeton anti-CSRF de l'interface web
+// (cloisonos#22) : HMAC-SHA-256 à sens unique, rien à conserver côté serveur. Le
+// connaître ne donne ni le jeton de session ni son empreinte.
+func CSRFToken(token string) string {
+	m := hmac.New(sha256.New, []byte(token))
+	m.Write([]byte("cloison-csrf-v0"))
+	return base64.RawURLEncoding.EncodeToString(m.Sum(nil))
+}

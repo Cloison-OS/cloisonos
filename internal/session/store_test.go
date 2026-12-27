@@ -74,3 +74,17 @@ func TestStoresOnlyHash(t *testing.T) {
 		}
 	}
 }
+
+func TestCSRFToken(t *testing.T) {
+	s, _ := New(DefaultTTL)
+	a, _ := s.Create(Session{User: "alice"})
+	b, _ := s.Create(Session{User: "alice"})
+	ca, cb := CSRFToken(a), CSRFToken(b)
+	if len(ca) != 43 || ca == a || ca == cb || ca != CSRFToken(a) {
+		t.Fatalf("jeton anti-CSRF : %d caractères, stable=%v, distinct=%v", len(ca), ca == CSRFToken(a), ca != cb)
+	}
+	// Le jeton anti-CSRF n'ouvre pas de session.
+	if _, ok := s.Get(ca); ok {
+		t.Fatal("jeton anti-CSRF accepté comme jeton de session")
+	}
+}

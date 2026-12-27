@@ -5,6 +5,10 @@
 // whoami et status en lecture seule, et lecture des objets automatiques par parent
 // (ADR-0034, section « Automatiques »). Aucune écriture de configuration.
 //
+// La session se transporte de deux façons, au choix du client à l'ouverture :
+// jeton Bearer (CLI, automates) ou cookie HttpOnly avec jeton anti-CSRF (interface
+// web, cloisonos#22). Les fichiers de l'interface web sont servis à la racine.
+//
 // Un objet se désigne par son identifiant numérique ou par son UUID, au choix
 // (ADR-0034, révision du 2026-12-24, § 1) : /v0/enclaves/2/tunnels/42 et
 // /v0/enclaves/<uuid>/tunnels/<uuid> sont la même ressource.
@@ -42,6 +46,10 @@ type AutomaticSource interface {
 	Automatic(enclave, tunnel string) (parents []tunnelapply.Parent, found bool)
 }
 
+// apiPrefix : préfixe des routes de l'API ; tout autre chemin relève de
+// l'interface web. Il passera à « /api/v0/ » (A32.6, cloisonos#46).
+const apiPrefix = "/v0/"
+
 // MaxBody borne le corps des requêtes JSON.
 const MaxBody = 4096
 
@@ -57,11 +65,13 @@ type Server struct {
 	Automatic AutomaticSource
 	// Floor : durée minimale d'une réponse à POST /v0/session, succès ou échec.
 	Floor time.Duration
-	// Web : fichiers statiques de l'interface web (cloisonos#22) ; nil si absent.
+	// Web : fichiers statiques de l'interface web (cloisonos#22, paquet webui) ;
+	// nil : aucune interface web.
 	Web http.Handler
 	// Ready dit si l'appliance est initialisée (compte initial créé sur la console,
 	// B29) ; tant qu'elle ne l'est pas, toute requête reçoit 503 not_initialized,
-	// sans atteindre aucune route ni cloison-authd. nil : toujours prête (tests).
+	// sans atteindre aucune route ni cloison-authd ; seuls les fichiers statiques
+	// de l'interface web restent servis. nil : toujours prête (tests).
 	Ready func() bool
 
 	sleep func(context.Context, time.Duration)
@@ -100,17 +110,25 @@ func (s *Server) Handler() http.Handler {
 		}
 		writeError(w, http.StatusNotFound, "not_found", "Ressource inconnue.")
 	})
+	// Sans méthode dans le motif : « GET / » entrerait en conflit avec « /v0/ »
+	// (ServeMux). Le paquet webui refuse lui-même ce qui n'est ni GET ni HEAD.
 	if s.Web != nil {
-		mux.Handle("GET /", webHeaders(s.Web))
+		mux.Handle("/", webHeaders(s.Web))
 	}
 	return apiHeaders(s.initialized(mux))
 }
 
 // initialized ferme l'API tant que l'appliance n'est pas initialisée (B29,
 // cloisonos#17) : même réponse pour toute route, avant tout traitement.
+//
+// Seule exception, quand une interface web est branchée : ses fichiers statiques
+// restent servis, pour qu'elle dise elle-même que l'appliance n'est pas
+// initialisée (cloisonos#22, A37). Ils sont publics, identiques pour tous et sans
+// donnée ; les servir n'atteint aucune route de l'API ni cloison-authd.
 func (s *Server) initialized(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.Ready != nil && !s.Ready() {
+		static := s.Web != nil && !strings.HasPrefix(r.URL.Path, apiPrefix)
+		if s.Ready != nil && !s.Ready() && !static {
 			w.Header().Set("Retry-After", "30")
 			writeError(w, http.StatusServiceUnavailable, "not_initialized",
 				"Appliance non initialisée : le compte initial se crée sur la console.")
@@ -129,7 +147,7 @@ func apiHeaders(h http.Handler) http.Handler {
 		hd.Set("Referrer-Policy", "no-referrer")
 		hd.Set("Cross-Origin-Opener-Policy", "same-origin")
 		hd.Set("Cross-Origin-Resource-Policy", "same-origin")
-		if strings.HasPrefix(r.URL.Path, "/v0/") {
+		if strings.HasPrefix(r.URL.Path, apiPrefix) {
 			hd.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
 			hd.Set("Cache-Control", "no-store")
 		}
@@ -137,12 +155,22 @@ func apiHeaders(h http.Handler) http.Handler {
 	})
 }
 
-// webHeaders : CSP de l'interface web, sans ressource externe ni code en ligne.
+// WebCSP : politique de l'interface web. Tout vient de l'origine même : aucune
+// ressource externe, aucun script ni style en ligne, aucun eval. Les formulaires
+// ne s'envoient que par script (form-action 'none') : sans script, une phrase de
+// passe ne part jamais dans une URL. Le DOM ne reçoit que du texte
+// (require-trusted-types-for).
+const WebCSP = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; " +
+	"connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'; " +
+	"require-trusted-types-for 'script'"
+
+// webHeaders : en-têtes propres à l'interface web, en plus de ceux d'apiHeaders.
 func webHeaders(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; "+
-			"style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; "+
-			"base-uri 'none'; frame-ancestors 'none'")
+		hd := w.Header()
+		hd.Set("Content-Security-Policy", WebCSP)
+		hd.Set("X-Frame-Options", "DENY")
+		hd.Set("Permissions-Policy", "camera=(), geolocation=(), microphone=(), payment=(), usb=()")
 		h.ServeHTTP(w, r)
 	})
 }
@@ -171,14 +199,31 @@ func origin(r *http.Request) string {
 	return host
 }
 
+// Transports de la session, champ « transport » de POST /v0/session.
+const (
+	transportBearer = "bearer" // défaut : jeton rendu dans le corps
+	transportCookie = "cookie" // interface web : cookie HttpOnly et jeton anti-CSRF
+)
+
+// SessionCookie : cookie de session de l'interface web. Le préfixe __Host- impose
+// au navigateur Secure, Path=/ et l'absence de Domain.
+const SessionCookie = "__Host-cloison-session"
+
+// CSRFHeader porte le jeton anti-CSRF des requêtes authentifiées par cookie.
+const CSRFHeader = "X-CSRF-Token"
+
 type loginRequest struct {
-	User     string `json:"user"`
-	Password string `json:"password"`
-	Code     string `json:"code"`
+	User      string `json:"user"`
+	Password  string `json:"password"`
+	Code      string `json:"code"`
+	Transport string `json:"transport"`
 }
 
 type loginResponse struct {
-	Token             string    `json:"token"`
+	// Token : transport « bearer » seulement ; avec « cookie », le jeton n'est
+	// jamais lisible par un script.
+	Token             string    `json:"token,omitempty"`
+	CSRFToken         string    `json:"csrf_token,omitempty"`
 	ExpiresAt         time.Time `json:"expires_at"`
 	SecondFactor      string    `json:"second_factor"`
 	RecoveryCodesLeft *int      `json:"recovery_codes_left,omitempty"`
@@ -210,6 +255,14 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { req.Password, req.Code = "", "" }()
+	if req.Transport == "" {
+		req.Transport = transportBearer
+	}
+	if req.Transport != transportBearer && req.Transport != transportCookie {
+		writeError(w, http.StatusBadRequest, "bad_request",
+			"Transport attendu : « bearer » ou « cookie ».")
+		return
+	}
 
 	if b, until := s.PerOrigin.Blocked("o:" + org); b {
 		s.limited(w, org, req.User, "origin", until)
@@ -232,7 +285,13 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		token, sess := s.Sessions.Create(session.Session{User: req.User, Recovery: res.Recovery,
 			RecoveryLeft: res.RecoveryLeft, Origin: org})
 		factor := "totp"
-		resp := loginResponse{Token: token, ExpiresAt: sess.Expires.UTC(), SecondFactor: factor}
+		resp := loginResponse{ExpiresAt: sess.Expires.UTC(), SecondFactor: factor}
+		if req.Transport == transportCookie {
+			setSessionCookie(w, token, int(time.Until(sess.Expires).Seconds()))
+			resp.CSRFToken = session.CSRFToken(token)
+		} else {
+			resp.Token = token
+		}
 		if res.Recovery {
 			factor = "recovery"
 			resp.SecondFactor = factor
@@ -240,7 +299,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 			resp.RecoveryCodesLeft = &n
 		}
 		s.Audit.Event("session.opened", "user", req.User, "origin", org, "factor", factor,
-			"expires", sess.Expires.UTC().Format(time.RFC3339))
+			"expires", sess.Expires.UTC().Format(time.RFC3339), "transport", req.Transport)
 		if res.Recovery {
 			s.Audit.Event("recovery_code.used", "user", req.User, "origin", org,
 				"left", strconv.Itoa(res.RecoveryLeft))
@@ -266,15 +325,33 @@ func (s *Server) limited(w http.ResponseWriter, org, user, key string, until tim
 		"Trop d'essais. Réessayez plus tard.")
 }
 
-type authed struct {
-	token string
-	sess  session.Session
+// setSessionCookie pose le cookie de session pour maxAge secondes, ou l'efface si
+// maxAge est négatif. Secure, HttpOnly, SameSite=Strict ; durée bornée par celle
+// de la session, non renouvelable.
+func setSessionCookie(w http.ResponseWriter, token string, maxAge int) {
+	http.SetCookie(w, &http.Cookie{Name: SessionCookie, Value: token, Path: "/", MaxAge: maxAge,
+		Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode})
 }
 
-// withSession exige un jeton Bearer valide.
+type authed struct {
+	token  string
+	sess   session.Session
+	cookie bool // session portée par le cookie (interface web)
+}
+
+// withSession exige une session valide : jeton Bearer, sinon cookie de session.
+// L'en-tête Authorization, s'il est présent, l'emporte et le cookie est ignoré.
+// Avec le cookie, que le navigateur joint de lui-même, toute méthode qui n'est pas
+// sûre (RFC 9110 § 9.2.1) exige en plus le jeton anti-CSRF.
 func (s *Server) withSession(h func(http.ResponseWriter, *http.Request, authed)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		a := authed{}
 		tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok && r.Header.Get("Authorization") == "" {
+			if c, err := r.Cookie(SessionCookie); err == nil {
+				tok, ok, a.cookie = c.Value, true, true
+			}
+		}
 		if !ok {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="cloisonos"`)
 			writeError(w, http.StatusUnauthorized, "unauthenticated", "Session requise.")
@@ -282,16 +359,30 @@ func (s *Server) withSession(h func(http.ResponseWriter, *http.Request, authed))
 		}
 		sess, ok := s.Sessions.Get(tok)
 		if !ok {
+			if a.cookie {
+				setSessionCookie(w, "", -1)
+			}
 			w.Header().Set("WWW-Authenticate", `Bearer realm="cloisonos", error="invalid_token"`)
 			writeError(w, http.StatusUnauthorized, "invalid_token", "Session inconnue ou expirée.")
 			return
 		}
-		h(w, r, authed{token: tok, sess: sess})
+		safe := r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions
+		if a.cookie && !safe && !session.Equal(r.Header.Get(CSRFHeader), session.CSRFToken(tok)) {
+			s.Audit.Event("session.csrf_refused", "user", sess.User, "origin", origin(r),
+				"method", r.Method, "path", r.URL.Path)
+			writeError(w, http.StatusForbidden, "csrf_failed", "Jeton anti-CSRF absent ou invalide.")
+			return
+		}
+		a.token, a.sess = tok, sess
+		h(w, r, a)
 	}
 }
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request, a authed) {
 	s.Sessions.Delete(a.token)
+	if a.cookie {
+		setSessionCookie(w, "", -1)
+	}
 	s.Audit.Event("session.closed", "user", a.sess.User, "origin", origin(r))
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -301,10 +392,16 @@ type whoamiResponse struct {
 	SecondFactor      string    `json:"second_factor"`
 	RecoveryCodesLeft *int      `json:"recovery_codes_left,omitempty"`
 	ExpiresAt         time.Time `json:"expires_at"`
+	// CSRFToken : session par cookie seulement, pour qu'une page rechargée le
+	// retrouve. Une autre origine ne peut pas lire cette réponse (aucun CORS).
+	CSRFToken string `json:"csrf_token,omitempty"`
 }
 
 func (s *Server) whoami(w http.ResponseWriter, r *http.Request, a authed) {
 	resp := whoamiResponse{User: a.sess.User, SecondFactor: "totp", ExpiresAt: a.sess.Expires.UTC()}
+	if a.cookie {
+		resp.CSRFToken = session.CSRFToken(a.token)
+	}
 	if a.sess.Recovery {
 		resp.SecondFactor = "recovery"
 		n := a.sess.RecoveryLeft

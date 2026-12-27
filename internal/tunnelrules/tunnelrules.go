@@ -213,22 +213,6 @@ func (e Enclave) ProbesAnchor() string {
 	return fmt.Sprintf("cloison/enclaves/%d/perimeters/%d/probes", e.ID, e.DefaultPerimeter)
 }
 
-// ParseRef lit la désignation d'un objet dans l'une de ses deux notations :
-// identifiant numérique (décimal, sans zéro de tête) ou UUID canonique.
-func ParseRef(s string) (id uint32, uuid string, ok bool) {
-	if uuidRe.MatchString(s) {
-		return 0, s, true
-	}
-	if s == "" || len(s) > 10 || (len(s) > 1 && s[0] == '0') {
-		return 0, "", false
-	}
-	n, err := strconv.ParseUint(s, 10, 32)
-	if err != nil {
-		return 0, "", false
-	}
-	return uint32(n), "", true
-}
-
 // EnclaveRules est le résultat pour une Enclave.
 type EnclaveRules struct {
 	Enclave Enclave

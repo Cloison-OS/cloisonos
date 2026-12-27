@@ -301,19 +301,3 @@ func TestAncres(t *testing.T) {
 		t.Error("8177 tunnels acceptés")
 	}
 }
-
-func TestParseRef(t *testing.T) {
-	for in, want := range map[string]uint32{"0": 0, "2": 2, "42": 42, "4294967295": 4294967295} {
-		if id, uuid, ok := ParseRef(in); !ok || id != want || uuid != "" {
-			t.Errorf("%q : %d %q %v", in, id, uuid, ok)
-		}
-	}
-	if id, uuid, ok := ParseRef(u1); !ok || id != 0 || uuid != u1 {
-		t.Errorf("UUID : %d %q %v", id, uuid, ok)
-	}
-	for _, in := range []string{"", "042", "00", "-1", "+1", "4294967296", "1e3", " 1", "edge", strings.ToUpper(u1), u1 + "x", "1/2", "*"} {
-		if _, _, ok := ParseRef(in); ok {
-			t.Errorf("%q accepté", in)
-		}
-	}
-}

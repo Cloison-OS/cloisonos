@@ -28,21 +28,37 @@ Le démon tourne sans privilège et refuse de démarrer en root. Il n'écoute qu
 - **Certificat** : émis par la mini-PKI de l'appliance (intermédiaire « services », 90 jours, renouvelé à chaud au dernier tiers de sa vie, voir plus bas). L'API sert la chaîne complète : feuille, intermédiaire et racine, dont la CLI tire la racine par son empreinte (voir la CLI plus bas). Elle journalise à la console l'**empreinte SHA-256 de la racine**, que la CLI épinglera, et écrit la racine publique dans `<data>/root.crt`.
   - `-data` (défaut `/var/db/cloison/api`, 0700) : cache scellé (`seal/`), clé du facteur KEK locale (`seal-local/kek`, ou `-local-kek`) et racine publique (ou `-root-cert`). Les anciennes options `-cert` et `-key` sont obsolètes : le répertoire de `-cert` sert de `-data` si `-data` est absent, et la clé provisoire en clair désignée par `-key` est supprimée.
   - `-hosts` : noms, adresses et plages de l'appliance. Ils forment les contraintes de noms de l'intermédiaire « services » (avec `cloison.internal`) et les noms du certificat de l'API (`api.cloison.internal` si vide). S'ils changent, l'intermédiaire est recertifié et le certificat réémis.
-  - **Flavor** : la KEK locale n'est admise qu'en Flex. La flavor a une seule source, le fichier `/etc/cloison/flavor` (`-flavor`, paquet `internal/flavor`) : absent, illisible ou douteux, elle est Locked. Un binaire compilé avec l'étiquette `locked` est Locked quel que soit le fichier. En Locked, l'API refuse de démarrer tant que les autres facteurs ne sont pas câblés. `GET /v0/status` rend cette flavor, et non plus la variante d'`os-release`, qui n'est qu'un affichage.
+  - **Flavor** : la KEK locale n'est admise qu'en Flex. La flavor a une seule source, le fichier `/etc/cloison/flavor` (`-flavor`, paquet `internal/flavor`) : absent, illisible ou douteux, elle est Locked. Un binaire compilé avec l'étiquette `locked` est Locked quel que soit le fichier. En Locked, l'API refuse de démarrer tant que les autres facteurs ne sont pas câblés. `GET /api/v0/status` rend cette flavor, et non plus la variante d'`os-release`, qui n'est qu'un affichage.
 - **Identifiants** : vérifiés par `cloison-authd` (dépôt helpers), seul composant privilégié. Seuls les membres de `cloison-admin` sont admis ; le compte initial est refusé (console seulement).
-- **Appliance non initialisée** (B29, #17) : tant que le compte initial n'est pas créé sur la console (marqueur `/var/db/cloison-console/initialized` absent ou douteux, `-initialized`, paquet `internal/initstate`), l'API répond **503 `not_initialized`** à toute requête sur ses routes, route inconnue comprise, avant tout traitement : `cloison-authd` n'est jamais interrogé. Seuls les fichiers statiques de l'interface web restent servis, pour qu'elle affiche cet état (A37, proposé). Elle s'ouvre seule dès que la console pose le marqueur (relu à chaque requête et toutes les 5 s, `api.opened` à l'audit), et le reste jusqu'au redémarrage.
+- **Appliance non initialisée** (B29, #17) : tant que le compte initial n'est pas créé sur la console (marqueur `/var/db/cloison-console/initialized` absent ou douteux, `-initialized`, paquet `internal/initstate`), l'API répond **503 `not_initialized`** (erreur RFC 9457, `Retry-After: 30`) à toute requête sur ses routes, route inconnue comprise, avant tout traitement : `cloison-authd` n'est jamais interrogé. Seuls les fichiers statiques de l'interface web restent servis, pour qu'elle affiche cet état (A37, proposé). Elle s'ouvre seule dès que la console pose le marqueur (relu à chaque requête et toutes les 5 s, `api.opened` à l'audit), et le reste jusqu'au redémarrage.
+
+Toutes les routes sont sous **`/api/v0/`** (révision A32 de l'API, #46 ; [référentiel des routes](https://github.com/Cloison-OS/docs/blob/main/docs/architecture/api-routes.md)) ; tout chemin sous `/api/` relève de l'API, le reste de l'interface web, servie à la racine. Les anciennes routes `/v0/…` sont retirées sans alias (`v0` reste instable jusqu'au MVP, ADR-0038). Chemins, codes d'erreur et forme des erreurs : paquet `internal/apiv0`, commun au serveur, à la CLI et aux tests de bout en bout.
 
 | Route | Rôle |
 |---|---|
-| `POST /v0/session` | `{user, password, code}` (TOTP ou code de secours) → jeton de 15 min (60 au plus), non renouvelable ; `transport: "cookie"` pour l'interface web (voir plus bas) |
-| `DELETE /v0/session` | déconnexion |
-| `GET /v0/whoami` | compte, second facteur utilisé, expiration |
-| `GET /v0/status` | version, flavor, heure (synchronisation du noyau, ADR-0030), résolveur DNS (validation DNSSEC, ADR-0031) |
-| `GET /v0/automatic` | objets automatiques (alias et règles en lecture seule), regroupés par parent (ADR-0034) |
-| `GET /v0/enclaves/{enclave}/automatic` | ceux d'une Enclave |
-| `GET /v0/enclaves/{enclave}/tunnels/{tunnel}/automatic` | ceux d'un tunnel |
+| `POST /api/v0/session` | `{user, password, code}` (TOTP ou code de secours) → jeton de 15 min (60 au plus), non renouvelable ; `transport: "cookie"` pour l'interface web (voir plus bas) |
+| `DELETE /api/v0/session` | déconnexion |
+| `GET /api/v0/whoami` | compte, second facteur utilisé, expiration |
+| `GET /api/v0/status` | version, flavor, heure (synchronisation du noyau, ADR-0030), résolveur DNS (validation DNSSEC, ADR-0031) |
+| `GET /api/v0/enclaves/automatic` | objets automatiques (alias et règles en lecture seule), regroupés par parent (ADR-0034) |
+| `GET /api/v0/enclaves/{enclave}/automatic` | ceux d'une Enclave |
+| `GET /api/v0/enclaves/{enclave}/tunnels/{tunnel}/automatic` | ceux d'un tunnel |
 
-**Double notation** (ADR-0034, révision du 2026-12-24, § 1) : un objet se désigne par son identifiant numérique ou par son UUID, au choix. `/v0/enclaves/2/tunnels/42` et `/v0/enclaves/<uuid>/tunnels/<uuid>` sont la même ressource ; les réponses et l'audit portent les deux.
+**Désignation** (A32.1 à A32.4, paquet `internal/naming`) : un objet se désigne dans son parent par son **nom**, son **UUID** (forme longue de 36 caractères ou courte de 32, majuscules admises en entrée) ou son **identifiant numérique** (décimal sans zéro de tête, 0 à 65 535 pour les Enclaves et les tunnels, qui portent une ancre pf). `/api/v0/enclaves/edge/tunnels/paris/automatic`, `/api/v0/enclaves/2/tunnels/117/automatic` et `/api/v0/enclaves/<uuid court>/tunnels/<uuid>/automatic` peuvent désigner la même ressource ; les réponses rendent toujours l'UUID en forme longue, en minuscules, et l'audit porte identifiant et UUID. Un nom compte 1 à 31 caractères (minuscules, chiffres, `-`, `_`), commence par une lettre et n'est jamais un mot réservé (`automatic`, `status`, et les noms des collections : `enclaves`, `interfaces`, `tunnels`, `clients`, `perimeters`, `bindings`, `service-accounts`, `certificates`) : les trois formes ne se recouvrent jamais. Désignation illisible : `400 invalid_reference` ; mot réservé : `400 reserved_name` ; objet inconnu : `404`.
+
+**Erreurs** (RFC 9457) : `application/problem+json`, `{type: "about:blank", title, status, detail, code, errors?}`. Le membre `code` est stable et fait foi pour les clients ; `errors` désigne les champs fautifs du corps (`pointer`, `#/transport`) ou les paramètres (`parameter`, `enclave`). En-têtes conservés : `WWW-Authenticate` (401), `Allow` (405), `Retry-After` (429, 503 `not_initialized`).
+
+| Statut | `code` |
+|---|---|
+| 400 | `invalid_body` (JSON illisible, champ inconnu, second objet), `invalid_field`, `invalid_parameter`, `invalid_reference`, `reserved_name` |
+| 401 | `unauthenticated`, `invalid_token`, `authentication_failed` |
+| 403 | `csrf_failed` |
+| 404, 405 | `not_found`, `method_not_allowed` |
+| 413, 415 | `payload_too_large`, `unsupported_media_type` (`application/json` exigé) |
+| 429 | `too_many_attempts` |
+| 503 | `not_initialized` (appliance non initialisée), `auth_unavailable` (`cloison-authd` indisponible) |
+
+**Tailles des corps** (A32.20) : 4 Kio pour la session, 64 Kio pour un objet, 2 Mio pour une opération groupée ; au-delà, `413 payload_too_large`. **Plafond absolu compilé de 2 Mio** pour toute requête du service web (API et interface web), quel que soit le chemin, posé avant tout routage : refus sur la seule longueur annoncée, sinon lecture coupée au plafond (`Content-Length` absent ou faux compris). Tout corps JSON passe par une seule fonction (`decodeBody` : taille, `application/json`, champs inconnus et données après la valeur refusés), point d'accroche du validateur strict à venir (I-JSON, RFC 7493).
 
 **Règles de connexion** :
 - Les échecs reçoivent tous la même réponse (401), avec un délai plancher de 1,5 s : on ne peut savoir ni le motif ni si le compte existe. Le motif réel va à l'audit.
@@ -50,7 +66,7 @@ Le démon tourne sans privilège et refuse de démarrer en root. Il n'écoute qu
 
 **Audit** : journal `LOG_AUTH`, au format `event=… clé=valeur`. Il ne contient jamais de phrase de passe, de code ni de jeton. Côté serveur, seule l'empreinte SHA-256 des jetons est gardée.
 
-**En-têtes** : HSTS, CSP fermée (`default-src 'none'`), `no-store`, `nosniff`, `no-referrer`.
+**En-têtes** : HSTS, CSP fermée (`default-src 'none'`), `no-store`, `nosniff`, `no-referrer`, sur tout chemin sous `/api/`.
 
 ### Interface web (#22)
 
@@ -62,7 +78,7 @@ Squelette v0, hors MVP Flex : connexion, écran « appliance non initialisée »
   |---|---|
   | `index.html` | tout le balisage : navigation latérale, barre d'état, vues de connexion, « non initialisée » et d'état |
   | `css/cloison.css` | styles, couleurs du kit de marque, thème clair ou sombre selon le système, densité, tiroir sur petite largeur |
-  | `js/api.js` | client de l'API, **seul module qui connaît ses chemins** (constante `BASE`, à passer à `/api/v0` avec #46) ; erreurs lues au format RFC 9457 ou au format actuel |
+  | `js/api.js` | client de l'API, **seul module qui connaît ses chemins** (constante `BASE`, `/api/v0`) ; erreurs lues au format RFC 9457 (`code`, `detail`) |
   | `js/app.js` | point d'entrée : choisit la vue selon l'état de l'appliance et la session |
   | `js/layout.js` | densité réglable, tiroir de navigation, barre d'état |
   | `js/login.js` | connexion en deux étapes (compte et phrase de passe, puis TOTP ou code de secours), une seule requête |
@@ -71,7 +87,7 @@ Squelette v0, hors MVP Flex : connexion, écran « appliance non initialisée »
 
 - **Mise en page** (ADR-0039) : navigation latérale groupée (Supervision, Réseau, Système ; les sections dont les routes n'existent pas encore sont annoncées « à venir », sans lien), barre d'état permanente (hôte, flavor et version, heure, DNS, fin de session), contenu en cartes. Densité au choix, 16 px ou 14 px, gardée par le navigateur (`localStorage`, clé `cloison.densite`). Le mobile est une cible : sous 48 rem, la navigation devient un tiroir (bouton Menu, fermeture par Fermer, Échap ou le voile) et l'état tient sur une ligne à faire défiler ; aucune prise de focus ne fait défiler la page.
 - **Appliance non initialisée** : tant que le compte initial n'est pas créé sur la console, les routes de l'API répondent `503 not_initialized`, mais les fichiers statiques de l'interface restent servis ; elle affiche alors « Appliance non initialisée », distinct de l'API indisponible, et revérifie toutes les 30 s.
-- **Session** : `POST /v0/session` avec `transport: "cookie"` pose le cookie `__Host-cloison-session` (`Secure`, `HttpOnly`, `SameSite=Strict`, durée de la session, non renouvelable) et rend un jeton anti-CSRF (`csrf_token`) à la place du jeton de session, qu'aucun script ne peut lire. `GET /v0/whoami` rend ce jeton anti-CSRF à une page rechargée. Avec le cookie, toute méthode autre que `GET` et `HEAD` exige l'en-tête `X-CSRF-Token`, sinon `403`. Le jeton Bearer reste le transport par défaut : rien ne change pour la CLI, et l'en-tête `Authorization` l'emporte sur le cookie.
+- **Session** : `POST /api/v0/session` avec `transport: "cookie"` pose le cookie `__Host-cloison-session` (`Secure`, `HttpOnly`, `SameSite=Strict`, durée de la session, non renouvelable) et rend un jeton anti-CSRF (`csrf_token`) à la place du jeton de session, qu'aucun script ne peut lire. `GET /api/v0/whoami` rend ce jeton anti-CSRF à une page rechargée. Avec le cookie, toute méthode autre que `GET` et `HEAD` exige l'en-tête `X-CSRF-Token`, sinon `403`. Le jeton Bearer reste le transport par défaut : rien ne change pour la CLI, et l'en-tête `Authorization` l'emporte sur le cookie.
 - **Compte initial** : refusé comme par la CLI (console seulement), puisque `cloison-authd` écarte tout compte hors de `cloison-admin`.
 - **En-têtes** : CSP sans `unsafe-inline` ni `unsafe-eval` (`default-src 'none'`, scripts, styles et images de l'origine seulement, `form-action 'none'`, `frame-ancestors 'none'`, `require-trusted-types-for 'script'`), `X-Frame-Options: DENY`, `Permissions-Policy`, en plus des en-têtes communs. Fichiers en `no-cache` avec `ETag`.
 - **Tests** : `internal/webui` (service des fichiers, sources conformes à la CSP, accessibilité de base, chemins de l'API dans un seul module, garde-fous du mobile) et `internal/api` (cookie, anti-CSRF, compte refusé, en-têtes, fichiers servis avant l'initialisation).
@@ -447,9 +463,9 @@ Trois paquets, sans privilège. Seul `cloison-pfd` (dépôt helpers) touche à p
   - **Alerte** : au troisième échec consécutif d'un nom (valeur **proposée**, `AlertAfter`), une alerte `tunnel.alias.stale` est émise, une seule par panne : niveau `LOG_ALERT`, champ `level=alert`, distincte des lignes d'information `tunnel.alias.resolve_failed` de chaque essai. La fin de la panne donne `tunnel.alias.recovered`.
   - **Limite des ancres** : relevée par `LIMIT anchors` avant le premier chargement qui la dépasse, jamais abaissée, redemandée à chaque `Apply`.
   - **Audit** : `tunnel.rules.loaded`, `.flushed`, `.refused`, `.failed` ; `tunnel.alias.resolved`, `.updated`, `.address` (une ligne par adresse ajoutée ou retirée), `.resolve_failed`, `.stale`, `.recovered` ; `pf.limit.anchors`. Chaque ligne désigne l'Enclave et le tunnel sous leurs deux notations : `enclave_id`, `enclave_uuid`, `parent_id`, `parent_uuid`.
-  - `Automatic` rend les objets automatiques par parent, pour les routes `…/automatic` ; l'Enclave et le tunnel s'y désignent par identifiant numérique ou par UUID.
+  - `Automatic` rend les objets automatiques par parent, pour les routes `…/automatic` ; l'Enclave et le tunnel s'y désignent par nom, UUID ou identifiant numérique (`naming.Ref`, déjà validée par l'API). Le nom affiché d'un tunnel qui ne suit pas les règles de nom ne le désigne pas ; la validation des noms à la déclaration viendra avec les routes de déclaration.
 
-`cloison-apid` n'instancie pas encore le `Manager` : il n'y a pas encore de déclaration de tunnels dans l'API. `GET /v0/automatic` rend donc une liste vide, et les routes par Enclave répondent 404.
+`cloison-apid` n'instancie pas encore le `Manager` : il n'y a pas encore de déclaration de tunnels dans l'API. `GET /api/v0/enclaves/automatic` rend donc une liste vide, et les routes par Enclave répondent 404.
 
 ## Cache scellé : `internal/seal` (ADR-0015, A3)
 

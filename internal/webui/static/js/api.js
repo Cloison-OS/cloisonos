@@ -7,9 +7,8 @@
 // jamais lisible par ce script. Le jeton anti-CSRF, rendu à l'ouverture et par
 // whoami, n'est gardé qu'en mémoire.
 
-// Chemin de base de l'API, défini ici et nulle part ailleurs. Il passera à
-// « /api/v0 » avec la mise en conformité A32 (cloisonos#46).
-const BASE = '/v0';
+// Chemin de base de l'API, défini ici et nulle part ailleurs (A32.6).
+const BASE = '/api/v0';
 
 const CSRF_HEADER = 'X-CSRF-Token';
 
@@ -27,17 +26,18 @@ export class ApiError extends Error {
   }
 }
 
-// Lit une erreur au format RFC 9457 (application/problem+json : code, detail,
-// title), cible de la révision A32, ou au format actuel ({error, message}).
+// Lit une erreur au format RFC 9457 (application/problem+json) : code stable
+// (« not_initialized », « too_many_attempts »…), explication (detail, à défaut
+// title). Toute autre réponse (passerelle, relais) n'a que son statut.
 async function readError(resp) {
   let code = '';
   let message = '';
-  const type = resp.headers.get('Content-Type') || '';
-  if (type.includes('json')) {
+  const type = (resp.headers.get('Content-Type') || '').split(';')[0].trim();
+  if (type === 'application/problem+json') {
     try {
       const body = await resp.json();
-      code = String(body.code || body.error || '');
-      message = String(body.detail || body.title || body.message || '');
+      code = typeof body.code === 'string' ? body.code : '';
+      message = String(body.detail || body.title || '');
     } catch {
       // Corps illisible : le statut suffit.
     }
@@ -47,7 +47,7 @@ async function readError(resp) {
 }
 
 async function call(method, path, body) {
-  const headers = { Accept: 'application/json' };
+  const headers = { Accept: 'application/json, application/problem+json' };
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json';
   }

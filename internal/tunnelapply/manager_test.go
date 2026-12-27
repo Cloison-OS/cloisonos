@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Cloison-OS/cloisonos/internal/audit"
+	"github.com/Cloison-OS/cloisonos/internal/naming"
 	"github.com/Cloison-OS/cloisonos/internal/peerdns"
 	"github.com/Cloison-OS/cloisonos/internal/tunnelrules"
 )
@@ -287,7 +288,7 @@ func TestRefus(t *testing.T) {
 	if ev := b.events("tunnel.rules.refused"); len(ev) != 1 {
 		t.Errorf("audit : %v", ev)
 	}
-	if got, _ := b.m.Automatic("", ""); len(got) != 0 {
+	if got, _ := b.m.Automatic(naming.Ref{}, naming.Ref{}); len(got) != 0 {
 		t.Errorf("objets après refus : %+v", got)
 	}
 }
@@ -377,7 +378,7 @@ func TestRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	eq(t, "Apply après mise à jour de l'alias", b.pf.take(), nil)
-	got, _ := b.m.Automatic("2", u1)
+	got, _ := b.m.Automatic(ref(t, "2"), ref(t, u1))
 	if len(got) != 1 || len(got[0].Peers) != 1 || strings.Join(got[0].Peers[0].Addresses, " ") != "203.0.113.99" ||
 		strings.Join(got[0].Objects[0].Entries, " ") != "192.0.2.0/28 203.0.113.99/32" {
 		t.Errorf("objets : %+v", got)
@@ -421,7 +422,7 @@ func TestRefreshEchecs(t *testing.T) {
 			t.Errorf("ligne d'information marquée comme alerte : %s", e)
 		}
 	}
-	if got, _ := b.m.Automatic("", ""); got[0].Peers[0].Failures != 7 || !got[0].Peers[0].Stale || got[0].Peers[0].Addresses[0] != "203.0.113.10" {
+	if got, _ := b.m.Automatic(naming.Ref{}, naming.Ref{}); got[0].Peers[0].Failures != 7 || !got[0].Peers[0].Stale || got[0].Peers[0].Addresses[0] != "203.0.113.10" {
 		t.Errorf("état pendant la panne : %+v", got[0].Peers)
 	}
 
@@ -436,7 +437,7 @@ func TestRefreshEchecs(t *testing.T) {
 	b.clk.add(time.Hour)
 	b.m.Refresh(ctx)
 	eq(t, "appels après adresse refusée", b.pf.take(), nil)
-	if got, _ := b.m.Automatic("", ""); got[0].Peers[0].Addresses[0] != "203.0.113.10" || got[0].Peers[0].Failures != 9 {
+	if got, _ := b.m.Automatic(naming.Ref{}, naming.Ref{}); got[0].Peers[0].Addresses[0] != "203.0.113.10" || got[0].Peers[0].Failures != 9 {
 		t.Errorf("état après adresse refusée : %+v", got[0].Peers)
 	}
 
@@ -445,7 +446,7 @@ func TestRefreshEchecs(t *testing.T) {
 	b.pf.fail = func(string) error { return errors.New("cloison-pfd : helper injoignable") }
 	b.clk.add(time.Hour)
 	b.m.Refresh(ctx)
-	if got, _ := b.m.Automatic("", ""); got[0].Peers[0].Addresses[0] != "203.0.113.10" {
+	if got, _ := b.m.Automatic(naming.Ref{}, naming.Ref{}); got[0].Peers[0].Addresses[0] != "203.0.113.10" {
 		t.Errorf("état après échec du remplacement : %+v", got[0].Peers)
 	}
 	// Tout revient : l'alias est mis à jour, le compteur d'échecs repart de zéro.
@@ -454,7 +455,7 @@ func TestRefreshEchecs(t *testing.T) {
 	b.clk.add(time.Hour)
 	b.m.Refresh(ctx)
 	eq(t, "rétablissement", b.pf.take(), []string{"REPLACE " + a1 + " tun_paris_lyon 203.0.113.50/32 "})
-	if got, _ := b.m.Automatic("", ""); got[0].Peers[0].Failures != 0 || got[0].Peers[0].Stale {
+	if got, _ := b.m.Automatic(naming.Ref{}, naming.Ref{}); got[0].Peers[0].Failures != 0 || got[0].Peers[0].Stale {
 		t.Errorf("échecs après rétablissement : %+v", got[0].Peers)
 	}
 	if ev := b.events("tunnel.alias.recovered"); len(ev) != 1 || !strings.Contains(ev[0], "failures=10") {
@@ -571,7 +572,7 @@ func TestAutomatic(t *testing.T) {
 	if err := b.m.Apply(context.Background(), []tunnelrules.Tunnel{nomad(), site("pair.example.net")}); err != nil {
 		t.Fatal(err)
 	}
-	all, found := b.m.Automatic("", "")
+	all, found := b.m.Automatic(naming.Ref{}, naming.Ref{})
 	if !found || len(all) != 2 || all[0].UUID != u1 || all[0].ID != 41 || all[1].UUID != u3 || all[1].ID != 43 || !all[1].Any || all[0].Any ||
 		all[0].Name != "Paris ↔ Lyon" || all[0].Kind != "tunnel" || all[0].Enclave != (EnclaveRef{ID: 2, UUID: encU, Name: "edge"}) {
 		t.Fatalf("parents : %+v", all)
@@ -590,20 +591,26 @@ func TestAutomatic(t *testing.T) {
 	if last.Anchor != p1 || last.Kind != "rule" {
 		t.Errorf("règle de la sonde : %+v", last)
 	}
-	// Les deux notations, pour l'Enclave comme pour le tunnel.
-	for _, ref := range [][2]string{{"2", "43"}, {"2", u3}, {encU, "43"}, {encU, u3}, {"", u3}, {"", "43"}} {
-		if one, found := b.m.Automatic(ref[0], ref[1]); !found || len(one) != 1 || one[0].UUID != u3 {
-			t.Errorf("%v : %+v %v", ref, one, found)
+	// Les trois formes (nom, UUID long ou court, identifiant numérique), pour
+	// l'Enclave comme pour le tunnel.
+	short := strings.ReplaceAll(u3, "-", "")
+	for _, r := range [][2]string{{"2", "43"}, {"2", u3}, {encU, "43"}, {encU, u3}, {"", u3}, {"", "43"},
+		{"edge", "nomades"}, {"2", "nomades"}, {strings.ReplaceAll(encU, "-", ""), short}, {"edge", strings.ToUpper(short)}} {
+		if one, found := b.m.Automatic(ref(t, r[0]), ref(t, r[1])); !found || len(one) != 1 || one[0].UUID != u3 {
+			t.Errorf("%v : %+v %v", r, one, found)
 		}
 	}
-	for _, e := range []string{"2", encU} {
-		if got, found := b.m.Automatic(e, ""); !found || len(got) != 2 {
+	for _, e := range []string{"2", encU, "edge"} {
+		if got, found := b.m.Automatic(ref(t, e), naming.Ref{}); !found || len(got) != 2 {
 			t.Errorf("Enclave %s : %d %v", e, len(got), found)
 		}
 	}
-	for _, ref := range [][2]string{{"2", "42"}, {"2", u2}, {"3", ""}, {u1, ""}, {"3", "43"}, {"edge", ""}, {"2", "x"}} {
-		if none, found := b.m.Automatic(ref[0], ref[1]); found || none == nil || len(none) != 0 {
-			t.Errorf("%v : %+v %v", ref, none, found)
+	// Le nom affiché d'un tunnel qui ne suit pas les règles de nom ne le désigne
+	// pas : seuls son UUID et son identifiant le désignent.
+	for _, r := range [][2]string{{"2", "42"}, {"2", u2}, {"3", ""}, {u1, ""}, {"3", "43"}, {"mgmt", ""}, {"2", "x"},
+		{"system", "nomades"}, {"2", "paris"}} {
+		if none, found := b.m.Automatic(ref(t, r[0]), ref(t, r[1])); found || none == nil || len(none) != 0 {
+			t.Errorf("%v : %+v %v", r, none, found)
 		}
 	}
 	// Identifiant numérique changé pour un UUID connu : refusé.
@@ -645,4 +652,17 @@ func TestRun(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Run ne s'arrête pas")
 	}
+}
+
+// ref lit une désignation de test ; vide : aucune.
+func ref(t *testing.T, s string) naming.Ref {
+	t.Helper()
+	if s == "" {
+		return naming.Ref{}
+	}
+	r, err := naming.ParseRef(s, naming.MaxAnchorID)
+	if err != nil {
+		t.Fatalf("%q : %v", s, err)
+	}
+	return r
 }

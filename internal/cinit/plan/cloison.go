@@ -201,7 +201,7 @@ func readTunnel(n *yaml.Node) (Tunnel, *Error) {
 			return t, unknownKey(e)
 		}
 	}
-	if !tunnelRe.MatchString(t.Name) {
+	if !validName(t.Name) {
 		return t, fail("tunnel_name_invalid", n)
 	}
 	if !profileRe.MatchString(t.Profile) {

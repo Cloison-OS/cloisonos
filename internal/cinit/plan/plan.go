@@ -19,6 +19,7 @@ import (
 	"strings"
 
 	"github.com/Cloison-OS/cloisonos/internal/cinit/ifsel"
+	"github.com/Cloison-OS/cloisonos/internal/naming"
 )
 
 // Tailles maximales des données d'entrée et du plan.
@@ -225,13 +226,17 @@ var (
 	labelRe      = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 	eventNameRe  = regexp.MustCompile(`^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*){1,4}$`)
 	enclaveRe    = regexp.MustCompile(`^[a-z][a-z0-9-]{0,30}$`)
-	tunnelRe     = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}$`)
 	profileRe    = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,62}@[0-9A-Za-z][0-9A-Za-z.-]{0,31}$`)
 	accountRe    = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,31}$`)
 )
 
 // ValidEnclaveName dit si s a la forme d'un nom d'Enclave (réservés compris).
 func ValidEnclaveName(s string) bool { return enclaveRe.MatchString(s) }
+
+// validName : règles de nom de l'API (A32.3, paquet naming), que l'API appliquera
+// à la présentation de la déclaration : un nom qu'elle refuserait est refusé dès
+// la lecture, plutôt que de laisser la déclaration en attente sans fin.
+func validName(s string) bool { return naming.CheckName(s) == nil }
 
 // ValidInstanceID dit si s peut servir d'identifiant d'instance.
 func ValidInstanceID(s string) bool { return instanceIDRe.MatchString(s) }
@@ -452,7 +457,7 @@ func (d *Declaration) Validate() error {
 	}
 	names := make(map[string]bool)
 	for _, e := range d.Enclaves {
-		if !enclaveRe.MatchString(e.Name) || reservedEnclaves[e.Name] {
+		if !enclaveRe.MatchString(e.Name) || reservedEnclaves[e.Name] || !validName(e.Name) {
 			return &Error{Code: "enclave_name_invalid"}
 		}
 		if names[e.Name] {
@@ -472,7 +477,7 @@ func (d *Declaration) Validate() error {
 		}
 		tn := make(map[string]bool)
 		for _, t := range e.Tunnels {
-			if !tunnelRe.MatchString(t.Name) {
+			if !validName(t.Name) {
 				return &Error{Code: "tunnel_name_invalid"}
 			}
 			if !profileRe.MatchString(t.Profile) {

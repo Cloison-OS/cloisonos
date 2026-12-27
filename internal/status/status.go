@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 // Package status assemble l'état en lecture seule de l'appliance pour
-// GET /v0/status : version et flavor, heure (ADR-0030), DNS (ADR-0031).
+// GET /api/v0/status : version et flavor, heure (ADR-0030), DNS (ADR-0031).
 package status
 
 import (
@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-// Status est la réponse de GET /v0/status.
+// Status est la réponse de GET /api/v0/status.
 type Status struct {
 	Product  string    `json:"product"`
 	Version  string    `json:"version"`

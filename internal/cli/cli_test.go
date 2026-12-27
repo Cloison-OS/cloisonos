@@ -666,7 +666,7 @@ func TestUnreachable(t *testing.T) {
 	b := newBench(t, session.DefaultTTL)
 	b.addr = "127.0.0.1:1"
 	r := b.run(goodPass+"\n"+goodCode+"\n", "-user", "alice", "-timeout", "5s", "status")
-	if r.code != ExitFailure || !strings.Contains(r.errOut, "cloison : API injoignable : ") || strings.Contains(r.errOut, "/v0/") {
+	if r.code != ExitFailure || !strings.Contains(r.errOut, "cloison : API injoignable : ") || strings.Contains(r.errOut, "/api/v0/") {
 		t.Fatalf("code %d\n%s", r.code, r.errOut)
 	}
 }

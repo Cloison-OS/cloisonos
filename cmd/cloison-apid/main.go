@@ -35,6 +35,7 @@ import (
 	"github.com/Cloison-OS/cloisonos/internal/ratelimit"
 	"github.com/Cloison-OS/cloisonos/internal/session"
 	"github.com/Cloison-OS/cloisonos/internal/status"
+	"github.com/Cloison-OS/cloisonos/internal/webui"
 )
 
 // version est fixée à la compilation (-ldflags "-X main.version=…").
@@ -60,7 +61,6 @@ func main() {
 		flavorFile = flag.String("flavor", flavor.DefaultFile, "fichier de flavor (Flex ou Locked ; Locked s'il est absent ou douteux)")
 		dnsServer  = flag.String("dns-server", "127.0.0.1:53", "résolveur local sondé par status")
 		dnsProbe   = flag.String("dns-probe", "fdn.fr", "nom résolu par la sonde DNS")
-		webDir     = flag.String("web", "", "répertoire de l'interface web (vide : aucune)")
 		initMarker = flag.String("initialized", initstate.DefaultMarker, "marqueur de l'appliance initialisée (compte initial créé sur la console) ; API fermée sans lui")
 		showVer    = flag.Bool("version", false, "affiche la version")
 	)
@@ -171,13 +171,9 @@ func main() {
 		Audit:     aud,
 		Floor:     *floor,
 		Ready:     gate.Open,
-	}
-	if *webDir != "" {
-		root, err := os.OpenRoot(*webDir)
-		if err != nil {
-			log.Fatalf("interface web : %v", err)
-		}
-		srv.Web = http.FileServerFS(root.FS())
+		// Interface web embarquée dans le binaire (cloisonos#22) : aucun répertoire
+		// à servir, rien à activer ni à remplacer sur l'appliance.
+		Web: webui.Handler(),
 	}
 
 	hs := &http.Server{

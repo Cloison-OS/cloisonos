@@ -34,7 +34,7 @@ Le démon tourne sans privilège et refuse de démarrer en root. Il n'écoute qu
 
 | Route | Rôle |
 |---|---|
-| `POST /v0/session` | `{user, password, code}` (TOTP ou code de secours) → jeton de 15 min (60 au plus), non renouvelable |
+| `POST /v0/session` | `{user, password, code}` (TOTP ou code de secours) → jeton de 15 min (60 au plus), non renouvelable ; `transport: "cookie"` pour l'interface web (voir plus bas) |
 | `DELETE /v0/session` | déconnexion |
 | `GET /v0/whoami` | compte, second facteur utilisé, expiration |
 | `GET /v0/status` | version, flavor, heure (synchronisation du noyau, ADR-0030), résolveur DNS (validation DNSSEC, ADR-0031) |
@@ -51,6 +51,27 @@ Le démon tourne sans privilège et refuse de démarrer en root. Il n'écoute qu
 **Audit** : journal `LOG_AUTH`, au format `event=… clé=valeur`. Il ne contient jamais de phrase de passe, de code ni de jeton. Côté serveur, seule l'empreinte SHA-256 des jetons est gardée.
 
 **En-têtes** : HSTS, CSP fermée (`default-src 'none'`), `no-store`, `nosniff`, `no-referrer`.
+
+### Interface web (#22)
+
+Premier jet du squelette v0, hors MVP Flex : une page de connexion et une page d'état en lecture seule. L'interface est un client de l'API comme la CLI ([ADR-0038](https://github.com/Cloison-OS/docs/blob/main/docs/decisions/ADR-0038-api-reference-contract-first.md)) : elle n'a ni route ni format à elle.
+
+- **Fichiers** : `internal/webui/static/`, embarqués dans `cloison-apid` (`go:embed`) et servis à la racine, derrière le même TLS (ADR-0025 § 5). HTML, CSS et modules ES natifs : pas de framework, pas de Node ni d'étape de construction, aucune ressource externe. Rien n'est lu sur le disque de l'appliance ; l'option `-web` disparaît.
+
+  | Fichier | Rôle |
+  |---|---|
+  | `index.html` | tout le balisage : bandeau, vue de connexion, vue d'état |
+  | `css/cloison.css` | styles, couleurs du kit de marque, thème clair ou sombre selon le système |
+  | `js/api.js` | client de l'API, **seul module qui connaît ses chemins** (constante `BASE`, à passer à `/api/v0` avec #46) ; erreurs lues au format RFC 9457 ou au format actuel |
+  | `js/app.js` | point d'entrée : choisit la vue selon la session |
+  | `js/login.js` | connexion en deux étapes (compte et phrase de passe, puis TOTP ou code de secours), une seule requête |
+  | `js/status.js` | état de l'appliance (`status`) et session (`whoami`) |
+  | `img/` | icônes du kit de marque (dépôt docs, `docs/brand`) |
+
+- **Session** : `POST /v0/session` avec `transport: "cookie"` pose le cookie `__Host-cloison-session` (`Secure`, `HttpOnly`, `SameSite=Strict`, durée de la session, non renouvelable) et rend un jeton anti-CSRF (`csrf_token`) à la place du jeton de session, qu'aucun script ne peut lire. `GET /v0/whoami` rend ce jeton anti-CSRF à une page rechargée. Avec le cookie, toute méthode autre que `GET` et `HEAD` exige l'en-tête `X-CSRF-Token`, sinon `403`. Le jeton Bearer reste le transport par défaut : rien ne change pour la CLI, et l'en-tête `Authorization` l'emporte sur le cookie.
+- **Compte initial** : refusé comme par la CLI (console seulement), puisque `cloison-authd` écarte tout compte hors de `cloison-admin`.
+- **En-têtes** : CSP sans `unsafe-inline` ni `unsafe-eval` (`default-src 'none'`, scripts, styles et images de l'origine seulement, `form-action 'none'`, `frame-ancestors 'none'`, `require-trusted-types-for 'script'`), `X-Frame-Options: DENY`, `Permissions-Policy`, en plus des en-têtes communs. Fichiers en `no-cache` avec `ETag`.
+- **Tests** : `internal/webui` (service des fichiers, sources conformes à la CSP, accessibilité de base, chemins de l'API dans un seul module) et `internal/api` (cookie, anti-CSRF, compte refusé, en-têtes).
 
 ## cloison-relayd : relais L4 de mgmt (#20)
 

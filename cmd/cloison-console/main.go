@@ -7,6 +7,7 @@
 //	cloison-console [options] getty <type> <tty>   à la place de getty, dans /etc/ttys
 //	cloison-console [options] firstboot            parcours sur le terminal courant (root)
 //	cloison-console [options] menu                 menu du compte initial (son shell)
+//	cloison-console [options] admin                création d'un compte d'administration (root)
 //
 // Lancé par init(8) à la place de getty sur chaque console (/etc/ttys) : tant que
 // l'appliance n'est pas initialisée (marqueur absent), il déroule sur cette console
@@ -17,7 +18,11 @@
 // attendent la fin du parcours.
 //
 // Le compte initial a ce binaire pour shell (argv[0] « -cloison-console », mis par
-// login(1)) : il arrive dans un premier menu minimal, sans shell.
+// login(1)) : il arrive dans un premier menu minimal, sans shell. L'entrée « Créer
+// un compte d'administration » (cloisonos#23) relance ce binaire en root par une
+// règle doas qui ne permet que cette commande, à ce seul compte (rôle console du
+// dépôt build) ; la session root vérifie elle-même qu'elle vient du compte initial,
+// à la console.
 package main
 
 import (
@@ -28,7 +33,10 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
+	"net/netip"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
@@ -39,6 +47,7 @@ import (
 	"github.com/Cloison-OS/cloisonos/internal/console"
 	"github.com/Cloison-OS/cloisonos/internal/flavor"
 	"github.com/Cloison-OS/cloisonos/internal/initstate"
+	"github.com/Cloison-OS/cloisonos/internal/mgmtnet"
 	"github.com/Cloison-OS/cloisonos/internal/pki"
 	"github.com/Cloison-OS/cloisonos/internal/status"
 )
@@ -58,6 +67,9 @@ type options struct {
 	flavorFile string
 	apiRoot    string
 	apiSocket  string
+	doas       string
+	mgmtIf     string
+	pending    string
 }
 
 func main() {
@@ -73,6 +85,9 @@ func main() {
 	flag.StringVar(&o.flavorFile, "flavor", flavor.DefaultFile, "fichier de flavor")
 	flag.StringVar(&o.apiRoot, "api-root", "/var/db/cloison-api/root.crt", "racine publique de l'appliance, écrite par l'API")
 	flag.StringVar(&o.apiSocket, "api-socket", "/var/run/cloison/api/api.sock", "socket de l'API")
+	flag.StringVar(&o.doas, "doas", "/usr/local/bin/doas", "doas(1), pour l'entrée « Créer un compte d'administration »")
+	flag.StringVar(&o.mgmtIf, "mgmt-interface", "vtnet1", "interface d'administration (adresses affichées)")
+	flag.StringVar(&o.pending, "admin-pending", console.DefaultAdminPending, "création d'un compte d'administration en cours")
 	showVer := flag.Bool("version", false, "affiche la version")
 	flag.Parse()
 	log.SetFlags(0)
@@ -92,8 +107,10 @@ func main() {
 		os.Exit(runFirstboot(o, os.Stdin, "terminal"))
 	case "menu":
 		os.Exit(runMenu(o))
+	case "admin":
+		os.Exit(runAdmin(o))
 	default:
-		fmt.Fprintln(os.Stderr, "usage : cloison-console [options] getty <type> <tty> | firstboot | menu")
+		fmt.Fprintln(os.Stderr, "usage : cloison-console [options] getty <type> <tty> | firstboot | menu | admin")
 		os.Exit(2)
 	}
 }
@@ -277,8 +294,11 @@ func runMenu(o options) int {
 		tty = "?"
 	}
 	name, fl := product(o)
+	admin := console.Item{Key: "2", ID: "admin.create", Label: "Créer un compte d'administration",
+		Run: func(ctx context.Context) bool { adminEntry(ctx, o); return false }}
 	m := &console.Menu{
 		Term: newTTYTerm(os.Stdin, os.Stdout), Audit: aud, User: user, TTY: tty, Product: name,
+		Items: []console.Item{admin},
 		Status: console.StatusInfo{
 			Version: version, Flavor: fl, Marker: o.marker,
 			Hostname: func() string { h, _ := os.Hostname(); return h },
@@ -291,4 +311,120 @@ func runMenu(o options) int {
 	}
 	m.Run(ctx)
 	return 0
+}
+
+// adminEntry : entrée du menu, sans privilège. Relance ce binaire en root par
+// doas, règle limitée à cette seule commande (rôle console du dépôt build) ; il
+// hérite de la console. -n : jamais de mot de passe demandé par doas.
+func adminEntry(ctx context.Context, o options) {
+	cmd := exec.CommandContext(ctx, o.doas, "-n", o.shell, "admin")
+	cmd.Env = append(cleanEnv, "TERM="+os.Getenv("TERM"))
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		fmt.Fprintf(os.Stdout, "\nCompte d'administration non créé (%v) : rien n'a été gardé.\n", err)
+	}
+}
+
+// runAdmin : création d'un compte d'administration, en root, lancée par l'entrée
+// du menu. Refusée hors d'une session du compte initial ouverte à la console,
+// sur une appliance initialisée.
+func runAdmin(o options) int {
+	aud, err := audit.NewSyslog("cloison-console")
+	if err != nil {
+		log.Printf("journal : %v", err)
+		return 1
+	}
+	refuse := func(reason, msg string) int {
+		audit.Alert(aud, "console.admin.refused", "reason", reason)
+		log.Print(msg)
+		return 1
+	}
+	if os.Geteuid() != 0 {
+		return refuse("not_root", "réservé à root (entrée du menu de la console, par doas)")
+	}
+	tty := ttyOf(os.Stdin)
+	if tty == "" {
+		return refuse("no_tty", "à la console seulement")
+	}
+	mk, why := initstate.Read(o.marker)
+	if why != "" {
+		return refuse("not_initialized", "appliance non initialisée (marqueur "+why+")")
+	}
+	login, err := loginName()
+	if err != nil || login != mk.Account {
+		return refuse("not_initial_account", "réservé au compte initial, depuis son menu")
+	}
+	sys := &system{pw: o.pw, totp: o.totp, shell: o.shell, home: o.home, tty: os.Stdin}
+	if acc, err := sys.LookupAccount(login); err != nil || !acc.Exists || acc.Comment != console.AccountComment {
+		return refuse("not_initial_account", "le compte de la session n'est pas le compte initial")
+	}
+
+	signal.Ignore(syscall.SIGTSTP, syscall.SIGTTIN, syscall.SIGTTOU, syscall.SIGQUIT)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGHUP, syscall.SIGTERM)
+	defer stop()
+	term := newTTYTerm(os.Stdin, os.Stdout)
+	// Une création à la fois, toutes consoles confondues.
+	unlock, ok, err := tryLock(o.lock)
+	if err != nil {
+		fmt.Fprintf(term, "\nVerrou %s : %v\n", o.lock, err)
+		return 1
+	}
+	if !ok {
+		fmt.Fprintf(term, "\nCréation en cours sur une autre console : réessayez ensuite.\n")
+		return 1
+	}
+	defer unlock()
+	name, _ := product(o)
+	ac := &console.AdminCreate{
+		Term: term, Sys: sys, Audit: aud, Rand: rand.Reader,
+		Clock:   console.Clock{Now: time.Now, Sync: status.KernelSync},
+		Initial: login, TTY: tty, Product: name, Pending: o.pending,
+		RootFingerprint: func() (string, bool) { return rootFingerprint(o.apiRoot) },
+		Addresses:       func() []string { return mgmtAddresses(o.mgmtIf) },
+	}
+	err = ac.Run(ctx)
+	switch {
+	case err == nil:
+		return 0
+	case errors.Is(err, console.ErrAborted):
+		fmt.Fprintf(term, "\nAbandon : rien n'a été gardé.\n")
+	default:
+		fmt.Fprintf(term, "\nÉchec : %v\nRien n'a été gardé.\n", err)
+		aud.Event("console.admin.failed", "user", login, "tty", tty, "error", err.Error())
+	}
+	return 1
+}
+
+// mgmtAddresses : adresses de l'interface d'administration comprises dans les
+// plages compilées (celles où écoute le relais), hors lien local, en URL.
+func mgmtAddresses(name string) []string {
+	ifc, err := net.InterfaceByName(name)
+	if err != nil {
+		return nil
+	}
+	addrs, err := ifc.Addrs()
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, a := range addrs {
+		n, ok := a.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		ip, ok := netip.AddrFromSlice(n.IP)
+		if !ok {
+			continue
+		}
+		ip = ip.Unmap()
+		if ip.IsLinkLocalUnicast() || !mgmtnet.Allowed(ip) {
+			continue
+		}
+		if ip.Is6() {
+			out = append(out, "https://["+ip.String()+"]/")
+		} else {
+			out = append(out, "https://"+ip.String()+"/")
+		}
+	}
+	return out
 }

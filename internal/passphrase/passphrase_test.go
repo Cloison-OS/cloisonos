@@ -77,7 +77,18 @@ func TestGroupedAndCheck(t *testing.T) {
 	if err := Check(p, p); err != nil {
 		t.Errorf("saisie exacte refusée : %v", err)
 	}
-	if err := Check(p, g); !errors.Is(err, ErrSpaces) {
+	if err := Check(p, g); err != nil {
+		t.Errorf("forme groupée d'origine refusée : %v", err)
+	}
+	// Autres espaces : refusés (comme par pam_cloison_passphrase).
+	for _, bad := range [][]byte{append([]byte(" "), g...), append(append([]byte{}, g...), ' '),
+		bytes.Replace(g, []byte(" "), []byte("  "), 1), bytes.Replace(g, []byte(" "), []byte("\t"), 1),
+		append(append(append([]byte{}, p[:3]...), ' '), p[3:]...)} {
+		if err := Check(p, bad); !errors.Is(err, ErrSpaces) {
+			t.Errorf("%q : %v", bad, err)
+		}
+	}
+	if err := Check(p, bytes.Replace(g, []byte(" "), []byte(""), 1)); !errors.Is(err, ErrSpaces) {
 		t.Errorf("saisie avec espaces : %v", err)
 	}
 	if err := Check(p, bytes.ToUpper(p)); !errors.Is(err, ErrMismatch) {
@@ -95,5 +106,20 @@ func TestGroupedAndCheck(t *testing.T) {
 	Wipe(p)
 	if !bytes.Equal(p, make([]byte, Len)) {
 		t.Error("phrase non effacée")
+	}
+}
+
+func TestUngroup(t *testing.T) {
+	p := []byte("bcdefghjknprstuvxbcdefghjknprst")[:Len]
+	g := Grouped(p)
+	if u := Ungroup(g); !bytes.Equal(u, p) {
+		t.Errorf("Ungroup(%q) = %q", g, u)
+	}
+	// Formes autres : rendues inchangées (même tableau).
+	for _, in := range [][]byte{p, bytes.ToUpper(g), bytes.Replace(g, []byte("b"), []byte("a"), 1),
+		append(append([]byte{}, g[:Len+Groups-2]...), ' '), []byte("")} {
+		if u := Ungroup(in); !bytes.Equal(u, in) {
+			t.Errorf("Ungroup(%q) = %q, attendu inchangé", in, u)
+		}
 	}
 }

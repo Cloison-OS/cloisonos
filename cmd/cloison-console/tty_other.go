@@ -14,3 +14,6 @@ func attachTTY(string) (*os.File, error) { return nil, errors.New("FreeBSD seule
 
 // ttyOf : inconnu hors FreeBSD.
 func ttyOf(*os.File) string { return "" }
+
+// loginName : FreeBSD seulement.
+func loginName() (string, error) { return "", errors.New("FreeBSD seulement") }

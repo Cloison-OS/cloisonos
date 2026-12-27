@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 // Package console porte la console de l'appliance : le parcours du premier
-// démarrage, qui crée le compte initial (B29, cloisonos#17), et un premier menu
-// minimal du compte initial, à étendre en console fermée (cloisonos#23, #12).
+// démarrage, qui crée le compte initial (B29, cloisonos#17), un premier menu
+// minimal du compte initial, et la création d'un compte d'administration depuis
+// ce menu (admin.go, cloisonos#23), à étendre en console fermée (#12).
 //
 // Parcours du premier démarrage, tant que l'appliance n'est pas initialisée
 // (marqueur absent, paquet initstate) :
 //
 //  1. phrase de passe générée (alphabet de B29, 6 groupes de 5 lettres), affichée
-//     une seule fois, confirmée par une saisie sans écho ;
+//     une seule fois, confirmée par une saisie sans écho, avec ou sans les espaces
+//     d'origine (passphrase.Ungroup, helpers#16) ;
 //  2. compte initial créé verrouillé, haché par pw(8) selon login.conf ;
 //  3. enrôlement TOTP par cloison-totp (dépôt helpers) : QR code texte (couleurs
 //     imposées, autre rendu au choix), graine base32, vérification d'un premier
@@ -67,12 +69,24 @@ type Account struct {
 	Groups  []string
 }
 
+// NewAccount décrit un compte à créer.
+type NewAccount struct {
+	Name    string
+	Comment string
+	// Shell : vide pour le shell de la console (menu du compte initial).
+	Shell string
+	// Groups : groupes supplémentaires ; le compte a aussi un groupe à lui seul.
+	Groups []string
+}
+
 // System regroupe les opérations privilégiées, exécutées en root.
 type System interface {
 	LookupAccount(name string) (Account, error)
+	// GroupExists dit si un groupe de ce nom existe.
+	GroupExists(name string) (bool, error)
 	// CreateAccount crée le compte, verrouillé, avec la phrase de passe hachée par
 	// le système ; la phrase ne passe que par un tube.
-	CreateAccount(name, comment string, pass []byte) error
+	CreateAccount(a NewAccount, pass []byte) error
 	UnlockAccount(name string) error
 	DeleteAccount(name string) error
 	// EnrollTOTP lance l'enrôlement interactif sur la console (QR code, graine,
@@ -187,7 +201,7 @@ func (f *Firstboot) Run(ctx context.Context) (err error) {
 			f.abort(name, step, err, true)
 		}
 	}()
-	if err := f.Sys.CreateAccount(name, AccountComment, pass); err != nil {
+	if err := f.Sys.CreateAccount(NewAccount{Name: name, Comment: AccountComment}, pass); err != nil {
 		return fmt.Errorf("création du compte %s : %w", name, err)
 	}
 	created = true
@@ -284,102 +298,53 @@ func (f *Firstboot) abort(name, step string, cause error, created bool) {
 	f.Audit.Event("console.firstboot.aborted", "tty", f.TTY, "account", name, "step", step, "reason", reason)
 }
 
-const maxTries = 3
+func (f *Firstboot) secrets() *secrets {
+	return &secrets{Term: f.Term, Sys: f.Sys, Audit: f.Audit, Clock: f.Clock, Words: firstbootWords}
+}
+
+// firstbootWords : textes du parcours du compte initial (invites du README, à garder).
+var firstbootWords = words{
+	Pass:     "Étape 1/4 : phrase de passe du compte initial « %s »",
+	TOTP:     "Étape 2/4 : second facteur TOTP du compte « %s »",
+	Recovery: "Étape 3/4 : codes de secours ci-dessus, affichés une seule fois.",
+	Retry:    "rien n'est gardé et le parcours reprend au début",
+}
 
 func (f *Firstboot) confirmPassphrase(ctx context.Context, name string, pass []byte) error {
-	shown := passphrase.Grouped(pass)
-	defer passphrase.Wipe(shown)
-	f.Term.Clear()
-	f.printf("Étape 1/4 : phrase de passe du compte initial « %s »\n\n", name)
-	f.printf("  Phrase de passe : %s\n\n", shown)
-	f.printf("Affichée une seule fois : notez-la hors ligne (coffre, gestionnaire de mots\n")
-	f.printf("de passe). Elle n'a que les 17 lettres %s, placées au même\n", passphrase.Alphabet)
-	f.printf("endroit en AZERTY, QWERTY et QWERTZ : la disposition du clavier de la console\n")
-	f.printf("n'y change rien. Les espaces ne servent qu'à la lecture : elle se saisit en\n")
-	f.printf("30 lettres minuscules, SANS ESPACES, ici comme à la connexion.\n\n")
-	for try := 1; try <= maxTries; try++ {
-		f.printf("Saisissez-la pour confirmer (sans écho, sans espaces) : ")
-		typed, err := f.Term.ReadSecret(ctx)
-		f.printf("\n")
-		if err != nil {
-			passphrase.Wipe(typed)
-			return ErrAborted
-		}
-		err = passphrase.Check(pass, typed)
-		passphrase.Wipe(typed)
-		switch {
-		case err == nil:
-			f.Term.Clear()
-			return nil
-		case errors.Is(err, passphrase.ErrSpaces):
-			f.printf("Lettres justes, mais la connexion refuse les espaces (%d/%d).\n", try, maxTries)
-		default:
-			f.printf("Ne correspond pas (%d/%d) : minuscules seulement, sans espaces (Verr. Maj ?).\n", try, maxTries)
-		}
-	}
-	f.Term.Clear()
-	f.printf("Phrase de passe non confirmée : abandon, rien n'a été créé.\n")
-	return ErrAborted
+	return f.secrets().confirmPassphrase(ctx, name, pass)
 }
 
 func (f *Firstboot) enrollTOTP(ctx context.Context, name string) error {
-	f.Term.Clear()
-	f.printf("Étape 2/4 : second facteur TOTP du compte « %s »\n\n", name)
-	f.printf("Le QR code s'affiche d'abord, seul à l'écran, en blanc sur noir quel que soit\n")
-	f.printf("le terminal (UTF-8) ; « r » puis Entrée : autre rendu, dont un sans UTF-8 si\n")
-	f.printf("l'écran est assez grand. Entrée passe à la graine en base32, pour une saisie\n")
-	f.printf("manuelle. Ajoutez-la à une application compatible SHA-256 : Aegis, FreeOTP,\n")
-	f.printf("2FAS, Bitwarden, 1Password, KeePassXC (pas Google ni Microsoft Authenticator),\n")
-	f.printf("puis saisissez le code.\n\n")
-	f.printf("Chiffres : de préférence au pavé numérique, indépendant de la disposition du\n")
-	f.printf("clavier ; en AZERTY, la rangée du haut demande Maj. La saisie est visible.\n")
-	f.printf("Un code refusé vient souvent de l'heure :\n  %s\n", f.Clock.line())
-	f.printf("Trois essais ; au-delà, rien n'est gardé et le parcours reprend au début.\n\n")
-	f.printf("Entrée pour afficher le QR code. ")
-	if _, err := f.Term.ReadLine(ctx); err != nil {
-		return ErrAborted
-	}
-	f.Term.Clear()
-	if err := f.Sys.EnrollTOTP(ctx, name); err != nil {
-		f.Audit.Event("console.totp.failed", "account", name, "error", err.Error())
-		// cloison-totp interrompu (Ctrl-C, trois codes refusés) : le QR code ou la
-		// graine peuvent être restés à l'écran.
-		f.Term.Clear()
-		f.printf("Enrôlement TOTP non abouti : abandon, le compte et sa graine sont retirés.\n")
-		if ctx.Err() != nil {
-			return ErrAborted
-		}
-		return fmt.Errorf("enrôlement TOTP : %w", ErrAborted)
-	}
-	f.Audit.Event("console.totp.enrolled", "account", name)
-	f.printf("\nÉtape 3/4 : codes de secours ci-dessus, affichés une seule fois. Chacun\n")
-	f.printf("remplace le code TOTP (perte du terminal, horloge fausse), jamais la phrase.\n")
-	f.printf("Entrée une fois les codes conservés hors ligne. ")
-	if _, err := f.Term.ReadLine(ctx); err != nil {
-		return ErrAborted
-	}
-	f.Term.Clear()
-	return nil
+	return f.secrets().enrollTOTP(ctx, name)
 }
 
 func (f *Firstboot) done(ctx context.Context, name string) {
 	f.printf("Étape 4/4 : appliance initialisée, API ouverte.\n\n")
 	f.printf("  Compte initial : %s, console seulement (jamais l'API ni le web)\n", name)
 	f.printf("  Connexion      : phrase de passe, puis code TOTP ou code de secours\n")
-	if f.RootFingerprint != nil {
-		if fp, ok := f.RootFingerprint(); ok {
-			f.printf("  Racine de l'appliance, empreinte SHA-256 (cloison -fingerprint) :\n")
-			parts := strings.Split(fp, ":")
-			for len(parts) > 16 {
-				f.printf("    %s\n", strings.Join(parts[:16], ":"))
-				parts = parts[16:]
-			}
-			f.printf("    %s\n", strings.Join(parts, ":"))
-		}
-	}
+	printFingerprint(f.Term, f.RootFingerprint)
 	f.printf("\nL'API n'admet que les membres du groupe cloison-admin, dont le compte initial\n")
 	f.printf("n'est jamais membre : un compte d'administration se crée depuis la console.\n\n")
 	f.printf("Entrée pour revenir à l'invite de connexion. ")
 	_, _ = f.Term.ReadLine(ctx)
 	f.Term.Clear()
+}
+
+// printFingerprint affiche l'empreinte de la racine de l'appliance, si l'API l'a
+// publiée, 16 octets par ligne (80 colonnes).
+func printFingerprint(w io.Writer, root func() (string, bool)) {
+	if root == nil {
+		return
+	}
+	fp, ok := root()
+	if !ok {
+		return
+	}
+	fmt.Fprintf(w, "  Racine de l'appliance, empreinte SHA-256 (cloison -fingerprint) :\n")
+	parts := strings.Split(fp, ":")
+	for len(parts) > 16 {
+		fmt.Fprintf(w, "    %s\n", strings.Join(parts[:16], ":"))
+		parts = parts[16:]
+	}
+	fmt.Fprintf(w, "    %s\n", strings.Join(parts, ":"))
 }

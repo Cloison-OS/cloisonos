@@ -67,12 +67,34 @@ func (s *system) LookupAccount(name string) (console.Account, error) {
 	return a, nil
 }
 
-func (s *system) CreateAccount(name, comment string, pass []byte) error {
+func (s *system) GroupExists(name string) (bool, error) {
+	_, err := user.LookupGroup(name)
+	if err == nil {
+		return true, nil
+	}
+	var unknown user.UnknownGroupError
+	if errors.As(err, &unknown) {
+		return false, nil
+	}
+	return false, err
+}
+
+// CreateAccount : pw useradd, groupe à lui seul (créé par pw), groupes
+// supplémentaires de a.Groups, shell de la console si a.Shell est vide.
+func (s *system) CreateAccount(a console.NewAccount, pass []byte) error {
 	r, w, err := os.Pipe()
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command(s.pw, "useradd", "-n", name, "-c", comment, "-d", s.home, "-s", s.shell, "-h", "0")
+	shell := a.Shell
+	if shell == "" {
+		shell = s.shell
+	}
+	args := []string{"useradd", "-n", a.Name, "-c", a.Comment, "-d", s.home, "-s", shell}
+	if len(a.Groups) > 0 {
+		args = append(args, "-G", strings.Join(a.Groups, ","))
+	}
+	cmd := exec.Command(s.pw, append(args, "-h", "0")...)
 	cmd.Env = cleanEnv
 	cmd.Stdin = r
 	var out bytes.Buffer
@@ -94,7 +116,7 @@ func (s *system) CreateAccount(name, comment string, pass []byte) error {
 		return werr
 	}
 	// Verrouillé jusqu'à la fin du parcours (pam_unix refuse *LOCKED*).
-	return s.run(s.pw, "lock", name)
+	return s.run(s.pw, "lock", a.Name)
 }
 
 func (s *system) UnlockAccount(name string) error { return s.run(s.pw, "unlock", name) }

@@ -22,8 +22,9 @@ type Item struct {
 
 // Menu est le premier menu, minimal, du compte initial : la session ouverte à la
 // console (mot de passe puis TOTP ou code de secours) y arrive à la place d'un
-// shell. La console fermée (cloisonos#23, #12) y ajoutera ses entrées (état par
-// le socket de l'API, création d'un compte d'administration…).
+// shell. La création d'un compte d'administration (cloisonos#23) y est une
+// entrée (Items) ; la console fermée complète (#12) y ajoutera les siennes (état
+// par le socket de l'API…).
 type Menu struct {
 	Term    Terminal
 	Audit   audit.Logger

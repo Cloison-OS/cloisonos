@@ -57,12 +57,26 @@ type AutomaticSource interface {
 // 413 payload_too_large.
 const (
 	MaxSessionBody = 4 << 10  // POST /api/v0/session
-	MaxObjectBody  = 64 << 10 // création ou modification d'un objet
+	MaxObjectBody  = 64 << 10 // objet ; plafond de toute requête sans en-tête de groupe
 	MaxBulkBody    = 2 << 20  // opération groupée (X-Force-Create, X-Force-Delete)
 	// MaxRequestBody : plafond absolu, compilé, de toute requête du service web
 	// (API et interface), quel que soit le chemin ; aucun réglage ne le relève.
 	MaxRequestBody = MaxBulkBody
 )
+
+// En-têtes des opérations groupées (A32.13) : seuls à ouvrir la limite des corps
+// au-delà de MaxObjectBody, jusqu'à MaxRequestBody.
+const (
+	ForceCreateHeader = "X-Force-Create"
+	ForceDeleteHeader = "X-Force-Delete"
+)
+
+// bulk dit si la requête se déclare opération groupée (valeur « true », casse
+// indifférente).
+func bulk(r *http.Request) bool {
+	return strings.EqualFold(r.Header.Get(ForceCreateHeader), "true") ||
+		strings.EqualFold(r.Header.Get(ForceDeleteHeader), "true")
+}
 
 // isAPI dit si un chemin relève de l'API (tout /api/…) plutôt que de l'interface web.
 func isAPI(p string) bool { return p == "/api" || strings.HasPrefix(p, apiv0.Namespace) }
@@ -159,24 +173,34 @@ func (c *capture) Header() http.Header         { return c.h }
 func (c *capture) Write(b []byte) (int, error) { return len(b), nil }
 func (c *capture) WriteHeader(code int)        { c.code = code }
 
-// limitBody pose le plafond absolu des corps (MaxRequestBody) sur toute requête,
-// API et interface web, avant tout routage : refus immédiat si la longueur
-// annoncée le dépasse ; sinon, lecture coupée au plafond, Content-Length absent
-// ou faux compris, sans jamais garder plus en mémoire (protection contre les
-// corps démesurés). Chaque route borne ensuite son corps à sa propre taille
-// (decodeBody).
+// limitBody pose la limite des corps de toute requête, API et interface web,
+// avant le routage et l'authentification : MaxObjectBody, ou MaxRequestBody
+// (plafond absolu) pour une requête qui se déclare opération groupée. Refus
+// immédiat si la longueur annoncée la dépasse ; sinon, lecture coupée à la
+// limite, Content-Length absent ou faux compris, sans jamais garder plus en
+// mémoire. Chaque route borne ensuite son corps à sa propre taille (decodeBody) :
+// un en-tête de groupe sur une route qui n'en admet pas n'ouvre rien.
 func limitBody(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.ContentLength > MaxRequestBody {
+		limit := int64(MaxObjectBody)
+		if bulk(r) {
+			limit = MaxRequestBody
+		}
+		if r.ContentLength > limit {
 			// La connexion est fermée après la réponse : le corps n'est pas lu.
 			w.Header().Set("Connection", "close")
-			writeProblem(w, http.StatusRequestEntityTooLarge, apiv0.CodePayloadTooLarge,
-				"Corps de requête trop long ("+strconv.Itoa(MaxRequestBody)+" octets au plus).")
+			tooLarge(limit).write(w)
 			return
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, MaxRequestBody)
+		r.Body = http.MaxBytesReader(w, r.Body, limit)
 		h.ServeHTTP(w, r)
 	})
+}
+
+// tooLarge : 413 payload_too_large, avec la limite dépassée.
+func tooLarge(limit int64) *problem {
+	return &problem{status: http.StatusRequestEntityTooLarge, code: apiv0.CodePayloadTooLarge, maxBytes: limit,
+		detail: "Corps de requête trop long (" + strconv.FormatInt(limit, 10) + " octets au plus)."}
 }
 
 // initialized ferme l'API tant que l'appliance n'est pas initialisée (B29,
@@ -245,17 +269,18 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 
 // problem est une erreur à rendre au format RFC 9457.
 type problem struct {
-	status int
-	code   string
-	detail string
-	fields []apiv0.FieldError
+	status   int
+	code     string
+	detail   string
+	fields   []apiv0.FieldError
+	maxBytes int64
 }
 
 func (p *problem) write(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", apiv0.ProblemType)
 	w.WriteHeader(p.status)
-	_ = json.NewEncoder(w).Encode(apiv0.Problem{Type: "about:blank", Title: http.StatusText(p.status),
-		Status: p.status, Detail: p.detail, Code: p.code, Errors: p.fields})
+	_ = json.NewEncoder(w).Encode(apiv0.Problem{Type: apiv0.TypeOf(p.code), Title: http.StatusText(p.status),
+		Status: p.status, Detail: p.detail, Code: p.code, Errors: p.fields, MaxBytes: p.maxBytes})
 }
 
 // writeProblem rend une erreur RFC 9457 : statut, code stable, explication.
@@ -315,10 +340,8 @@ func decodeBody(w http.ResponseWriter, r *http.Request, v any, limit int64) *pro
 		return &problem{status: http.StatusUnsupportedMediaType, code: apiv0.CodeUnsupportedMediaType,
 			detail: "Type de contenu attendu : application/json."}
 	}
-	tooLarge := &problem{status: http.StatusRequestEntityTooLarge, code: apiv0.CodePayloadTooLarge,
-		detail: "Corps de requête trop long (" + strconv.FormatInt(limit, 10) + " octets au plus)."}
 	if r.ContentLength > limit {
-		return tooLarge
+		return tooLarge(limit)
 	}
 	body := http.MaxBytesReader(w, r.Body, limit)
 	dec := json.NewDecoder(body)
@@ -341,7 +364,9 @@ func decodeBody(w http.ResponseWriter, r *http.Request, v any, limit int64) *pro
 	case err == nil:
 		return nil
 	case errors.As(err, &mbe):
-		return tooLarge
+		// Limite atteinte : celle de la route, ou celle de limitBody si elle est
+		// plus basse.
+		return tooLarge(min(limit, mbe.Limit))
 	}
 	p := &problem{status: http.StatusBadRequest, code: apiv0.CodeInvalidBody, detail: "Corps JSON invalide."}
 	if f, ok := strings.CutPrefix(err.Error(), "json: unknown field "); ok {

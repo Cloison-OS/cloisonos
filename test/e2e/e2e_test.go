@@ -391,11 +391,12 @@ func TestEndToEnd(t *testing.T) {
 			{"PUT", apiv0.PathStatus, nil, 405, apiv0.CodeMethodNotAllowed},
 			{"POST", apiv0.PathAutomatic, nil, 405, apiv0.CodeMethodNotAllowed},
 			{"POST", apiv0.PathSession, map[string]string{"user": strings.Repeat("a", 5000)}, 413, apiv0.CodePayloadTooLarge},
+			{"PUT", "/inconnu", map[string]string{"x": strings.Repeat("a", 64<<10)}, 413, apiv0.CodePayloadTooLarge},
 			{"POST", apiv0.PathSession, map[string]string{"user": "a", "transport": "autre"}, 400, apiv0.CodeInvalidField},
 		} {
 			r := e.call(t, c, c2.method, c2.path, "", c2.body)
 			if r.code != c2.code || r.body["code"] != c2.kind || r.ctype != apiv0.ProblemType ||
-				r.body["status"] != float64(c2.code) || r.body["type"] != "about:blank" {
+				r.body["status"] != float64(c2.code) || r.body["type"] != apiv0.TypeOf(c2.kind) {
 				t.Errorf("%s %s : %d %s %v", c2.method, c2.path, r.code, r.ctype, r.body)
 			}
 			if c2.code == 405 && r.header.Get("Allow") == "" {

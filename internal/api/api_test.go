@@ -278,7 +278,7 @@ func problemOf(t *testing.T, w *httptest.ResponseRecorder, status int, code stri
 	t.Helper()
 	var p apiv0.Problem
 	if err := json.Unmarshal(w.Body.Bytes(), &p); err != nil || w.Code != status || p.Status != status || p.Code != code ||
-		p.Type != "about:blank" || p.Title != http.StatusText(status) || p.Detail == "" ||
+		p.Type != apiv0.TypeOf(code) || p.Title != http.StatusText(status) || p.Detail == "" ||
 		w.Header().Get("Content-Type") != "application/problem+json" {
 		t.Errorf("attendu %d %s : %d %s %s", status, code, w.Code, w.Header().Get("Content-Type"), w.Body)
 	}
@@ -286,8 +286,8 @@ func problemOf(t *testing.T, w *httptest.ResponseRecorder, status int, code stri
 }
 
 // Tailles des corps (A32.20) : 4 Kio pour la session, à l'octet près ; 64 Kio
-// pour un objet ; 2 Mio pour une opération groupée, plafond absolu de toute
-// requête du service web, refusé dès la longueur annoncée.
+// pour un objet et pour toute requête sans en-tête de groupe ; 2 Mio, plafond
+// absolu, pour une opération groupée ; refus dès la longueur annoncée.
 func TestBodySizes(t *testing.T) {
 	hz := newHarness(t)
 	if MaxSessionBody != 4096 || MaxObjectBody != 65536 || MaxBulkBody != 2097152 || MaxRequestBody != MaxBulkBody {
@@ -329,45 +329,96 @@ func TestBodySizes(t *testing.T) {
 			}
 		}
 	}
-	// Plafond absolu : refus sur la seule longueur annoncée, avant tout routage,
-	// pour l'API comme pour l'interface web et les chemins inconnus.
-	for _, rq := range [][2]string{{"POST", "/api/v0/session"}, {"GET", "/api/v0/status"}, {"GET", "/"},
-		{"POST", "/js/app.js"}, {"PUT", "/inconnu"}, {"POST", "/api/inconnu"}} {
-		r := httptest.NewRequest(rq[0], rq[1], strings.NewReader("{}"))
+	// Sans en-tête de groupe : 64 Kio au plus, sur tout chemin (API, interface web,
+	// chemins inconnus), avant le routage et l'authentification ; avec X-Force-Create
+	// ou X-Force-Delete à « true » : plafond absolu de 2 Mio.
+	limited := func(method, path string, length int64, hdr ...string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, path, strings.NewReader("{}"))
 		r.Header.Set("Content-Type", "application/json")
-		r.ContentLength = MaxRequestBody + 1
+		for i := 0; i+1 < len(hdr); i += 2 {
+			r.Header.Set(hdr[i], hdr[i+1])
+		}
+		r.ContentLength = length
 		w := httptest.NewRecorder()
 		hz.h.ServeHTTP(w, r)
-		problemOf(t, w, http.StatusRequestEntityTooLarge, apiv0.CodePayloadTooLarge)
-		if w.Header().Get("Connection") != "close" {
-			t.Errorf("%s %s : connexion gardée", rq[0], rq[1])
+		return w
+	}
+	for _, rq := range [][2]string{{"POST", "/api/v0/session"}, {"GET", "/api/v0/status"}, {"GET", "/"},
+		{"POST", "/js/app.js"}, {"PUT", "/inconnu"}, {"POST", "/api/inconnu"}} {
+		for _, c := range []struct {
+			length int64
+			hdr    []string
+			limit  int64
+		}{
+			{MaxObjectBody + 1, nil, MaxObjectBody},
+			{MaxObjectBody + 1, []string{ForceCreateHeader, "false"}, MaxObjectBody},
+			{MaxObjectBody + 1, []string{"X-Force", "true"}, MaxObjectBody},
+			{MaxRequestBody + 1, nil, MaxObjectBody},
+			{MaxRequestBody + 1, []string{ForceCreateHeader, "true"}, MaxRequestBody},
+			{MaxRequestBody + 1, []string{ForceDeleteHeader, "TRUE"}, MaxRequestBody},
+		} {
+			w := limited(rq[0], rq[1], c.length, c.hdr...)
+			p := problemOf(t, w, http.StatusRequestEntityTooLarge, apiv0.CodePayloadTooLarge)
+			if p.MaxBytes != c.limit || w.Header().Get("Connection") != "close" {
+				t.Errorf("%s %s, %d octets, %v : max_bytes %d, Connection %q", rq[0], rq[1], c.length, c.hdr,
+					p.MaxBytes, w.Header().Get("Connection"))
+			}
 		}
+	}
+	// En-tête de groupe sur une route qui n'en admet pas : la limite de la route
+	// s'applique (session : 4 Kio).
+	w := limited("POST", "/api/v0/session", MaxSessionBody+1, ForceCreateHeader, "true")
+	if p := problemOf(t, w, http.StatusRequestEntityTooLarge, apiv0.CodePayloadTooLarge); p.MaxBytes != MaxSessionBody {
+		t.Errorf("session avec en-tête de groupe : max_bytes %d", p.MaxBytes)
 	}
 	if hz.auth.calls != 2 {
 		t.Fatalf("cloison-authd : %d appels, 2 attendus", hz.auth.calls)
 	}
-	// Longueur absente ou fausse : la lecture s'arrête au plafond, jamais au-delà.
-	for _, cl := range []int64{-1, 10, MaxRequestBody} {
-		var read int64
-		var rerr error
-		h := limitBody(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			read, rerr = io.Copy(io.Discard, r.Body)
-		}))
-		r := httptest.NewRequest("POST", "/api/v0/session", strings.NewReader(strings.Repeat(" ", MaxRequestBody+4096)))
-		r.ContentLength = cl
-		h.ServeHTTP(httptest.NewRecorder(), r)
-		var mbe *http.MaxBytesError
-		if read > MaxRequestBody || !errors.As(rerr, &mbe) {
-			t.Errorf("longueur annoncée %d : %d octets lus, %v", cl, read, rerr)
+	// Longueur absente ou fausse : la lecture s'arrête à la limite, jamais au-delà.
+	for _, hdr := range []string{"", ForceCreateHeader, ForceDeleteHeader} {
+		limit := int64(MaxObjectBody)
+		if hdr != "" {
+			limit = MaxRequestBody
+		}
+		for _, cl := range []int64{-1, 10, MaxObjectBody} {
+			var read int64
+			var rerr error
+			h := limitBody(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				read, rerr = io.Copy(io.Discard, r.Body)
+			}))
+			r := httptest.NewRequest("POST", "/api/v0/session", strings.NewReader(strings.Repeat(" ", MaxRequestBody+4096)))
+			if hdr != "" {
+				r.Header.Set(hdr, "true")
+			}
+			r.ContentLength = cl
+			h.ServeHTTP(httptest.NewRecorder(), r)
+			var mbe *http.MaxBytesError
+			if read != limit || !errors.As(rerr, &mbe) || mbe.Limit != limit {
+				t.Errorf("%q, longueur annoncée %d : %d octets lus, %v", hdr, cl, read, rerr)
+			}
 		}
 	}
-	// Opération groupée de 2 Mio exactement : admise par le plafond.
+	// Corps de la route limité par limitBody plus bas qu'elle : la limite rendue
+	// est la plus basse.
+	r := httptest.NewRequest("POST", "/", strings.NewReader(`{"name":"`+strings.Repeat("a", MaxObjectBody)+`"}`))
+	r.Header.Set("Content-Type", "application/json")
+	r.ContentLength = -1
+	limitBody(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var v struct {
+			Name string `json:"name"`
+		}
+		if p := decodeBody(w, r, &v, MaxBulkBody); p == nil || p.maxBytes != MaxObjectBody {
+			t.Errorf("sans en-tête de groupe, route à 2 Mio : %+v", p)
+		}
+	})).ServeHTTP(httptest.NewRecorder(), r)
+	// Opération groupée de 2 Mio exactement, avec son en-tête : admise.
 	body := `{"name":"` + strings.Repeat("a", MaxRequestBody-len(`{"name":""}`)) + `"}`
 	var v struct {
 		Name string `json:"name"`
 	}
-	r := httptest.NewRequest("POST", "/", strings.NewReader(body))
+	r = httptest.NewRequest("POST", "/", strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set(ForceCreateHeader, "true")
 	limitBody(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if p := decodeBody(w, r, &v, MaxBulkBody); p != nil || len(v.Name) != MaxRequestBody-len(`{"name":""}`) {
 			t.Errorf("2 Mio : %+v", p)
@@ -669,11 +720,11 @@ func TestNotInitialized(t *testing.T) {
 	rec := httptest.NewRecorder()
 	bare.Handler().ServeHTTP(rec, r)
 	problemOf(t, rec, http.StatusServiceUnavailable, apiv0.CodeNotInitialized)
-	// Corps annoncé au-delà du plafond absolu : 413 avant tout, initialisation
-	// comprise (protection du service web lui-même).
+	// Corps annoncé au-delà de la limite : 413 avant tout, initialisation comprise
+	// (la validation de sécurité passe avant le reste).
 	r = httptest.NewRequest("POST", "/api/v0/session", strings.NewReader("{}"))
 	r.Header.Set("Content-Type", "application/json")
-	r.ContentLength = MaxRequestBody + 1
+	r.ContentLength = MaxObjectBody + 1
 	rec = httptest.NewRecorder()
 	hz.h.ServeHTTP(rec, r)
 	problemOf(t, rec, http.StatusRequestEntityTooLarge, apiv0.CodePayloadTooLarge)
@@ -869,5 +920,27 @@ func TestWebInterfaceHeaders(t *testing.T) {
 	problemOf(t, w, http.StatusNotFound, apiv0.CodeNotFound)
 	if w.Header().Get("Content-Security-Policy") != "default-src 'none'; frame-ancestors 'none'" {
 		t.Fatalf("/api/v0/inconnu : %v", w.Header())
+	}
+}
+
+// Type RFC 9457 : URI propre à chaque code qui porte une information ;
+// « about:blank » pour les erreurs génériques seulement.
+func TestProblemTypes(t *testing.T) {
+	seen := map[string]bool{}
+	for _, c := range apiv0.Codes() {
+		if seen[c] {
+			t.Errorf("code %s en double", c)
+		}
+		seen[c] = true
+		want := apiv0.ProblemBase + c
+		if c == apiv0.CodeNotFound || c == apiv0.CodeMethodNotAllowed {
+			want = "about:blank"
+		}
+		if got := apiv0.TypeOf(c); got != want {
+			t.Errorf("%s : %s", c, got)
+		}
+	}
+	if apiv0.ProblemBase != "https://cloison-os.fr/api/problemes/" || len(seen) != 16 {
+		t.Errorf("base %s, %d codes", apiv0.ProblemBase, len(seen))
 	}
 }

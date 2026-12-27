@@ -172,13 +172,13 @@ func exchangeMux(t *testing.T) *http.ServeMux {
 			w.Header().Set("Content-Type", "application/problem+json")
 			w.Header().Set("Retry-After", "30")
 			w.WriteHeader(http.StatusServiceUnavailable)
-			_, _ = w.Write([]byte(`{"type":"about:blank","title":"Service Unavailable","status":503,` +
+			_, _ = w.Write([]byte(`{"type":"https://cloison-os.fr/api/problemes/not_initialized","title":"Service Unavailable","status":503,` +
 				`"detail":"Appliance non initialisée.","code":"not_initialized"}`))
 			return
 		case "Bearer champ":
 			w.Header().Set("Content-Type", "application/problem+json")
 			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`{"type":"about:blank","title":"Bad Request","status":400,"code":"invalid_reference",` +
+			_, _ = w.Write([]byte(`{"type":"https://cloison-os.fr/api/problemes/invalid_reference","title":"Bad Request","status":400,"code":"invalid_reference",` +
 				`"errors":[{"parameter":"tunnel","detail":"nom invalide"}]}`))
 			return
 		case "Bearer ancien":
@@ -191,7 +191,7 @@ func exchangeMux(t *testing.T) *http.ServeMux {
 			w.Header().Set("Content-Type", "application/problem+json")
 			w.Header().Set("Retry-After", "42")
 			w.WriteHeader(http.StatusTooManyRequests)
-			_, _ = w.Write([]byte(`{"type":"about:blank","title":"Too Many Requests","status":429,` +
+			_, _ = w.Write([]byte(`{"type":"https://cloison-os.fr/api/problemes/too_many_attempts","title":"Too Many Requests","status":429,` +
 				`"detail":"Trop d'essais.","code":"too_many_attempts"}`))
 			return
 		}

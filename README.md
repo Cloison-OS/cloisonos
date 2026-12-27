@@ -46,7 +46,7 @@ Toutes les routes sont sous **`/api/v0/`** (révision A32 de l'API, #46 ; [réf�
 
 **Désignation** (A32.1 à A32.4, paquet `internal/naming`) : un objet se désigne dans son parent par son **nom**, son **UUID** (forme longue de 36 caractères ou courte de 32, majuscules admises en entrée) ou son **identifiant numérique** (décimal sans zéro de tête, 0 à 65 535 pour les Enclaves et les tunnels, qui portent une ancre pf). `/api/v0/enclaves/edge/tunnels/paris/automatic`, `/api/v0/enclaves/2/tunnels/117/automatic` et `/api/v0/enclaves/<uuid court>/tunnels/<uuid>/automatic` peuvent désigner la même ressource ; les réponses rendent toujours l'UUID en forme longue, en minuscules, et l'audit porte identifiant et UUID. Un nom compte 1 à 31 caractères (minuscules, chiffres, `-`, `_`), commence par une lettre et n'est jamais un mot réservé (`automatic`, `status`, et les noms des collections : `enclaves`, `interfaces`, `tunnels`, `clients`, `perimeters`, `bindings`, `service-accounts`, `certificates`) : les trois formes ne se recouvrent jamais. Désignation illisible : `400 invalid_reference` ; mot réservé : `400 reserved_name` ; objet inconnu : `404`.
 
-**Erreurs** (RFC 9457) : `application/problem+json`, `{type: "about:blank", title, status, detail, code, errors?}`. Le membre `code` est stable et fait foi pour les clients ; `errors` désigne les champs fautifs du corps (`pointer`, `#/transport`) ou les paramètres (`parameter`, `enclave`). En-têtes conservés : `WWW-Authenticate` (401), `Allow` (405), `Retry-After` (429, 503 `not_initialized`).
+**Erreurs** (RFC 9457) : `application/problem+json`, `{type, title, status, detail, code, errors?, max_bytes?}`. `type` est l'URI propre au code (`https://cloison-os.fr/api/problemes/<code>`, base proposée), ou `about:blank` pour les erreurs génériques sans information complémentaire (`not_found`, `method_not_allowed`). Le membre `code` est stable et fait foi pour les clients, qui ne lisent jamais `type` ; `errors` désigne les champs fautifs du corps (`pointer`, `#/transport`) ou les paramètres (`parameter`, `enclave`). En-têtes conservés : `WWW-Authenticate` (401), `Allow` (405), `Retry-After` (429, 503 `not_initialized`).
 
 | Statut | `code` |
 |---|---|
@@ -54,11 +54,11 @@ Toutes les routes sont sous **`/api/v0/`** (révision A32 de l'API, #46 ; [réf�
 | 401 | `unauthenticated`, `invalid_token`, `authentication_failed` |
 | 403 | `csrf_failed` |
 | 404, 405 | `not_found`, `method_not_allowed` |
-| 413, 415 | `payload_too_large`, `unsupported_media_type` (`application/json` exigé) |
+| 413, 415 | `payload_too_large` (avec `max_bytes`, la limite dépassée), `unsupported_media_type` (`application/json` exigé) |
 | 429 | `too_many_attempts` |
 | 503 | `not_initialized` (appliance non initialisée), `auth_unavailable` (`cloison-authd` indisponible) |
 
-**Tailles des corps** (A32.20) : 4 Kio pour la session, 64 Kio pour un objet, 2 Mio pour une opération groupée ; au-delà, `413 payload_too_large`. **Plafond absolu compilé de 2 Mio** pour toute requête du service web (API et interface web), quel que soit le chemin, posé avant tout routage : refus sur la seule longueur annoncée, sinon lecture coupée au plafond (`Content-Length` absent ou faux compris). Tout corps JSON passe par une seule fonction (`decodeBody` : taille, `application/json`, champs inconnus et données après la valeur refusés), point d'accroche du validateur strict à venir (I-JSON, RFC 7493).
+**Tailles des corps** (A32.20) : 4 Kio pour la session, 64 Kio pour un objet, 2 Mio pour une opération groupée ; au-delà, `413 payload_too_large`. Avant le routage et l'authentification, sur tout chemin (API et interface web) : **64 Kio au plus sans en-tête de groupe** ; seuls `X-Force-Create: true` ou `X-Force-Delete: true` (A32.13) ouvrent la limite, jusqu'au **plafond absolu compilé de 2 Mio**. Refus sur la seule longueur annoncée, sinon lecture coupée à la limite (`Content-Length` absent ou faux compris) ; ce contrôle passe avant le `503 not_initialized`. Un en-tête de groupe sur une route qui n'en admet pas n'ouvre rien : la limite de la route s'applique. Tout corps JSON passe par une seule fonction (`decodeBody` : taille, `application/json`, champs inconnus et données après la valeur refusés), point d'accroche du validateur strict à venir (I-JSON, RFC 7493).
 
 **Règles de connexion** :
 - Les échecs reçoivent tous la même réponse (401), avec un délai plancher de 1,5 s : on ne peut savoir ni le motif ni si le compte existe. Le motif réel va à l'audit.

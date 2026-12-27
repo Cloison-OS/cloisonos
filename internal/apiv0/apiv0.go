@@ -32,17 +32,46 @@ const (
 // ProblemType : type des réponses d'erreur (RFC 9457 § 3).
 const ProblemType = "application/problem+json"
 
-// Problem est une réponse d'erreur au format RFC 9457. Type vaut « about:blank » :
-// le statut HTTP et le code stable suffisent à la distinguer (Title est alors la
-// phrase du statut, RFC 9457 § 4.2.1). Code est l'extension qui fait foi pour les
-// clients ; Errors liste les champs ou paramètres fautifs.
+// Problem est une réponse d'erreur au format RFC 9457. Type est l'URI propre à
+// son code (TypeOf) ; « about:blank » pour les erreurs génériques, sans
+// information complémentaire (RFC 9457 § 4.2.1). Code est l'extension qui fait
+// foi pour les clients, qui ne lisent jamais Type ; Errors liste les champs ou
+// paramètres fautifs ; MaxBytes donne la limite dépassée (413).
 type Problem struct {
-	Type   string       `json:"type"`
-	Title  string       `json:"title"`
-	Status int          `json:"status"`
-	Detail string       `json:"detail,omitempty"`
-	Code   string       `json:"code"`
-	Errors []FieldError `json:"errors,omitempty"`
+	Type     string       `json:"type"`
+	Title    string       `json:"title"`
+	Status   int          `json:"status"`
+	Detail   string       `json:"detail,omitempty"`
+	Code     string       `json:"code"`
+	Errors   []FieldError `json:"errors,omitempty"`
+	MaxBytes int64        `json:"max_bytes,omitempty"`
+}
+
+// ProblemBase : base des URI de type des erreurs. Principe DÉCIDÉ : une erreur
+// porteuse d'informations renvoie le lien de sa page de la base de connaissances
+// en ligne ; base d'URI PROPOSÉE (référentiel des routes, § 4), chemin à caler
+// avec le site. Les clients ne lisent que le code.
+const ProblemBase = "https://cloison-os.fr/api/problemes/"
+
+// generic : codes des erreurs génériques, sans information complémentaire, de
+// type « about:blank ».
+var generic = map[string]bool{CodeNotFound: true, CodeMethodNotAllowed: true}
+
+// TypeOf rend le type RFC 9457 d'un code : « about:blank » pour une erreur
+// générique, ProblemBase + code sinon.
+func TypeOf(code string) string {
+	if generic[code] {
+		return "about:blank"
+	}
+	return ProblemBase + code
+}
+
+// Codes rend tous les codes stables, dans l'ordre des statuts.
+func Codes() []string {
+	return []string{CodeInvalidBody, CodeInvalidField, CodeInvalidParameter, CodeInvalidReference, CodeReservedName,
+		CodeUnauthenticated, CodeInvalidToken, CodeAuthenticationFailed, CodeCSRFFailed, CodeNotFound,
+		CodeMethodNotAllowed, CodePayloadTooLarge, CodeUnsupportedMediaType, CodeTooManyAttempts,
+		CodeAuthUnavailable, CodeNotInitialized}
 }
 
 // FieldError désigne un champ du corps (Pointer, pointeur JSON de la RFC 6901
@@ -68,7 +97,7 @@ const (
 	CodeCSRFFailed           = "csrf_failed"            // 403 : jeton anti-CSRF absent ou faux
 	CodeNotFound             = "not_found"              // 404
 	CodeMethodNotAllowed     = "method_not_allowed"     // 405, avec Allow
-	CodePayloadTooLarge      = "payload_too_large"      // 413 : corps au-delà de la taille de la route ou du plafond absolu
+	CodePayloadTooLarge      = "payload_too_large"      // 413, avec max_bytes : corps au-delà de la limite
 	CodeUnsupportedMediaType = "unsupported_media_type" // 415 : application/json attendu
 	CodeTooManyAttempts      = "too_many_attempts"      // 429, avec Retry-After
 	CodeAuthUnavailable      = "auth_unavailable"       // 503 : cloison-authd indisponible

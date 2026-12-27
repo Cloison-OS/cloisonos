@@ -10,8 +10,9 @@
 //  1. phrase de passe générée (alphabet de B29, 6 groupes de 5 lettres), affichée
 //     une seule fois, confirmée par une saisie sans écho ;
 //  2. compte initial créé verrouillé, haché par pw(8) selon login.conf ;
-//  3. enrôlement TOTP par cloison-totp (dépôt helpers) : QR code texte, graine
-//     base32, vérification d'un premier code, puis codes de secours ;
+//  3. enrôlement TOTP par cloison-totp (dépôt helpers) : QR code texte (couleurs
+//     imposées, autre rendu au choix), graine base32, vérification d'un premier
+//     code, puis codes de secours ;
 //  4. compte déverrouillé, puis marqueur posé d'un seul coup : l'API s'ouvre.
 //
 // Rien n'est à moitié créé : en cas d'abandon (confirmation manquée, code TOTP
@@ -324,10 +325,12 @@ func (f *Firstboot) confirmPassphrase(ctx context.Context, name string, pass []b
 func (f *Firstboot) enrollTOTP(ctx context.Context, name string) error {
 	f.Term.Clear()
 	f.printf("Étape 2/4 : second facteur TOTP du compte « %s »\n\n", name)
-	f.printf("Le QR code s'affiche d'abord, seul à l'écran (UTF-8, terminal à fond sombre),\n")
-	f.printf("puis la graine en base32 pour une saisie manuelle. Ajoutez-la à une\n")
-	f.printf("application compatible SHA-256 : Aegis, FreeOTP, 2FAS, Bitwarden, 1Password,\n")
-	f.printf("KeePassXC (pas Google ni Microsoft Authenticator), puis saisissez le code.\n\n")
+	f.printf("Le QR code s'affiche d'abord, seul à l'écran, en blanc sur noir quel que soit\n")
+	f.printf("le terminal (UTF-8) ; « r » puis Entrée : autre rendu, dont un sans UTF-8 si\n")
+	f.printf("l'écran est assez grand. Entrée passe à la graine en base32, pour une saisie\n")
+	f.printf("manuelle. Ajoutez-la à une application compatible SHA-256 : Aegis, FreeOTP,\n")
+	f.printf("2FAS, Bitwarden, 1Password, KeePassXC (pas Google ni Microsoft Authenticator),\n")
+	f.printf("puis saisissez le code.\n\n")
 	f.printf("Chiffres : de préférence au pavé numérique, indépendant de la disposition du\n")
 	f.printf("clavier ; en AZERTY, la rangée du haut demande Maj. La saisie est visible.\n")
 	f.printf("Un code refusé vient souvent de l'heure :\n  %s\n", f.Clock.line())
@@ -339,7 +342,10 @@ func (f *Firstboot) enrollTOTP(ctx context.Context, name string) error {
 	f.Term.Clear()
 	if err := f.Sys.EnrollTOTP(ctx, name); err != nil {
 		f.Audit.Event("console.totp.failed", "account", name, "error", err.Error())
-		f.printf("\nEnrôlement TOTP non abouti : abandon, le compte et sa graine sont retirés.\n")
+		// cloison-totp interrompu (Ctrl-C, trois codes refusés) : le QR code ou la
+		// graine peuvent être restés à l'écran.
+		f.Term.Clear()
+		f.printf("Enrôlement TOTP non abouti : abandon, le compte et sa graine sont retirés.\n")
 		if ctx.Err() != nil {
 			return ErrAborted
 		}

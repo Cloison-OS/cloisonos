@@ -24,10 +24,16 @@ type fakeTerm struct {
 	lines   []string // réponses à ReadLine et ReadSecret, dans l'ordre
 	clears  int
 	secrets int
+	screens []string // affichage entre deux effacements
+	last    int
 }
 
 func (t *fakeTerm) Write(p []byte) (int, error) { return t.out.Write(p) }
-func (t *fakeTerm) Clear()                      { t.clears++ }
+func (t *fakeTerm) Clear() {
+	t.clears++
+	t.screens = append(t.screens, t.out.String()[t.last:])
+	t.last = t.out.Len()
+}
 
 func (t *fakeTerm) next(ctx context.Context) (string, error) {
 	if err := ctx.Err(); err != nil {
@@ -261,6 +267,11 @@ func TestFirstbootTOTPFailsRollsBack(t *testing.T) {
 	if _, ok := sys.accounts[DefaultAccount]; ok {
 		t.Error("compte resté après l'abandon")
 	}
+	// Écran effacé dès l'échec : ni QR code ni graine ne restent affichés.
+	rest := term.out.String()[term.last:]
+	if !strings.HasPrefix(rest, "Enrôlement TOTP non abouti") {
+		t.Errorf("écran non effacé après l'échec de l'enrôlement :\n%s", rest)
+	}
 	if !initstate.Absent(f.Marker) {
 		t.Error("marqueur posé")
 	}
@@ -401,6 +412,61 @@ func TestFirstbootFits80Columns(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, l := range strings.Split(term.out.String(), "\n") {
+		if n := len([]rune(l)); n > 80 {
+			t.Errorf("ligne %d de %d colonnes : %s", i, n, l)
+		}
+	}
+}
+
+// L'écran qui précède le QR code tient en 80 × 24, annonce le changement de rendu
+// et ne suppose plus un terminal à fond sombre (couleurs imposées par cloison-totp).
+func TestFirstbootTOTPScreen(t *testing.T) {
+	term := &fakeTerm{lines: []string{"", wantPass, "", "", ""}}
+	f, _ := newFlow(t, term, newSys())
+	if err := f.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var screen string
+	for _, sc := range term.screens {
+		if strings.Contains(sc, "Étape 2/4") {
+			screen = sc
+		}
+	}
+	if screen == "" {
+		t.Fatalf("écran de l'étape 2 absent :\n%s", term.out.String())
+	}
+	if n := strings.Count(screen, "\n") + 1; n > 24 {
+		t.Errorf("écran de l'étape 2 sur %d lignes :\n%s", n, screen)
+	}
+	for _, want := range []string{"blanc sur noir", "« r » puis Entrée", "sans UTF-8", "base32",
+		"Entrée pour afficher le QR code."} {
+		if !strings.Contains(screen, want) {
+			t.Errorf("écran de l'étape 2 sans %q", want)
+		}
+	}
+	if strings.Contains(screen, "fond sombre") {
+		t.Error("écran de l'étape 2 : terminal à fond sombre encore demandé")
+	}
+}
+
+// Nom d'hôte de 31 caractères (la limite, nom court sans domaine) : l'écran d'état
+// tient en 80 colonnes. Le QR code du même pire cas (cloisonos@ + 31 caractères) est
+// vérifié par test_qr.c du dépôt helpers : 45 × 23 sur 80 × 24.
+func TestMenuLongHostnameFits80Columns(t *testing.T) {
+	const host = "pare-feu-siege-region-nord-0001"
+	if len(host) != 31 {
+		t.Fatalf("nom d'hôte de %d caractères", len(host))
+	}
+	term := &fakeTerm{lines: []string{"1", "q"}}
+	m := &Menu{Term: term, Audit: &audit.Memory{}, User: DefaultAccount, TTY: "ttyu0", Product: "CloisonOS Flex",
+		Status: StatusInfo{Version: "dev", Flavor: "Flex", Hostname: func() string { return host },
+			Marker: filepath.Join(t.TempDir(), "absent"), APISocket: func() bool { return false }}}
+	m.Run(context.Background())
+	out := term.out.String()
+	if !strings.Contains(out, "nom d'hôte "+host) {
+		t.Errorf("nom d'hôte absent de l'état :\n%s", out)
+	}
+	for i, l := range strings.Split(out, "\n") {
 		if n := len([]rune(l)); n > 80 {
 			t.Errorf("ligne %d de %d colonnes : %s", i, n, l)
 		}

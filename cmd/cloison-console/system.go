@@ -103,9 +103,10 @@ func (s *system) UnlockAccount(name string) error { return s.run(s.pw, "unlock",
 // est /var/empty.
 func (s *system) DeleteAccount(name string) error { return s.run(s.pw, "userdel", "-n", name) }
 
-// EnrollTOTP lance cloison-totp sur la console : il affiche le QR code et la
-// graine, vérifie le premier code, puis affiche les codes de secours. La graine
-// ne quitte pas ce processus.
+// EnrollTOTP lance cloison-totp sur la console : il affiche le QR code (-q : rendu
+// ansiutf8, blanc sur noir imposé ; « r » puis Entrée pour un autre rendu, selon la
+// taille de la console), efface l'écran, affiche la graine, vérifie le premier code,
+// puis affiche les codes de secours. La graine ne quitte pas ce processus.
 func (s *system) EnrollTOTP(ctx context.Context, name string) error {
 	cmd := exec.CommandContext(ctx, s.totp, "enroll", "-q", name)
 	cmd.Env = append(cleanEnv, "TERM="+os.Getenv("TERM"))

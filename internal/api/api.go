@@ -193,21 +193,95 @@ func (c *capture) WriteHeader(code int)        { c.code = code }
 // limite, Content-Length absent ou faux compris, sans jamais garder plus en
 // mémoire. Chaque route borne ensuite son corps à sa propre taille (decodeBody) :
 // un en-tête de groupe sur une route qui n'en admet pas n'ouvre rien.
+//
+// Tout 413, d'ici ou d'une route, ferme la connexion en douceur (closeGently).
 func limitBody(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		limit := int64(MaxObjectBody)
 		if bulk(r) {
 			limit = MaxRequestBody
 		}
-		if r.ContentLength > limit {
-			// La connexion est fermée après la réponse : le corps n'est pas lu.
-			w.Header().Set("Connection", "close")
-			tooLarge(limit).write(w)
-			return
+		body := &countedBody{ReadCloser: r.Body}
+		r.Body = http.MaxBytesReader(w, body, limit)
+		gw := w
+		var guard *sizeGuard
+		if r.ProtoMajor == 1 {
+			guard = &sizeGuard{ResponseWriter: w}
+			gw = guard
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, limit)
-		h.ServeHTTP(w, r)
+		if r.ContentLength > limit {
+			// Refus sur la longueur annoncée : le corps n'est pas lu pour la requête.
+			tooLarge(limit).write(gw)
+		} else {
+			h.ServeHTTP(gw, r)
+		}
+		if guard != nil && guard.tooLarge {
+			closeGently(w, r, body)
+		}
 	})
+}
+
+// DrainTimeout borne la lecture, après un 413, du reste d'un corps refusé.
+const DrainTimeout = 2 * time.Second
+
+// countedBody compte les octets lus du corps de la requête.
+type countedBody struct {
+	io.ReadCloser
+	n int64
+}
+
+func (b *countedBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.n += int64(n)
+	return n, err
+}
+
+// sizeGuard repère un 413 (HTTP/1.x) : il y ajoute Connection: close et laisse
+// lire le corps après la réponse (EnableFullDuplex), pour closeGently.
+type sizeGuard struct {
+	http.ResponseWriter
+	tooLarge bool
+	wrote    bool
+}
+
+func (g *sizeGuard) WriteHeader(code int) {
+	if !g.wrote && code == http.StatusRequestEntityTooLarge {
+		g.tooLarge = true
+		g.ResponseWriter.Header().Set("Connection", "close")
+		_ = http.NewResponseController(g.ResponseWriter).EnableFullDuplex()
+	}
+	g.wrote = true
+	g.ResponseWriter.WriteHeader(code)
+}
+
+func (g *sizeGuard) Write(b []byte) (int, error) {
+	g.wrote = true
+	return g.ResponseWriter.Write(b)
+}
+
+// Unwrap : ResponseController (Flush, délais) atteint la réponse d'origine.
+func (g *sizeGuard) Unwrap() http.ResponseWriter { return g.ResponseWriter }
+
+// closeGently termine un 413 en HTTP/1.x sans couper le client en plein envoi :
+// fermer aussitôt, le reste du corps non lu, ferait rejeter la connexion (RST)
+// et le client verrait « broken pipe » avant d'avoir lu la réponse (cloisonos#45).
+// La réponse complète (Connection: close) part d'abord ; le reste du corps est
+// ensuite lu et jeté, au plus jusqu'au plafond absolu MaxRequestBody (octets déjà
+// lus compris) et pendant DrainTimeout au plus ; la connexion est fermée ensuite
+// par le serveur. Rien de ce qui est lu n'est gardé ni interprété. Un client qui
+// attend 100 Continue sans avoir rien envoyé n'enverra pas son corps : rien à lire.
+func closeGently(w http.ResponseWriter, r *http.Request, body *countedBody) {
+	rc := http.NewResponseController(w)
+	_ = rc.Flush()
+	if body.n == 0 && strings.EqualFold(r.Header.Get("Expect"), "100-continue") {
+		return
+	}
+	left := MaxRequestBody - body.n
+	if left <= 0 {
+		return
+	}
+	_ = rc.SetReadDeadline(time.Now().Add(DrainTimeout))
+	_, _ = io.CopyN(io.Discard, body, left)
 }
 
 // tooLarge : 413 payload_too_large, avec la limite dépassée.
@@ -415,11 +489,19 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if b, until := s.PerOrigin.Blocked("o:" + org); b {
+	// Compter, puis vérifier (ADR-0018, cloisonos#70) : l'essai est réservé, compté
+	// d'avance comme un échec, par origine puis par compte, avant toute
+	// vérification. Une rafale simultanée n'obtient pas plus de places que la
+	// limite n'en laisse ; les autres essais reçoivent 429 sans atteindre
+	// cloison-authd.
+	byOrigin, ok, until := s.PerOrigin.Reserve("o:" + org)
+	if !ok {
 		s.limited(w, org, req.User, "origin", until)
 		return
 	}
-	if b, until := s.PerUser.Blocked("u:" + req.User); b {
+	byUser, ok, until := s.PerUser.Reserve("u:" + req.User)
+	if !ok {
+		byOrigin.Release()
 		s.limited(w, org, req.User, "user", until)
 		return
 	}
@@ -432,6 +514,9 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 
 	switch res.Outcome {
 	case authd.Accepted:
+		// Un succès n'est pas un échec : la réservation de l'origine est rendue ;
+		// le compteur du compte est effacé.
+		byOrigin.Release()
 		s.PerUser.Reset("u:" + req.User)
 		token, sess := s.Sessions.Create(session.Session{User: req.User, Recovery: res.Recovery,
 			RecoveryLeft: res.RecoveryLeft, Origin: org})
@@ -457,12 +542,13 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusCreated, resp)
 	case authd.Failed:
+		// Vérification impossible : rien n'est compté.
+		byOrigin.Release()
+		byUser.Release()
 		s.Audit.Event("session.error", "user", req.User, "origin", org, "reason", "authd")
 		writeProblem(w, apiv0.CodeAuthUnavailable,
 			"Vérification des identifiants indisponible.")
-	default: // Refused, Locked : même réponse
-		s.PerOrigin.Fail("o:" + org)
-		s.PerUser.Fail("u:" + req.User)
+	default: // Refused, Locked : même réponse ; l'échec reste compté (réservation gardée).
 		s.Audit.Event("session.refused", "user", req.User, "origin", org, "reason", res.Outcome.String())
 		writeProblem(w, apiv0.CodeAuthenticationFailed, "Identifiants refusés.")
 	}

@@ -21,6 +21,7 @@ const (
 	hdrWWWAuthenticate = "WWW-Authenticate"
 	hdrAllow           = "Allow"
 	hdrSetCookie       = "Set-Cookie"
+	hdrConnection      = "Connection"
 )
 
 // codeHeaders : en-têtes qui accompagnent un code d'erreur (référentiel, § 4).
@@ -30,6 +31,7 @@ var codeHeaders = map[string][]string{
 	apiv0.CodeMethodNotAllowed: {hdrAllow},
 	apiv0.CodeTooManyAttempts:  {hdrRetryAfter},
 	apiv0.CodeNotInitialized:   {hdrRetryAfter},
+	apiv0.CodePayloadTooLarge:  {hdrConnection},
 }
 
 // Schémas de sécurité.
@@ -237,6 +239,10 @@ func headers() map[string]*openapi.Header {
 			Schema: &schema.Schema{Type: "string"}},
 		hdrAllow: {Description: "Méthodes admises sur le chemin (GET, HEAD ; DELETE, POST).",
 			Schema: &schema.Schema{Type: "string"}},
+		hdrConnection: {Description: "HTTP/1.1, 413 payload_too_large : close. La réponse part complète, puis le reste du corps " +
+			"refusé est lu et jeté (jamais au-delà du plafond absolu de 2 Mio, ni plus de 2 s) avant la fermeture : " +
+			"le client lit la réponse au lieu d'une connexion coupée en plein envoi.",
+			Schema: &schema.Schema{Type: "string", Const: "close"}},
 		hdrSetCookie: {Description: "Transport cookie : pose (ouverture) ou efface (fermeture, session inconnue) le cookie " +
 			SessionCookie + " : Secure, HttpOnly, SameSite=Strict, Path=/, sans Domain, Max-Age égal à la durée restante.",
 			Schema: &schema.Schema{Type: "string"}},

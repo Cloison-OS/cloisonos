@@ -27,6 +27,11 @@ const (
 	MaxLifetimeCap = time.Hour
 )
 
+// StartTimeout : délai par défaut du premier octet du client (début de la
+// poignée de main TLS), décision du 2026-12-27. L'API borne de son côté la
+// poignée de main entière au même délai (listener.HandshakeTimeout).
+const StartTimeout = 5 * time.Second
+
 // Motifs de refus, comptés puis journalisés par lots.
 const (
 	RejectOrigin   = "origin"     // origine hors des plages d'administration
@@ -41,8 +46,11 @@ type Server struct {
 	MaxConns     int           // connexions simultanées, toutes origines
 	MaxPerOrigin int           // connexions simultanées par adresse source
 	Idle         time.Duration // inactivité maximale (dans les deux sens)
-	Lifetime     time.Duration // durée maximale d'une connexion
-	DialTimeout  time.Duration
+	// Start : délai du premier octet du client, en deçà de Idle ; 0 :
+	// StartTimeout. Une connexion muette est fermée à son échéance.
+	Start       time.Duration
+	Lifetime    time.Duration // durée maximale d'une connexion
+	DialTimeout time.Duration
 
 	mu        sync.Mutex
 	active    int
@@ -64,6 +72,8 @@ func (s *Server) Validate() error {
 		return errors.New("relay : inactivité hors de ]0, 10 min]")
 	case s.Lifetime <= 0 || s.Lifetime > MaxLifetimeCap:
 		return errors.New("relay : durée de vie hors de ]0, 1 h]")
+	case s.Start < 0 || s.Start > s.Idle:
+		return errors.New("relay : délai du premier octet hors de [0, inactivité]")
 	}
 	return nil
 }
@@ -206,8 +216,19 @@ func (s *Server) handle(c net.Conn) {
 	s.pipe(c, up)
 }
 
+// startTimeout : délai du premier octet du client, jamais au-delà de Idle.
+func (s *Server) startTimeout() time.Duration {
+	d := s.Start
+	if d == 0 {
+		d = StartTimeout
+	}
+	return min(d, s.Idle)
+}
+
 // pipe copie dans les deux sens. L'inactivité se mesure sur les deux sens à la
-// fois : un sens silencieux pendant que l'autre transfère ne coupe rien.
+// fois : un sens silencieux pendant que l'autre transfère ne coupe rien. Avant le
+// premier octet du client (a), le délai est celui de Start : une connexion qui
+// n'entame pas sa poignée de main est fermée à son échéance.
 func (s *Server) pipe(a, b net.Conn) {
 	var last atomic.Int64
 	last.Store(time.Now().UnixNano())
@@ -217,13 +238,18 @@ func (s *Server) pipe(a, b net.Conn) {
 	defer life.Stop()
 
 	var wg sync.WaitGroup
-	cp := func(dst, src net.Conn) {
+	cp := func(dst, src net.Conn, waitFirst bool) {
 		defer wg.Done()
 		buf := make([]byte, 32<<10)
 		for {
-			_ = src.SetReadDeadline(time.Now().Add(s.Idle))
+			d := s.Idle
+			if waitFirst {
+				d = s.startTimeout()
+			}
+			_ = src.SetReadDeadline(time.Now().Add(d))
 			n, err := src.Read(buf)
 			if n > 0 {
+				waitFirst = false
 				last.Store(time.Now().UnixNano())
 				_ = dst.SetWriteDeadline(time.Now().Add(s.Idle))
 				if _, werr := dst.Write(buf[:n]); werr != nil {
@@ -233,7 +259,7 @@ func (s *Server) pipe(a, b net.Conn) {
 			}
 			if err != nil {
 				var ne net.Error
-				if errors.As(err, &ne) && ne.Timeout() &&
+				if errors.As(err, &ne) && ne.Timeout() && !waitFirst &&
 					time.Since(time.Unix(0, last.Load())) < s.Idle {
 					continue // l'autre sens est actif
 				}
@@ -249,8 +275,8 @@ func (s *Server) pipe(a, b net.Conn) {
 		}
 	}
 	wg.Add(2)
-	go cp(b, a)
-	go cp(a, b)
+	go cp(b, a, true)
+	go cp(a, b, false)
 	wg.Wait()
 	closeAll()
 }

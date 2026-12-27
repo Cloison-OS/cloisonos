@@ -16,6 +16,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -144,11 +145,27 @@ func main() {
 		}
 		gid, _ = strconv.Atoi(g.Gid)
 	}
-	ln, err := listener.Listen(*sock, 0o660, gid)
+	// Profil TLS (ADR-0009). La poignée de main se fait dans le listener, dans le
+	// même délai que l'en-tête PROXY : 5 s depuis l'acceptation, de bout en bout
+	// (listener.HandshakeTimeout, décision du 2026-12-27).
+	tlsConf := &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		// Chaîne complète (feuille, intermédiaire « services »), renouvelée à chaud.
+		GetCertificate: certs.getCertificate,
+		// Hybride post-quantique d'abord, puis P-384 et P-256. Suites : AES-256-GCM
+		// et AES-128-GCM (fips140=on, non réglable en TLS 1.3 dans crypto/tls).
+		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.CurveP384, tls.CurveP256},
+		// ALPN : ceux que ServeTLS annonçait (HTTP/2, puis HTTP/1.1).
+		NextProtos: []string{"h2", "http/1.1"},
+	}
+	ln, err := listener.Listen(*sock, 0o660, gid, tlsConf)
 	if err != nil {
 		log.Fatalf("socket : %v", err)
 	}
 	ln.Rejected = func(err error) { aud.Event("connection.rejected", "reason", err.Error()) }
+	ln.HandshakeFailed = func(remote net.Addr, err error) {
+		log.Printf("http: TLS handshake error from %s: %v", remote, err)
+	}
 
 	// Appliance non initialisée (B29) : l'API répond 503 not_initialized à toute
 	// requête jusqu'à ce que le compte initial soit créé sur la console.
@@ -176,17 +193,10 @@ func main() {
 		Web: webui.Handler(),
 	}
 
+	// Le listener livre des connexions TLS établies (*tls.Conn) : Serve, sans
+	// TLSConfig, les sert en HTTP/2 ou HTTP/1.1 selon l'ALPN négocié.
 	hs := &http.Server{
-		Handler: srv.Handler(),
-		TLSConfig: &tls.Config{
-			MinVersion: tls.VersionTLS13,
-			// Chaîne complète (feuille, intermédiaire « services »), renouvelée à chaud.
-			GetCertificate: certs.getCertificate,
-			// Profil TLS (ADR-0009) : hybride post-quantique d'abord, puis P-384 et
-			// P-256. Suites : AES-256-GCM et AES-128-GCM (fips140=on, non réglable
-			// en TLS 1.3 dans crypto/tls).
-			CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.CurveP384, tls.CurveP256},
-		},
+		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      15 * time.Second,
@@ -247,7 +257,7 @@ func main() {
 
 	aud.Event("api.started", "version", version, "socket", *sock, "session_ttl", ttl.String())
 	log.Printf("à l'écoute sur %s (version %s)", *sock, version)
-	if err := hs.ServeTLS(ln, "", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if err := hs.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}
 	_ = os.Remove(*sock)

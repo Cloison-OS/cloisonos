@@ -41,6 +41,7 @@ func main() {
 		maxConns  = flag.Int("max-conns", 256, "connexions simultanées, toutes origines (4096 au plus)")
 		perOrigin = flag.Int("max-per-origin", 32, "connexions simultanées par adresse source")
 		idle      = flag.Duration("idle", 2*time.Minute, "inactivité maximale (10 min au plus)")
+		startTO   = flag.Duration("start", relay.StartTimeout, "délai du premier octet du client (poignée de main TLS entamée), inactivité au plus")
 		lifetime  = flag.Duration("lifetime", 15*time.Minute, "durée maximale d'une connexion (1 h au plus)")
 		showVer   = flag.Bool("version", false, "affiche la version")
 	)
@@ -53,7 +54,7 @@ func main() {
 	log.SetPrefix("cloison-relayd: ")
 
 	srv := &relay.Server{Upstream: *upstream, MaxConns: *maxConns, MaxPerOrigin: *perOrigin,
-		Idle: *idle, Lifetime: *lifetime, DialTimeout: 5 * time.Second}
+		Idle: *idle, Start: *startTO, Lifetime: *lifetime, DialTimeout: 5 * time.Second}
 	if err := srv.Validate(); err != nil {
 		log.Fatal(err)
 	}

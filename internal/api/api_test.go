@@ -3,15 +3,18 @@
 package api
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -233,6 +236,191 @@ func TestRateLimit(t *testing.T) {
 	}
 	if hz.auth.calls != calls {
 		t.Fatal("cloison-authd interrogé malgré le blocage")
+	}
+}
+
+// gatedAuth : faux cloison-authd qui compte les vérifications et les retient
+// jusqu'à l'ouverture de gate ; refuse tout, sauf alice/bonne/123456.
+type gatedAuth struct {
+	calls atomic.Int32
+	gate  chan struct{}
+}
+
+func (g *gatedAuth) Check(ctx context.Context, user, pass, code, _ string) authd.Result {
+	g.calls.Add(1)
+	select {
+	case <-g.gate:
+	case <-ctx.Done():
+		return authd.Result{Outcome: authd.Failed}
+	}
+	if user == "alice" && pass == "bonne" && code == "123456" {
+		return authd.Result{Outcome: authd.Accepted}
+	}
+	return authd.Result{Outcome: authd.Refused}
+}
+
+// doFrom : POST /api/v0/session depuis l'origine remote (« adresse:port »).
+func (hz *harness) doFrom(remote, body string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest("POST", "/api/v0/session", strings.NewReader(body))
+	r.RemoteAddr = remote
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	hz.h.ServeHTTP(w, r)
+	return w
+}
+
+// burst envoie bodies[i] depuis remotes[i], tous en même temps, pendant que la
+// vérification est retenue ; elle n'est relâchée qu'une fois rendues toutes les
+// réponses qui ne l'attendent pas (len(bodies) - verified). Rend les réponses.
+func burst(t *testing.T, hz *harness, g *gatedAuth, remotes, bodies []string, verified int) []*httptest.ResponseRecorder {
+	t.Helper()
+	g.gate = make(chan struct{})
+	out := make([]*httptest.ResponseRecorder, len(bodies))
+	done := make(chan int, len(bodies))
+	start := make(chan struct{})
+	for i := range bodies {
+		go func() {
+			<-start
+			out[i] = hz.doFrom(remotes[i], bodies[i])
+			done <- i
+		}()
+	}
+	close(start)
+	deadline := time.After(10 * time.Second)
+	for n := 0; n < len(bodies)-verified; n++ {
+		select {
+		case <-done:
+		case <-deadline:
+			close(g.gate)
+			t.Fatalf("%d réponses sur %d avant la vérification : %d vérifications en cours", n,
+				len(bodies)-verified, g.calls.Load())
+		}
+	}
+	close(g.gate)
+	for n := 0; n < verified; n++ {
+		<-done
+	}
+	return out
+}
+
+// Limite sous la concurrence (cloisonos#70, ADR-0018) : à 9 échecs sur 10, une
+// rafale simultanée n'obtient qu'une vérification ; les autres essais reçoivent
+// 429 avec Retry-After, sans atteindre cloison-authd. Par origine et par compte.
+func TestRateLimitConcurrent(t *testing.T) {
+	const n = 20
+	for _, key := range []string{"origin", "user"} {
+		t.Run(key, func(t *testing.T) {
+			hz := newHarness(t)
+			g := &gatedAuth{gate: make(chan struct{})}
+			close(g.gate)
+			hz.srv.Auth = g
+			hz.srv.sleep = func(context.Context, time.Duration) {}
+			// Par origine : comptes tous différents, une seule origine. Par compte :
+			// un seul compte, des origines toutes différentes.
+			remote := func(i int) string {
+				if key == "origin" {
+					return "192.0.2.50:41000"
+				}
+				return "192.0.2." + strconv.Itoa(100+i) + ":41000"
+			}
+			user := func(i int) string {
+				if key == "origin" {
+					return "inconnu" + strconv.Itoa(i)
+				}
+				return "alice"
+			}
+			for i := 0; i < 9; i++ {
+				problemOf(t, hz.doFrom(remote(i), login(user(i), "fausse", "000000")), http.StatusUnauthorized,
+					apiv0.CodeAuthenticationFailed)
+			}
+			g.calls.Store(0)
+			var remotes, bodies []string
+			for i := 0; i < n; i++ {
+				remotes = append(remotes, remote(20+i))
+				bodies = append(bodies, login(user(20+i), "fausse", "000000"))
+			}
+			out := burst(t, hz, g, remotes, bodies, 1)
+			if c := g.calls.Load(); c != 1 {
+				t.Fatalf("%d vérifications, 1 attendue", c)
+			}
+			var n401, n429 int
+			for _, w := range out {
+				switch w.Code {
+				case http.StatusUnauthorized:
+					n401++
+				case http.StatusTooManyRequests:
+					n429++
+					problemOf(t, w, http.StatusTooManyRequests, apiv0.CodeTooManyAttempts)
+					if ra, err := strconv.Atoi(w.Header().Get("Retry-After")); err != nil || ra < 1 || ra > 301 {
+						t.Errorf("Retry-After %q", w.Header().Get("Retry-After"))
+					}
+				}
+			}
+			if n401 != 1 || n429 != n-1 {
+				t.Fatalf("%d × 401, %d × 429", n401, n429)
+			}
+			if !strings.Contains(strings.Join(hz.audit.Snapshot(), "\n"), "event=session.limited") ||
+				!strings.Contains(strings.Join(hz.audit.Snapshot(), "\n"), "key="+key) {
+				t.Fatalf("refus non audité par %s", key)
+			}
+		})
+	}
+}
+
+// Une réservation rendue après un succès libère sa place : à 9 échecs, une
+// connexion réussie laisse encore un essai vérifié, puis 429. Pendant la
+// vérification du succès, la place est prise : un essai simultané reçoit 429.
+func TestRateLimitSuccessReleases(t *testing.T) {
+	hz := newHarness(t)
+	g := &gatedAuth{gate: make(chan struct{})}
+	close(g.gate)
+	hz.srv.Auth = g
+	hz.srv.sleep = func(context.Context, time.Duration) {}
+	const org = "192.0.2.50:41000"
+	for i := 0; i < 9; i++ {
+		hz.doFrom(org, login("inconnu"+strconv.Itoa(i), "fausse", "000000"))
+	}
+	g.gate = make(chan struct{})
+	g.calls.Store(0)
+	ok := make(chan int, 1)
+	go func() { ok <- hz.doFrom(org, login("alice", "bonne", "123456")).Code }()
+	for g.calls.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	if w := hz.doFrom(org, login("autre", "fausse", "000000")); w.Code != http.StatusTooManyRequests {
+		t.Fatalf("essai pendant la vérification d'un succès : %d", w.Code)
+	}
+	close(g.gate)
+	if c := <-ok; c != http.StatusCreated {
+		t.Fatalf("succès : %d", c)
+	}
+	problemOf(t, hz.doFrom(org, login("autre", "fausse", "000000")), http.StatusUnauthorized, apiv0.CodeAuthenticationFailed)
+	problemOf(t, hz.doFrom(org, login("autre2", "fausse", "000000")), http.StatusTooManyRequests, apiv0.CodeTooManyAttempts)
+	// cloison-authd indisponible : rien n'est compté.
+	hz2 := newHarness(t)
+	hz2.auth.next = &authd.Result{Outcome: authd.Failed}
+	for i := 0; i < 15; i++ {
+		problemOf(t, hz2.do("POST", "/api/v0/session", login("alice", "bonne", "123456"), ""),
+			http.StatusServiceUnavailable, apiv0.CodeAuthUnavailable)
+	}
+}
+
+// Levée du blocage à l'échéance de Retry-After.
+func TestRateLimitLifted(t *testing.T) {
+	hz := newHarness(t)
+	hz.srv.PerOrigin = ratelimit.New(3, time.Second)
+	for i := 0; i < 3; i++ {
+		hz.do("POST", "/api/v0/session", login("inconnu"+strconv.Itoa(i), "fausse", "000000"), "")
+	}
+	w := hz.do("POST", "/api/v0/session", login("alice", "bonne", "123456"), "")
+	problemOf(t, w, http.StatusTooManyRequests, apiv0.CodeTooManyAttempts)
+	ra, err := strconv.Atoi(w.Header().Get("Retry-After"))
+	if err != nil || ra < 1 || ra > 2 {
+		t.Fatalf("Retry-After %q", w.Header().Get("Retry-After"))
+	}
+	time.Sleep(time.Duration(ra) * time.Second)
+	if w := hz.do("POST", "/api/v0/session", login("alice", "bonne", "123456"), ""); w.Code != http.StatusCreated {
+		t.Fatalf("après Retry-After : %d %s", w.Code, w.Body)
 	}
 }
 
@@ -942,5 +1130,88 @@ func TestProblemTypes(t *testing.T) {
 	}
 	if apiv0.ProblemBase != "https://cloison-os.fr/api/problemes/" || len(seen) != 16 {
 		t.Errorf("base %s, %d codes", apiv0.ProblemBase, len(seen))
+	}
+}
+
+// 413 sur une vraie connexion HTTP/1.1 (cloisonos#45) : la réponse complète part
+// avec Connection: close, le reste du corps est lu et jeté, puis la connexion se
+// ferme ; le client finit son envoi sans « broken pipe » et lit la réponse.
+func TestTooLargeClosesGently(t *testing.T) {
+	hz := newHarness(t)
+	srv := httptest.NewServer(hz.h)
+	defer srv.Close()
+	for _, c := range []struct {
+		name, path, extra string
+		size              int
+		limit             int64
+	}{
+		{"longueur annoncée, chemin inconnu", "/inconnu", "", MaxObjectBody + 1, MaxObjectBody},
+		{"longueur annoncée, session", "/api/v0/session", "", MaxRequestBody, MaxObjectBody},
+		{"route, session", "/api/v0/session", "", MaxSessionBody + 1, MaxSessionBody},
+		{"morceaux, session", "/api/v0/session", "chunked", 200 << 10, MaxSessionBody},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+			body := `{"user":"` + strings.Repeat("a", c.size-len(`{"user":""}`)) + `"}`
+			var req string
+			if c.extra == "chunked" {
+				req = "POST " + c.path + " HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n" +
+					"Transfer-Encoding: chunked\r\n\r\n" + strconv.FormatInt(int64(len(body)), 16) + "\r\n" + body + "\r\n0\r\n\r\n"
+			} else {
+				req = "PUT " + c.path + " HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n" +
+					"Content-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n" + body
+				if c.path == "/api/v0/session" {
+					req = "POST" + strings.TrimPrefix(req, "PUT")
+				}
+			}
+			werr := make(chan error, 1)
+			go func() { _, err := io.WriteString(conn, req); werr <- err }()
+			resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			if err != nil {
+				t.Fatalf("réponse illisible : %v", err)
+			}
+			b, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatalf("corps de la réponse : %v", err)
+			}
+			var p apiv0.Problem
+			if resp.StatusCode != http.StatusRequestEntityTooLarge || json.Unmarshal(b, &p) != nil ||
+				p.Code != apiv0.CodePayloadTooLarge || p.MaxBytes != c.limit || !resp.Close {
+				t.Fatalf("%d, Connection %q, %s", resp.StatusCode, resp.Header.Get("Connection"), b)
+			}
+			if err := <-werr; err != nil {
+				t.Fatalf("envoi interrompu : %v", err)
+			}
+			if n, err := conn.Read(make([]byte, 1)); n != 0 || !errors.Is(err, io.EOF) {
+				t.Fatalf("après la réponse : %d %v (fermeture attendue)", n, err)
+			}
+		})
+	}
+	if hz.auth.calls != 0 {
+		t.Fatalf("cloison-authd interrogé : %d", hz.auth.calls)
+	}
+}
+
+// closeGently ne lit jamais plus que le plafond absolu, octets déjà lus compris,
+// et rien pour un client qui attend 100 Continue sans avoir rien envoyé.
+func TestCloseGentlyBounded(t *testing.T) {
+	src := strings.NewReader(strings.Repeat(" ", 3*MaxRequestBody))
+	body := &countedBody{ReadCloser: io.NopCloser(src)}
+	_, _ = io.CopyN(io.Discard, body, MaxObjectBody+1)
+	r := httptest.NewRequest("PUT", "/inconnu", nil)
+	closeGently(httptest.NewRecorder(), r, body)
+	if body.n != MaxRequestBody {
+		t.Fatalf("%d octets lus, plafond %d", body.n, MaxRequestBody)
+	}
+	body = &countedBody{ReadCloser: io.NopCloser(strings.NewReader("corps"))}
+	r.Header.Set("Expect", "100-continue")
+	closeGently(httptest.NewRecorder(), r, body)
+	if body.n != 0 {
+		t.Fatalf("100-continue : %d octets lus", body.n)
 	}
 }

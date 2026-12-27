@@ -4,9 +4,15 @@
 // exige l'en-tête PROXY v2 du relais en tête de chaque connexion. Une connexion
 // sans en-tête valide, ou dont l'origine sort des plages d'administration
 // compilées (mgmtnet, ADR-0032), est fermée avant toute lecture TLS.
+//
+// Avec une configuration TLS, la poignée de main se fait ici aussi, dans le même
+// délai que l'en-tête PROXY (HandshakeTimeout, compté depuis l'acceptation) :
+// Accept ne livre que des connexions TLS établies.
 package listener
 
 import (
+	"context"
+	"crypto/tls"
 	"errors"
 	"net"
 	"os"
@@ -17,8 +23,14 @@ import (
 	"github.com/Cloison-OS/cloisonos/internal/proxyproto"
 )
 
-// HeaderTimeout borne la lecture de l'en-tête PROXY.
-const HeaderTimeout = 5 * time.Second
+// HandshakeTimeout borne, depuis l'acceptation de la connexion, la lecture de
+// l'en-tête PROXY et la poignée de main TLS ensemble (décision du 2026-12-27) :
+// une connexion qui n'entame pas ou ne termine pas sa poignée de main dans ce
+// délai est fermée.
+const HandshakeTimeout = 5 * time.Second
+
+// handshakeTimeout : HandshakeTimeout, raccourci par les tests.
+var handshakeTimeout = HandshakeTimeout
 
 type conn struct {
 	net.Conn
@@ -33,13 +45,19 @@ type Listener struct {
 	ready chan net.Conn
 	done  chan struct{}
 	once  sync.Once
+	start sync.Once
+	tls   *tls.Config
 	// Rejected est appelé pour chaque connexion refusée (en-tête absent ou invalide).
 	Rejected func(error)
+	// HandshakeFailed est appelé pour chaque poignée de main TLS échouée ou hors
+	// délai, avec l'adresse du client.
+	HandshakeFailed func(remote net.Addr, err error)
 }
 
 // Listen crée le socket Unix path (remplace un socket existant), en mode mode et
-// groupe gid (-1 : inchangé).
-func Listen(path string, mode os.FileMode, gid int) (*Listener, error) {
+// groupe gid (-1 : inchangé). conf : configuration TLS de la poignée de main ;
+// nil : connexions livrées sans TLS, juste après l'en-tête PROXY.
+func Listen(path string, mode os.FileMode, gid int, conf *tls.Config) (*Listener, error) {
 	if fi, err := os.Lstat(path); err == nil {
 		if fi.Mode()&os.ModeSocket == 0 {
 			return nil, errors.New("listener : " + path + " existe et n'est pas un socket")
@@ -60,13 +78,13 @@ func Listen(path string, mode os.FileMode, gid int) (*Listener, error) {
 			return nil, err
 		}
 	}
-	return Wrap(l), nil
+	return Wrap(l, conf), nil
 }
 
-// Wrap applique la lecture PROXY à un listener existant.
-func Wrap(l net.Listener) *Listener {
-	pl := &Listener{l: l, ready: make(chan net.Conn), done: make(chan struct{})}
-	go pl.loop()
+// Wrap applique la lecture PROXY, puis la poignée de main TLS si conf n'est pas
+// nil, à un listener existant.
+func Wrap(l net.Listener, conf *tls.Config) *Listener {
+	pl := &Listener{l: l, ready: make(chan net.Conn), done: make(chan struct{}), tls: conf}
 	return pl
 }
 
@@ -90,7 +108,8 @@ func (pl *Listener) loop() {
 }
 
 func (pl *Listener) handshake(c net.Conn) {
-	_ = c.SetReadDeadline(time.Now().Add(HeaderTimeout))
+	deadline := time.Now().Add(handshakeTimeout)
+	_ = c.SetDeadline(deadline)
 	h, err := proxyproto.Read(c)
 	if err == nil && (h.Local || !h.Source.IsValid()) {
 		err = errors.New("listener : en-tête PROXY sans adresse client")
@@ -105,16 +124,43 @@ func (pl *Listener) handshake(c net.Conn) {
 		c.Close()
 		return
 	}
-	_ = c.SetReadDeadline(time.Time{})
+	var out net.Conn = &conn{Conn: c, remote: proxyproto.Addr(h.Source)}
+	if pl.tls != nil {
+		// Même échéance que l'en-tête PROXY : le délai ne se renouvelle pas. La
+		// fermeture du listener interrompt aussi la poignée de main.
+		ctx, cancel := context.WithDeadline(context.Background(), deadline)
+		go func() {
+			select {
+			case <-pl.done:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+		tc := tls.Server(out, pl.tls)
+		err := tc.HandshakeContext(ctx)
+		cancel()
+		if err != nil {
+			if pl.HandshakeFailed != nil {
+				pl.HandshakeFailed(out.RemoteAddr(), err)
+			}
+			c.Close()
+			return
+		}
+		out = tc
+	}
+	_ = c.SetDeadline(time.Time{})
 	select {
-	case pl.ready <- &conn{Conn: c, remote: proxyproto.Addr(h.Source)}:
+	case pl.ready <- out:
 	case <-pl.done:
-		c.Close()
+		out.Close()
 	}
 }
 
-// Accept renvoie la prochaine connexion dont l'en-tête PROXY est valide.
+// Accept renvoie la prochaine connexion dont l'en-tête PROXY est valide (et la
+// poignée de main TLS faite). L'acceptation commence au premier appel : Rejected
+// et HandshakeFailed se posent avant.
 func (pl *Listener) Accept() (net.Conn, error) {
+	pl.start.Do(func() { go pl.loop() })
 	select {
 	case c := <-pl.ready:
 		return c, nil

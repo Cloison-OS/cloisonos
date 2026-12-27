@@ -89,10 +89,10 @@ func finishMeta(id, host string, p *Plan, ev *events) {
 	if host == "" {
 		return
 	}
-	if h, ok := NormalizeHostname(host); ok {
+	if h, why := CheckHostname(host); why == "" {
 		p.Hostname = h
 	} else {
-		ev.alert("hostname.refused", "source", "meta-data", "reason", "invalid")
+		ev.alert("hostname.refused", "source", "meta-data", "reason", why)
 	}
 }
 

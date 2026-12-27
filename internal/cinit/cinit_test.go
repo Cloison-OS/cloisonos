@@ -328,7 +328,7 @@ func TestLocalAndFinalFlex(t *testing.T) {
 		{"event=network.applied", "interface=vtnet1", "ipv4=1", "ipv6=1"},
 		{"event=network.dns.ignored", "reason=dns_over_tls_only"},
 		{"event=network.gateway.ignored", "interface=vtnet1", "family=ipv4", "reason=single_default_route", "level=alert"},
-		{"event=hostname.applied", "hostname=fw-par1-a"},
+		{"event=hostname.applied", "hostname=fw-par1-a", "source=datasource"},
 		{"event=write_file.applied", "mode=0600", "size=16"},
 		{"event=command.executed", "kind=bootcmd", "index=0", "status=0"},
 		{"event=commands.deferred", "kind=runcmd", "count=2"},
@@ -524,8 +524,12 @@ func TestNoDatasource(t *testing.T) {
 		!contains(ev, "event=interface.assigned", "interface=vtnet1", "enclave=mgmt") {
 		t.Errorf("événements = %v", ev)
 	}
-	if e.exists("rc.conf.d/hostname") {
-		t.Error("nom d'hôte écrit sans datasource")
+	// Sans datasource : nom par défaut, jamais celui de l'image FreeBSD.
+	if got := e.read("rc.conf.d/hostname"); !strings.HasSuffix(got, "hostname=\""+DefaultHostname+"\"\n") {
+		t.Errorf("hostname =\n%s", got)
+	}
+	if !contains(ev, "event=hostname.applied", "hostname=cloisonos", "source=default") {
+		t.Errorf("nom par défaut non journalisé : %v", ev)
 	}
 	if err := e.r.Local(context.Background()); err != nil || !contains(e.pending(), "event=instance.unchanged", "datasource=none") {
 		t.Errorf("second démarrage : %v", err)
@@ -602,6 +606,35 @@ func TestRefusals(t *testing.T) {
 		if st := loadState(e.r.StateDir); st.InstanceID != "iid-essai-01" {
 			t.Errorf("%s : état = %+v", c.name, st)
 		}
+	}
+}
+
+func TestHostnameDefault(t *testing.T) {
+	// Datasource sans nom d'hôte, ou avec un nom refusé : nom par défaut. Un nom
+	// valide du datasource l'emporte (voir TestFlex, TestNoDatasource).
+	for name, ud := range map[string]string{
+		"sans nom":      "#cloud-config\nruncmd: []\n",
+		"nom refusé":    "#cloud-config\nhostname: \"x; reboot\"\n",
+		"nom complet":   "#cloud-config\nfqdn: fw.example.net\n",
+		"nom trop long": "#cloud-config\nhostname: " + strings.Repeat("a", 32) + "\n",
+	} {
+		e := newEnv(t, Flex, twoIfs, &plan.Input{Kind: plan.KindNoCloud, MetaData: []byte("instance-id: iid-sans-nom\n"), UserData: []byte(ud)})
+		_ = e.r.Local(context.Background())
+		if got := e.read("rc.conf.d/hostname"); !strings.HasSuffix(got, "hostname=\"cloisonos\"\n") {
+			t.Errorf("%s : hostname =\n%s", name, got)
+		}
+		if !contains(e.pending(), "event=hostname.applied", "hostname=cloisonos", "source=default") {
+			t.Errorf("%s : nom par défaut non journalisé", name)
+		}
+	}
+	// local-hostname de meta-data seul : prioritaire sur le nom par défaut.
+	e := newEnv(t, Flex, twoIfs, &plan.Input{Kind: plan.KindNoCloud, MetaData: []byte(seedMeta)})
+	if err := e.r.Local(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.read("rc.conf.d/hostname"); !strings.HasSuffix(got, "hostname=\"meta\"\n") ||
+		!contains(e.pending(), "event=hostname.applied", "hostname=meta", "source=datasource") {
+		t.Errorf("hostname =\n%s", got)
 	}
 }
 

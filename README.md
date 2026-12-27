@@ -147,7 +147,7 @@ Agent lancé par rc à chaque démarrage, qui **n'intervient qu'au démarrage in
 - **Identifiant d'instance différent** (VM clonée, seed modifié) sur une appliance initialisée : le datasource est relu à chaque démarrage pour le détecter, une alerte `instance.ignored` est journalisée, et **rien n'est appliqué**.
 - **Seul rejeu : la réinitialisation**, demandée depuis la console. C'est un retour aux paramètres d'usine, avec effacement des disques : le répertoire d'état disparaît, et le démarrage suivant redevient un démarrage initial. Elle n'est pas dans cloison-init. Son point d'entrée est le marqueur d'état `state.json` (`cinit.Initialized`) : tant qu'il existe, rien n'est rejoué ; effacé, le datasource est rejoué. À ne pas confondre avec le redémarrage sur une configuration antérieure, qui ne concerne pas cloison-init.
 - **Seule action répétée** : la déclaration `cloison:` en attente est présentée à l'API à chaque démarrage, jusqu'à ce qu'elle l'applique. Ce n'est pas un rejeu du datasource : c'est la suite de l'initialisation, que l'API seule peut conclure.
-- **Sans datasource** au démarrage initial : attribution par défaut des interfaces et DHCP IPv4 (instance `iid-datasource-none`).
+- **Sans datasource** au démarrage initial : attribution par défaut des interfaces, DHCP IPv4 et nom d'hôte `cloisonos` (instance `iid-datasource-none`).
 - **Datasource présent mais refusé** (illisible, sans identifiant d'instance valide) : rien n'est configuré, pas même le réseau par défaut. L'appliance n'est pas initialisée, et l'essai reprend au démarrage suivant.
 - **Plan appliqué en partie** (une déclaration ou un réseau refusé, par exemple) : l'appliance est initialisée quand même (`result: partial`). Corriger le seed ne suffit pas : il faut la console, puis la réinitialisation.
 
@@ -179,7 +179,7 @@ Seul le format `#cloud-config` est accepté. Un script (`#!`), une archive MIME,
 
 | Clé | Traitement |
 |---|---|
-| `hostname`, `fqdn` | appliqués (`/etc/rc.conf.d/hostname`) ; `fqdn` l'emporte ; à défaut, `local-hostname` de `meta-data` |
+| `hostname`, `fqdn` | appliqués (`/etc/rc.conf.d/hostname`) ; `fqdn` l'emporte ; à défaut, `local-hostname` de `meta-data`. **Nom court** : un seul label RFC 1123, 31 caractères au plus, sans domaine (le domaine est géré à part). Un nom avec domaine est **refusé** (motif `fqdn`), jamais tronqué au premier label : le nom retenu ne serait pas celui donné, sans que l'exploitant le sache ; un nom trop long est refusé (`too_long`). Sans aucun nom valide, `cloisonos` (`DefaultHostname`), jamais celui de l'image FreeBSD |
 | `write_files` | **Flex seulement**. `path`, `content`, `encoding` (`b64`), `permissions` (0777 au plus), `owner`, `append`. Écriture atomique ; un lien symbolique à la destination est remplacé, jamais suivi |
 | `bootcmd`, `runcmd` | **Flex seulement**, refusés en Locked (ADR-0010). Exécutés une fois, par `/bin/sh`, sous root. Une liste d'arguments est exécutée telle quelle. Sortie dans `/var/log/cloison-init-output.log` (0600) |
 | `cloison` | namespace d'extension, voir plus bas |
@@ -291,7 +291,7 @@ Le journal ne reprend jamais le contenu de `user-data` : seulement des noms de c
 | `datasource.found`, `.none`, `.failed`, `.refused` | datasource |
 | `instance.new`, `instance.unchanged`, `instance.ignored` | instance ; `instance.ignored` (alerte) : identifiant différent sur une appliance initialisée, rien n'est appliqué |
 | `key.refused`, `key.ignored`, `metadata.key.*`, `userdata.refused` | clés de `#cloud-config` et de `meta-data` |
-| `hostname.accepted`, `.applied`, `.refused` | nom d'hôte |
+| `hostname.accepted`, `.applied`, `.refused` | nom d'hôte (`.applied` : `source=datasource` ou `default`) |
 | `interface.assigned`, `.unassigned`, `interfaces.refused`, `.none`, `.no_mgmt`, `enclave.route` | rattachement aux Enclaves, route par défaut de chaque Enclave |
 | `network.applied`, `.default`, `.refused`, `.address.refused`, `.lease.refused`, `.interface.refused`, `.dns.ignored`, `.key.ignored`, `.gateway.*`, `.routes.applied` | réseau |
 | `write_file.applied`, `.refused`, `.failed`, `write_files.refused` | fichiers |

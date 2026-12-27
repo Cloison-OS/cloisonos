@@ -236,18 +236,48 @@ func ValidEnclaveName(s string) bool { return enclaveRe.MatchString(s) }
 // ValidInstanceID dit si s peut servir d'identifiant d'instance.
 func ValidInstanceID(s string) bool { return instanceIDRe.MatchString(s) }
 
-// NormalizeHostname valide un nom d'hôte (RFC 1123) et le rend en minuscules.
-func NormalizeHostname(s string) (string, bool) {
+// MaxHostnameLen : longueur maximale du nom d'hôte de l'appliance (décision du
+// porteur du 2026-12-27). Le nom est court, sans domaine : le domaine est une
+// information gérée à part.
+const MaxHostnameLen = 31
+
+// Motifs de refus d'un nom d'hôte (événements hostname.refused et key.refused).
+const (
+	HostnameInvalid = "invalid"  // caractères ou forme hors RFC 1123
+	HostnameFQDN    = "fqdn"     // nom avec domaine : refusé, jamais tronqué
+	HostnameTooLong = "too_long" // plus de MaxHostnameLen caractères
+)
+
+// CheckHostname valide un nom d'hôte court : un seul label RFC 1123 (lettres,
+// chiffres, tirets, sans tiret en tête ni en fin), MaxHostnameLen caractères au
+// plus, rendu en minuscules. Un nom complet (avec domaine) est refusé plutôt que
+// tronqué au premier label : le nom gardé ne serait pas celui que l'exploitant a
+// donné, sans qu'il le sache. why donne le motif du refus.
+func CheckHostname(s string) (h, why string) {
 	s = strings.ToLower(strings.TrimSuffix(s, "."))
-	if len(s) == 0 || len(s) > 253 {
-		return "", false
+	if s == "" {
+		return "", HostnameInvalid
 	}
-	for _, l := range strings.Split(s, ".") {
+	labels := strings.Split(s, ".")
+	for _, l := range labels {
 		if !labelRe.MatchString(l) {
-			return "", false
+			return "", HostnameInvalid
 		}
 	}
-	return s, true
+	if len(labels) > 1 {
+		return "", HostnameFQDN
+	}
+	if len(s) > MaxHostnameLen {
+		return "", HostnameTooLong
+	}
+	return s, ""
+}
+
+// NormalizeHostname dit si s est un nom d'hôte court valide (CheckHostname) et
+// le rend en minuscules.
+func NormalizeHostname(s string) (string, bool) {
+	h, why := CheckHostname(s)
+	return h, why == ""
 }
 
 // reservedEnclaves : noms qui prêteraient à confusion (ADR-0025 § 1).

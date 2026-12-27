@@ -73,7 +73,9 @@ func TestConfigDriveMeta(t *testing.T) {
 	if err := p.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	if p.InstanceID != "0b0c7a2e-8f2b-4c1e-9a53-2c4c0c1d2e3f" || p.Hostname != "vm1.example.net" {
+	// Nom avec domaine : refusé, jamais tronqué (nom d'hôte court, 31 caractères au plus).
+	if p.InstanceID != "0b0c7a2e-8f2b-4c1e-9a53-2c4c0c1d2e3f" || p.Hostname != "" ||
+		!has(p, "hostname.refused", "source", "meta-data", "reason", "fqdn") {
 		t.Fatalf("plan = %+v", p)
 	}
 	for _, k := range []string{"admin_pass", "public_keys", "random_seed"} {
@@ -160,8 +162,9 @@ timezone: Europe/Paris
 inconnue: {a: hunter2-secret}
 `
 	p := parseNoCloud(t, ud, "")
-	if p.Hostname != "fw-par1-a.example.net" {
-		t.Fatalf("nom d'hôte = %q", p.Hostname)
+	// fqdn avec domaine refusé : le nom court de hostname est retenu.
+	if p.Hostname != "fw-par1-a" || !has(p, "key.refused", "key", "fqdn", "reason", "fqdn") {
+		t.Fatalf("nom d'hôte = %q, événements %+v", p.Hostname, p.Events)
 	}
 	for k, reason := range map[string]string{
 		"password": "credential", "chpasswd": "credential", "ssh_authorized_keys": "credential",
@@ -186,6 +189,42 @@ inconnue: {a: hunter2-secret}
 	p = parseNoCloud(t, "#cloud-config\nhostname: court\n", "")
 	if p.Hostname != "court" {
 		t.Errorf("nom d'hôte = %q", p.Hostname)
+	}
+}
+
+func TestHostnameShort(t *testing.T) {
+	max := strings.Repeat("a", MaxHostnameLen)
+	for in, want := range map[string][2]string{
+		"FW-1":                  {"fw-1", ""},
+		"fw-1.":                 {"fw-1", ""},
+		max:                     {max, ""},
+		max + "b":               {"", HostnameTooLong},
+		"fw.example.net":        {"", HostnameFQDN},
+		"fw..example":           {"", HostnameInvalid},
+		"-fw":                   {"", HostnameInvalid},
+		"fw_1":                  {"", HostnameInvalid},
+		"":                      {"", HostnameInvalid},
+		strings.Repeat("a", 64): {"", HostnameInvalid},
+	} {
+		if h, why := CheckHostname(in); h != want[0] || why != want[1] {
+			t.Errorf("CheckHostname(%q) = %q, %q ; attendu %q, %q", in, h, why, want[0], want[1])
+		}
+	}
+	// Trop long dans user-data : refusé, local-hostname de meta-data retenu.
+	p := parseNoCloud(t, "#cloud-config\nhostname: "+max+"b\n", "")
+	if p.Hostname != "meta-host" || !has(p, "key.refused", "key", "hostname", "reason", "too_long") {
+		t.Errorf("nom trop long : %+v", p)
+	}
+	// local-hostname complet dans meta-data : refusé.
+	p = Parse(Input{Kind: KindNoCloud, MetaData: []byte("instance-id: i-1\nlocal-hostname: vm1.example.net\n")})
+	if p.Hostname != "" || !has(p, "hostname.refused", "source", "meta-data", "reason", "fqdn") {
+		t.Errorf("local-hostname complet : %+v", p)
+	}
+	// Un plan reçu avec un nom long ou complet est refusé par Validate.
+	for _, h := range []string{max + "b", "fw.example.net"} {
+		if err := (&Plan{InstanceID: "i", Hostname: h}).Validate(); err == nil {
+			t.Errorf("Validate accepte %q", h)
+		}
 	}
 }
 

@@ -73,9 +73,9 @@ func parseUserData(data []byte, p *Plan, ev *events) {
 		switch e.key {
 		case "hostname", "fqdn":
 			s, _ := str(e.val)
-			h, ok := NormalizeHostname(s)
-			if !ok {
-				ev.alert("key.refused", "key", e.key, "reason", "invalid")
+			h, why := CheckHostname(s)
+			if why != "" {
+				ev.alert("key.refused", "key", e.key, "reason", why)
 				continue
 			}
 			if e.key == "fqdn" {
@@ -101,7 +101,8 @@ func parseUserData(data []byte, p *Plan, ev *events) {
 			}
 		}
 	}
-	// Comme cloud-init sur FreeBSD : le nom complet l'emporte sur le nom court.
+	// Comme cloud-init sur FreeBSD, fqdn l'emporte sur hostname ; mais un nom avec
+	// domaine est refusé plus haut, et seul un nom court valide est retenu.
 	if fqdn != "" {
 		hostname = fqdn
 	}

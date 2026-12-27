@@ -44,6 +44,12 @@ const (
 	DefaultAPISocket = "/var/run/cloison/api/api.sock"
 )
 
+// DefaultHostname est le nom d'hôte écrit quand le datasource n'en donne aucun
+// (pas de datasource, ou ni hostname, ni fqdn, ni local-hostname) : l'appliance
+// ne garde pas celui de l'image FreeBSD dont elle est issue. Un nom fourni par
+// le datasource est toujours prioritaire.
+const DefaultHostname = "cloisonos"
+
 // Runner exécute les étapes de cloison-init. Les champs fonctionnels se
 // remplacent dans les essais.
 type Runner struct {
@@ -341,14 +347,17 @@ func (r *Runner) applyLocal(ctx context.Context, j *Journal, p *plan.Plan, flavo
 		ok = false
 	}
 
-	// 3. Nom d'hôte.
-	if p.Hostname != "" {
-		if err := r.writeRc("hostname", renderHostname(p.InstanceID, p.Hostname)); err != nil {
-			j.Alert("hostname.failed", "reason", "write_failed")
-			ok = false
-		} else {
-			j.Event("hostname.applied", "hostname", p.Hostname)
-		}
+	// 3. Nom d'hôte : celui du datasource, sinon DefaultHostname. Un nom refusé
+	// (alerte hostname.refused à l'analyse) donne aussi le nom par défaut.
+	hostname, from := p.Hostname, "datasource"
+	if hostname == "" {
+		hostname, from = DefaultHostname, "default"
+	}
+	if err := r.writeRc("hostname", renderHostname(p.InstanceID, hostname)); err != nil {
+		j.Alert("hostname.failed", "reason", "write_failed")
+		ok = false
+	} else {
+		j.Event("hostname.applied", "hostname", hostname, "source", from)
 	}
 
 	// 4. Déclaration cloison: gardée en attente de l'API.

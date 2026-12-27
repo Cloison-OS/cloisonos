@@ -346,3 +346,35 @@ func TestAutomatic(t *testing.T) {
 		}
 	}
 }
+
+// Appliance non initialisée (B29, cloisonos#17) : toute route répond 503
+// not_initialized, sans interroger cloison-authd ; ouverte, l'API sert.
+func TestNotInitialized(t *testing.T) {
+	hz := newHarness(t)
+	ready := false
+	hz.srv.Ready = func() bool { return ready }
+	hz.h = hz.srv.Handler()
+	for _, rq := range [][2]string{{"POST", "/v0/session"}, {"GET", "/v0/status"}, {"GET", "/v0/whoami"},
+		{"GET", "/v0/automatic"}, {"DELETE", "/v0/session"}, {"GET", "/v0/inconnu"}, {"GET", "/"}} {
+		body := ""
+		if rq[0] == "POST" {
+			body = login("alice", "bonne", "123456")
+		}
+		w := hz.do(rq[0], rq[1], body, "")
+		var e apiError
+		_ = json.Unmarshal(w.Body.Bytes(), &e)
+		if w.Code != http.StatusServiceUnavailable || e.Error != "not_initialized" || w.Header().Get("Retry-After") == "" {
+			t.Errorf("%s %s : %d %s", rq[0], rq[1], w.Code, w.Body)
+		}
+		if w.Header().Get("Strict-Transport-Security") == "" || w.Header().Get("Cache-Control") != "no-store" && rq[1] != "/" {
+			t.Errorf("%s %s : en-têtes de sécurité absents", rq[0], rq[1])
+		}
+	}
+	if hz.auth.calls != 0 {
+		t.Fatalf("cloison-authd interrogé %d fois avant l'initialisation", hz.auth.calls)
+	}
+	ready = true
+	if w := hz.do("POST", "/v0/session", login("alice", "bonne", "123456"), ""); w.Code != http.StatusCreated {
+		t.Fatalf("après l'initialisation : %d %s", w.Code, w.Body)
+	}
+}

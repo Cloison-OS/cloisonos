@@ -30,6 +30,7 @@ Le démon tourne sans privilège et refuse de démarrer en root. Il n'écoute qu
   - `-hosts` : noms, adresses et plages de l'appliance. Ils forment les contraintes de noms de l'intermédiaire « services » (avec `cloison.internal`) et les noms du certificat de l'API (`api.cloison.internal` si vide). S'ils changent, l'intermédiaire est recertifié et le certificat réémis.
   - **Flavor** : la KEK locale n'est admise qu'en Flex. La flavor a une seule source, le fichier `/etc/cloison/flavor` (`-flavor`, paquet `internal/flavor`) : absent, illisible ou douteux, elle est Locked. Un binaire compilé avec l'étiquette `locked` est Locked quel que soit le fichier. En Locked, l'API refuse de démarrer tant que les autres facteurs ne sont pas câblés. `GET /v0/status` rend cette flavor, et non plus la variante d'`os-release`, qui n'est qu'un affichage.
 - **Identifiants** : vérifiés par `cloison-authd` (dépôt helpers), seul composant privilégié. Seuls les membres de `cloison-admin` sont admis ; le compte initial est refusé (console seulement).
+- **Appliance non initialisée** (B29, #17) : tant que le compte initial n'est pas créé sur la console (marqueur `/var/db/cloison-console/initialized` absent ou douteux, `-initialized`, paquet `internal/initstate`), l'API répond **503 `not_initialized`** à toute requête, route inconnue et interface web comprises, avant tout traitement : `cloison-authd` n'est jamais interrogé. Elle s'ouvre seule dès que la console pose le marqueur (relu à chaque requête et toutes les 5 s, `api.opened` à l'audit), et le reste jusqu'au redémarrage.
 
 | Route | Rôle |
 |---|---|
@@ -60,6 +61,50 @@ Seule voie réseau vers l'API (ADR-0025 § 5). Il ne déchiffre rien, ne garde a
 - **Sources** : une origine hors des plages est coupée immédiatement (RST), avant tout contact avec l'API. Les refus sont comptés par motif et journalisés une fois par minute, pour ne pas inonder le journal.
 - **Limites** : 256 connexions simultanées (4096 au plus), 32 par origine, 2 min d'inactivité mesurée sur les deux sens (10 min au plus), 15 min de durée de vie (1 h au plus).
 - **Transmission** : en-tête PROXY v2 (adresse du client), puis copie des octets dans les deux sens, avec demi-fermeture.
+
+## cloison-console : premier démarrage et compte initial (#17, B29)
+
+Console de l'appliance, sur le port série (`ttyu0`) et la console vidéo (`ttyv0`) : init(8) la lance **à la place de getty** sur chaque console (`/etc/ttys` : `"/usr/local/libexec/cloison-console getty 3wire"`, init ajoute le nom de la console). Le marqueur `/var/db/cloison-console/initialized` décide :
+
+- **présent** (même douteux) : `exec` immédiat de `/usr/libexec/getty` avec les mêmes arguments, la connexion est la connexion normale (phrase de passe puis TOTP ou code de secours, rôle `totp` du dépôt build) ;
+- **absent** : appliance **non initialisée**. La console devient terminal de contrôle (comme `login_tty(3)`, `CLOCAL` pour une ligne série sans porteuse) et déroule le parcours. Plusieurs consoles : la première où l'on appuie sur Entrée prend le verrou (`flock`), les autres attendent la fin, puis passent à l'invite de connexion.
+
+Le parcours, sur 80 × 24 :
+
+1. **Phrase de passe** générée par `crypto/rand`, sans biais (paquet `internal/passphrase`) : 6 groupes de 5 lettres de `bcdefghjknprstuvx` (≈ 122 bits), affichée une seule fois, groupée pour la lecture. Elle se saisit **sans espaces**, à la confirmation (sans écho) comme à la connexion. Trois essais, sinon abandon, rien n'est créé.
+2. **Compte** créé **verrouillé** par `pw useradd -h 0` : la phrase passe par un tube et pw la hache selon `passwd_format` de login.conf ; elle est effacée de la mémoire aussitôt. Shell : ce binaire (menu, voir plus bas), répertoire `/var/empty`, groupe à lui seul ; jamais `wheel`, `operator` ni `cloison-admin` (contrôlé, sinon abandon).
+3. **TOTP** par `cloison-totp enroll -q` (dépôt helpers), sur la console : QR code texte seul à l'écran, puis graine base32, vérification d'un premier code (trois essais), puis **codes de secours**. La graine et les codes ne passent jamais par ce binaire.
+4. **Ouverture** : compte déverrouillé, puis marqueur posé d'un seul coup (`atomicfile`), en dernier : l'API s'ouvre. L'écran final donne l'empreinte SHA-256 de la racine de l'appliance (pour `cloison -fingerprint`).
+
+Garanties :
+- **Rien d'à moitié créé** : confirmation manquée, code refusé trois fois, Ctrl-C, coupure de la ligne ou arrêt : graine et compte sont retirés. Un compte resté d'un parcours interrompu (coupure de courant) est retiré au parcours suivant, avant toute chose, s'il porte le commentaire du parcours ; un compte du même nom qui ne le porte pas fait échouer le parcours sans être touché.
+- **Aucun secret** sur disque, en argument ni au journal. L'écran est effacé après la phrase de passe et après les codes de secours ; le journal de la console série de l'hyperviseur, lui, garde ce qui s'affiche (signalé à l'accueil).
+- **Clavier** : la phrase et les codes de secours n'utilisent que des lettres placées au même endroit en AZERTY, QWERTY et QWERTZ ; pour les chiffres du TOTP, l'écran rappelle le pavé numérique et la saisie est visible (ADR-0029 § 3). L'heure UTC et l'état de synchronisation du noyau sont affichés.
+- **Audit** (`LOG_AUTH`, `cloison-console`) : `console.firstboot.started`, `console.firstboot.cleanup` (alerte), `console.account.created`, `console.totp.enrolled` ou `console.totp.failed`, `console.firstboot.aborted` (étape, motif), `console.firstboot.completed`, `console.api.opened` ; `cloison-totp` journalise chaque code refusé, `cloison-apid` son ouverture (`api.opened`).
+
+**Menu du compte initial** : shell du compte (login(1) le lance en `-cloison-console`), premier menu minimal, sans shell : **État** (flavor, nom d'hôte, heure et synchronisation, initialisation, présence du socket de l'API) et **Quitter**. Chaque session est une alerte (`console.session.opened`, `LOG_ALERT`, ADR-0018). La console fermée (#23, #12) y ajoute ses entrées (`console.Menu.Items`).
+
+**Remise usine** : effacer le marqueur suffit (puis redémarrer). Au démarrage suivant, le parcours retire d'abord le compte initial resté (graine, codes de secours, compte), puis recommence. L'image exportée part sans marqueur (rôle `finalize` du dépôt build).
+
+**Pilotage par un automate** (essai d'un qcow2 neuf, lab#10) : invites à attendre, dans l'ordre, sur la console série :
+
+| Invite | Réponse |
+|---|---|
+| `Entrée pour commencer.` | Entrée |
+| `  Phrase de passe : xxxxx xxxxx xxxxx xxxxx xxxxx xxxxx` | (à relever, espaces retirés) |
+| `Saisissez-la pour confirmer` | la phrase, sans espaces |
+| `Entrée pour afficher le QR code.` | Entrée |
+| `scanner, puis Entrée (base32 ensuite)` | Entrée |
+| `  Secret      : <base32>` | (à relever : HMAC-SHA-256, 6 chiffres, 30 s) |
+| `Premier code pour activer : ` | code TOTP |
+| `   1.  xxxx xxxx xxxx xxxx` … `  10.` | (codes de secours, à relever) |
+| `Entrée une fois les codes conservés hors ligne.` | Entrée |
+| `Étape 4/4 : appliance initialisée, API ouverte.` | — |
+| `Entrée pour revenir à l'invite de connexion.` | Entrée, puis `login:` |
+| `login: ` | `cloisonos` |
+| `Password:` | la phrase, sans espaces |
+| `TOTP code (numeric keypad) or recovery code: ` | code TOTP d'une période suivante (anti-rejeu), ou code de secours |
+| `Choix : ` | `1` (État), `q` (Quitter) |
 
 ## cloison-init : initialisation compatible cloud-init (#8, #27)
 
@@ -358,7 +403,7 @@ ECDSA P-384 et SHA-384 seulement. Clés et état dans le cache scellé (`pki.sta
   - `go vet` pour Linux et FreeBSD, flavor Locked comprise ;
   - `go test -race`, puis les tests avec l'étiquette `locked` ;
   - fuzz court de l'analyseur de cloison-init ;
-  - compilation statique pour FreeBSD ;
+  - compilation statique pour FreeBSD (`cloison-console` compris) ;
   - compilation de la CLI pour Linux, FreeBSD, macOS et Windows.
 - Bout en bout ([test/e2e](test/e2e/e2e_test.go)) : en root sur un FreeBSD de test (builder du banc), jamais sur l'appliance. Le test utilise le vrai `cloison-authd`, PAM, `pam_cloison_totp` et de vrais comptes, puis supprime tout :
 

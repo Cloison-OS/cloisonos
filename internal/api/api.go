@@ -46,6 +46,10 @@ type AutomaticSource interface {
 	Automatic(enclave, tunnel string) (parents []tunnelapply.Parent, found bool)
 }
 
+// apiPrefix : préfixe des routes de l'API ; tout autre chemin relève de
+// l'interface web. Il passera à « /api/v0/ » (A32.6, cloisonos#46).
+const apiPrefix = "/v0/"
+
 // MaxBody borne le corps des requêtes JSON.
 const MaxBody = 4096
 
@@ -66,7 +70,8 @@ type Server struct {
 	Web http.Handler
 	// Ready dit si l'appliance est initialisée (compte initial créé sur la console,
 	// B29) ; tant qu'elle ne l'est pas, toute requête reçoit 503 not_initialized,
-	// sans atteindre aucune route ni cloison-authd. nil : toujours prête (tests).
+	// sans atteindre aucune route ni cloison-authd ; seuls les fichiers statiques
+	// de l'interface web restent servis. nil : toujours prête (tests).
 	Ready func() bool
 
 	sleep func(context.Context, time.Duration)
@@ -115,9 +120,15 @@ func (s *Server) Handler() http.Handler {
 
 // initialized ferme l'API tant que l'appliance n'est pas initialisée (B29,
 // cloisonos#17) : même réponse pour toute route, avant tout traitement.
+//
+// Seule exception, quand une interface web est branchée : ses fichiers statiques
+// restent servis, pour qu'elle dise elle-même que l'appliance n'est pas
+// initialisée (cloisonos#22, A37). Ils sont publics, identiques pour tous et sans
+// donnée ; les servir n'atteint aucune route de l'API ni cloison-authd.
 func (s *Server) initialized(h http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.Ready != nil && !s.Ready() {
+		static := s.Web != nil && !strings.HasPrefix(r.URL.Path, apiPrefix)
+		if s.Ready != nil && !s.Ready() && !static {
 			w.Header().Set("Retry-After", "30")
 			writeError(w, http.StatusServiceUnavailable, "not_initialized",
 				"Appliance non initialisée : le compte initial se crée sur la console.")
@@ -136,7 +147,7 @@ func apiHeaders(h http.Handler) http.Handler {
 		hd.Set("Referrer-Policy", "no-referrer")
 		hd.Set("Cross-Origin-Opener-Policy", "same-origin")
 		hd.Set("Cross-Origin-Resource-Policy", "same-origin")
-		if strings.HasPrefix(r.URL.Path, "/v0/") {
+		if strings.HasPrefix(r.URL.Path, apiPrefix) {
 			hd.Set("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'")
 			hd.Set("Cache-Control", "no-store")
 		}

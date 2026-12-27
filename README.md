@@ -54,24 +54,27 @@ Le démon tourne sans privilège et refuse de démarrer en root. Il n'écoute qu
 
 ### Interface web (#22)
 
-Premier jet du squelette v0, hors MVP Flex : une page de connexion et une page d'état en lecture seule. L'interface est un client de l'API comme la CLI ([ADR-0038](https://github.com/Cloison-OS/docs/blob/main/docs/decisions/ADR-0038-api-reference-contract-first.md)) : elle n'a ni route ni format à elle.
+Squelette v0, hors MVP Flex : connexion, écran « appliance non initialisée » et page d'état en lecture seule, selon la mise en page de l'[ADR-0039](https://github.com/Cloison-OS/docs/blob/main/docs/decisions/ADR-0039-web-interface.md). L'interface est un client de l'API comme la CLI ([ADR-0038](https://github.com/Cloison-OS/docs/blob/main/docs/decisions/ADR-0038-api-reference-contract-first.md)) : elle n'a ni route ni format à elle.
 
 - **Fichiers** : `internal/webui/static/`, embarqués dans `cloison-apid` (`go:embed`) et servis à la racine, derrière le même TLS (ADR-0025 § 5). HTML, CSS et modules ES natifs : pas de framework, pas de Node ni d'étape de construction, aucune ressource externe. Rien n'est lu sur le disque de l'appliance ; l'option `-web` disparaît.
 
   | Fichier | Rôle |
   |---|---|
-  | `index.html` | tout le balisage : bandeau, vue de connexion, vue d'état |
-  | `css/cloison.css` | styles, couleurs du kit de marque, thème clair ou sombre selon le système |
+  | `index.html` | tout le balisage : navigation latérale, barre d'état, vues de connexion, « non initialisée » et d'état |
+  | `css/cloison.css` | styles, couleurs du kit de marque, thème clair ou sombre selon le système, densité, tiroir sur petite largeur |
   | `js/api.js` | client de l'API, **seul module qui connaît ses chemins** (constante `BASE`, à passer à `/api/v0` avec #46) ; erreurs lues au format RFC 9457 ou au format actuel |
-  | `js/app.js` | point d'entrée : choisit la vue selon la session |
+  | `js/app.js` | point d'entrée : choisit la vue selon l'état de l'appliance et la session |
+  | `js/layout.js` | densité réglable, tiroir de navigation, barre d'état |
   | `js/login.js` | connexion en deux étapes (compte et phrase de passe, puis TOTP ou code de secours), une seule requête |
   | `js/status.js` | état de l'appliance (`status`) et session (`whoami`) |
   | `img/` | icônes du kit de marque (dépôt docs, `docs/brand`) |
 
+- **Mise en page** (ADR-0039) : navigation latérale groupée (Supervision, Réseau, Système ; les sections dont les routes n'existent pas encore sont annoncées « à venir », sans lien), barre d'état permanente (hôte, flavor et version, heure, DNS, fin de session), contenu en cartes. Densité au choix, 16 px ou 14 px, gardée par le navigateur (`localStorage`, clé `cloison.densite`). Le mobile est une cible : sous 48 rem, la navigation devient un tiroir (bouton Menu, fermeture par Fermer, Échap ou le voile) et l'état tient sur une ligne à faire défiler ; aucune prise de focus ne fait défiler la page.
+- **Appliance non initialisée** : tant que le compte initial n'est pas créé sur la console, les routes de l'API répondent `503 not_initialized`, mais les fichiers statiques de l'interface restent servis ; elle affiche alors « Appliance non initialisée », distinct de l'API indisponible, et revérifie toutes les 30 s.
 - **Session** : `POST /v0/session` avec `transport: "cookie"` pose le cookie `__Host-cloison-session` (`Secure`, `HttpOnly`, `SameSite=Strict`, durée de la session, non renouvelable) et rend un jeton anti-CSRF (`csrf_token`) à la place du jeton de session, qu'aucun script ne peut lire. `GET /v0/whoami` rend ce jeton anti-CSRF à une page rechargée. Avec le cookie, toute méthode autre que `GET` et `HEAD` exige l'en-tête `X-CSRF-Token`, sinon `403`. Le jeton Bearer reste le transport par défaut : rien ne change pour la CLI, et l'en-tête `Authorization` l'emporte sur le cookie.
 - **Compte initial** : refusé comme par la CLI (console seulement), puisque `cloison-authd` écarte tout compte hors de `cloison-admin`.
 - **En-têtes** : CSP sans `unsafe-inline` ni `unsafe-eval` (`default-src 'none'`, scripts, styles et images de l'origine seulement, `form-action 'none'`, `frame-ancestors 'none'`, `require-trusted-types-for 'script'`), `X-Frame-Options: DENY`, `Permissions-Policy`, en plus des en-têtes communs. Fichiers en `no-cache` avec `ETag`.
-- **Tests** : `internal/webui` (service des fichiers, sources conformes à la CSP, accessibilité de base, chemins de l'API dans un seul module) et `internal/api` (cookie, anti-CSRF, compte refusé, en-têtes).
+- **Tests** : `internal/webui` (service des fichiers, sources conformes à la CSP, accessibilité de base, chemins de l'API dans un seul module, garde-fous du mobile) et `internal/api` (cookie, anti-CSRF, compte refusé, en-têtes, fichiers servis avant l'initialisation).
 
 ## cloison-relayd : relais L4 de mgmt (#20)
 

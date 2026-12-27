@@ -19,124 +19,186 @@
 <body>
   <a class="evitement" href="#contenu">Aller au contenu</a>
 
-  <header class="bandeau">
+  <!-- Hors session (connexion, appliance non initialisée) : bandeau réduit à la marque. -->
+  <header id="bandeau" class="bandeau">
     <div class="marque">
       <img src="/img/icone-simplifiee.svg" alt="" width="36" height="36">
       <span class="marque-nom">CloisonOS</span>
     </div>
-
-    <!-- Sections à venir : annoncées, sans lien tant qu'elles n'existent pas. -->
-    <nav id="navigation" aria-label="Sections" hidden>
-      <ul>
-        <li><a href="#contenu" aria-current="page">État</a></li>
-        <li><span class="a-venir">Enclaves <small>à venir</small></span></li>
-        <li><span class="a-venir">Tunnels <small>à venir</small></span></li>
-        <li><span class="a-venir">Nomades <small>à venir</small></span></li>
-        <li><span class="a-venir">Journaux <small>à venir</small></span></li>
-      </ul>
-    </nav>
-
-    <div id="session" class="session" hidden>
-      <span id="session-compte" class="session-compte"></span>
-      <button type="button" id="deconnexion" class="bouton">Se déconnecter</button>
-    </div>
   </header>
 
-  <main id="contenu" tabindex="-1">
-    <noscript>
-      <p class="message erreur">Cette interface a besoin de JavaScript. La CLI <code>cloison</code> et la console restent disponibles.</p>
-    </noscript>
-
-    <p id="chargement" class="discret">Chargement…</p>
-
-    <!-- Connexion : compte et phrase de passe, puis second facteur. Les deux étapes
-         forment une seule requête : un refus ne dit pas quel élément est faux. -->
-    <section id="vue-connexion" class="carte carte-etroite" aria-labelledby="titre-connexion" hidden>
-      <img class="embleme" src="/img/icone.svg" alt="" width="96" height="96">
-      <h1 id="titre-connexion">Connexion</h1>
-      <p id="connexion-message" class="message" role="alert" hidden></p>
-
-      <form id="formulaire-connexion" method="post" novalidate>
-        <fieldset id="etape-compte">
-          <legend>Étape 1 sur 2 : compte</legend>
-          <div class="champ">
-            <label for="compte">Compte</label>
-            <input id="compte" name="compte" type="text" required maxlength="32"
-                   autocomplete="username" autocapitalize="none" spellcheck="false">
-          </div>
-          <div class="champ">
-            <label for="phrase">Phrase de passe</label>
-            <input id="phrase" name="phrase" type="password" required maxlength="256"
-                   autocomplete="current-password">
-          </div>
-          <button type="submit" class="bouton principal">Continuer</button>
-        </fieldset>
-
-        <fieldset id="etape-code" hidden>
-          <legend>Étape 2 sur 2 : second facteur</legend>
-          <div class="champ">
-            <label for="code" id="code-libelle">Code TOTP</label>
-            <input id="code" name="code" type="text" required maxlength="64"
-                   autocomplete="one-time-code" inputmode="numeric" autocapitalize="none"
-                   spellcheck="false" aria-describedby="code-aide">
-            <p id="code-aide" class="aide">Les 6 chiffres affichés par votre application.</p>
-          </div>
-          <button type="submit" class="bouton principal" id="connexion-envoi">Se connecter</button>
-          <div class="actions-secondaires">
-            <button type="button" class="lien" id="bascule-secours" aria-pressed="false">Utiliser un code de secours</button>
-            <button type="button" class="lien" id="retour-compte">Revenir au compte</button>
-          </div>
-        </fieldset>
-      </form>
-
-      <p class="aide">Comptes du groupe <code>cloison-admin</code> seulement. Le compte initial ne sert qu'à la console.</p>
-    </section>
-
-    <!-- État : lecture seule (whoami et status). -->
-    <section id="vue-etat" aria-labelledby="titre-etat" hidden>
-      <div class="titre-ligne">
-        <h1 id="titre-etat">État de l'appliance</h1>
-        <button type="button" id="actualiser" class="bouton">Actualiser</button>
+  <!-- En session (ADR-0039) : navigation latérale, barre d'état permanente, puis le
+       contenu en cartes. Sur petite largeur, la navigation devient un tiroir. -->
+  <div class="cadre">
+    <aside id="lateral" class="lateral" hidden>
+      <div class="lateral-tete">
+        <div class="marque">
+          <img src="/img/icone-simplifiee.svg" alt="" width="28" height="28">
+          <span class="marque-nom">CloisonOS</span>
+        </div>
+        <button type="button" id="tiroir-fermer" class="bouton tiroir-fermer">Fermer</button>
       </div>
-      <p id="etat-message" class="message" role="status" hidden></p>
-      <p id="secours-alerte" class="message attention" hidden></p>
 
-      <div class="grille">
-        <section class="carte" aria-labelledby="titre-appliance">
-          <h2 id="titre-appliance">Appliance</h2>
-          <dl>
-            <div><dt>Produit</dt><dd id="etat-produit">—</dd></div>
-            <div><dt>Version</dt><dd id="etat-version">—</dd></div>
-            <div><dt>Flavor</dt><dd id="etat-flavor">—</dd></div>
-            <div><dt>FreeBSD</dt><dd id="etat-freebsd">—</dd></div>
-          </dl>
-        </section>
+      <!-- Sections à venir : annoncées, sans lien tant que leurs routes n'existent pas. -->
+      <nav aria-label="Sections">
+        <h2>Supervision</h2>
+        <ul>
+          <li><a href="#contenu" aria-current="page">État</a></li>
+          <li><span class="a-venir">Journaux <small>à venir</small></span></li>
+        </ul>
+        <h2>Réseau</h2>
+        <ul>
+          <li><span class="a-venir">Enclaves <small>à venir</small></span></li>
+          <li><span class="a-venir">Interfaces <small>à venir</small></span></li>
+          <li><span class="a-venir">Tunnels <small>à venir</small></span></li>
+          <li><span class="a-venir">Nomades <small>à venir</small></span></li>
+        </ul>
+        <h2>Système</h2>
+        <ul>
+          <li><span class="a-venir">Comptes de service <small>à venir</small></span></li>
+          <li><span class="a-venir">Certificats <small>à venir</small></span></li>
+        </ul>
+      </nav>
 
-        <section class="carte" aria-labelledby="titre-services">
-          <h2 id="titre-services">Heure et DNS</h2>
-          <dl>
-            <div><dt>Heure de l'appliance</dt><dd><time id="etat-heure">—</time></dd></div>
-            <div><dt>Synchronisation</dt><dd id="etat-synchro">—</dd></div>
-            <div><dt>Résolveur DNS</dt><dd id="etat-dns">—</dd></div>
-            <div><dt>Nom sondé</dt><dd id="etat-sonde">—</dd></div>
-          </dl>
-        </section>
-
-        <section class="carte" aria-labelledby="titre-session">
-          <h2 id="titre-session">Session</h2>
-          <dl>
-            <div><dt>Compte</dt><dd id="qui-compte">—</dd></div>
-            <div><dt>Second facteur</dt><dd id="qui-facteur">—</dd></div>
-            <div><dt>Expiration</dt><dd><time id="qui-expiration">—</time></dd></div>
-          </dl>
-          <p class="aide">La session n'est pas renouvelable : à l'expiration, reconnectez-vous.</p>
-        </section>
+      <!-- Densité du texte : 14 ou 16 px, préférence gardée par le navigateur. -->
+      <div class="densite" role="group" aria-labelledby="densite-titre">
+        <span id="densite-titre">Densité</span>
+        <div class="densite-choix">
+          <button type="button" class="bouton" data-densite="compacte" aria-pressed="false">Compacte</button>
+          <button type="button" class="bouton" data-densite="confortable" aria-pressed="true">Confortable</button>
+        </div>
       </div>
-    </section>
-  </main>
+    </aside>
+    <div id="voile" class="voile" hidden></div>
 
-  <footer class="pied">
-    <span>CloisonOS — No need for a plan B</span>
-  </footer>
+    <div class="corps">
+      <header id="barre" class="barre" hidden>
+        <div class="barre-tete">
+          <button type="button" id="tiroir-ouvrir" class="bouton tiroir-ouvrir" aria-expanded="false" aria-controls="lateral">Menu</button>
+          <span class="fil"><span class="fil-groupe">Supervision /</span> État</span>
+          <div class="session">
+            <span id="session-compte" class="session-compte"></span>
+            <button type="button" id="deconnexion" class="bouton">Se déconnecter</button>
+          </div>
+        </div>
+        <!-- Barre d'état permanente : hôte, flavor et version, heure, DNS, fin de session. -->
+        <ul class="barre-etat" aria-label="État de l'appliance">
+          <li id="barre-hote" class="mono"></li>
+          <li id="barre-version">—</li>
+          <li><span id="barre-synchro" class="pastille">heure : —</span></li>
+          <li><span id="barre-dns" class="pastille">DNS : —</span></li>
+          <li id="barre-session">—</li>
+        </ul>
+      </header>
+
+    <main id="contenu" tabindex="-1">
+      <noscript>
+        <p class="message erreur">Cette interface a besoin de JavaScript. La CLI <code>cloison</code> et la console restent disponibles.</p>
+      </noscript>
+
+      <p id="chargement" class="discret">Chargement…</p>
+
+      <!-- Appliance non initialisée (503 not_initialized) : le compte initial se crée
+           sur la console ; l'API s'ouvre d'elle-même ensuite. -->
+      <section id="vue-non-initialisee" class="carte carte-etroite" aria-labelledby="titre-non-initialisee" hidden>
+        <img class="embleme" src="/img/icone.svg" alt="" width="96" height="96">
+        <h1 id="titre-non-initialisee">Appliance non initialisée</h1>
+        <p id="non-initialisee-message" class="message attention" role="status">Créez le compte initial sur la console de l'appliance.</p>
+        <p>Tant que le compte initial n'existe pas, l'API reste fermée et personne ne peut se connecter ici. Ouvrez la console (port série, console du fournisseur ou de l'hyperviseur) et suivez le parcours de premier démarrage.</p>
+        <button type="button" id="non-initialisee-verifier" class="bouton principal">Vérifier à nouveau</button>
+        <p class="aide">Cette page vérifie d'elle-même toutes les 30 secondes.</p>
+      </section>
+
+      <!-- Connexion : compte et phrase de passe, puis second facteur. Les deux étapes
+           forment une seule requête : un refus ne dit pas quel élément est faux. -->
+      <section id="vue-connexion" class="carte carte-etroite" aria-labelledby="titre-connexion" hidden>
+        <img class="embleme" src="/img/icone.svg" alt="" width="96" height="96">
+        <h1 id="titre-connexion">Connexion</h1>
+        <p id="connexion-message" class="message" role="alert" hidden></p>
+
+        <form id="formulaire-connexion" method="post" novalidate>
+          <fieldset id="etape-compte">
+            <legend>Étape 1 sur 2 : compte</legend>
+            <div class="champ">
+              <label for="compte">Compte</label>
+              <input id="compte" name="compte" type="text" required maxlength="32"
+                     autocomplete="username" autocapitalize="none" spellcheck="false">
+            </div>
+            <div class="champ">
+              <label for="phrase">Phrase de passe</label>
+              <input id="phrase" name="phrase" type="password" required maxlength="256"
+                     autocomplete="current-password">
+            </div>
+            <button type="submit" class="bouton principal">Continuer</button>
+          </fieldset>
+
+          <fieldset id="etape-code" hidden>
+            <legend>Étape 2 sur 2 : second facteur</legend>
+            <div class="champ">
+              <label for="code" id="code-libelle">Code TOTP</label>
+              <input id="code" name="code" type="text" required maxlength="64"
+                     autocomplete="one-time-code" inputmode="numeric" autocapitalize="none"
+                     spellcheck="false" aria-describedby="code-aide">
+              <p id="code-aide" class="aide">Les 6 chiffres affichés par votre application.</p>
+            </div>
+            <button type="submit" class="bouton principal" id="connexion-envoi">Se connecter</button>
+            <div class="actions-secondaires">
+              <button type="button" class="lien" id="bascule-secours" aria-pressed="false">Utiliser un code de secours</button>
+              <button type="button" class="lien" id="retour-compte">Revenir au compte</button>
+            </div>
+          </fieldset>
+        </form>
+
+        <p class="aide">Comptes du groupe <code>cloison-admin</code> seulement. Le compte initial ne sert qu'à la console.</p>
+      </section>
+
+      <!-- État : lecture seule (whoami et status). -->
+      <section id="vue-etat" aria-labelledby="titre-etat" hidden>
+        <div class="titre-ligne">
+          <h1 id="titre-etat">État de l'appliance</h1>
+          <button type="button" id="actualiser" class="bouton">Actualiser</button>
+        </div>
+        <p id="etat-message" class="message" role="status" hidden></p>
+        <p id="secours-alerte" class="message attention" hidden></p>
+
+        <div class="grille">
+          <section class="carte" aria-labelledby="titre-appliance">
+            <h2 id="titre-appliance">Appliance</h2>
+            <dl>
+              <div><dt>Produit</dt><dd id="etat-produit">—</dd></div>
+              <div><dt>Version</dt><dd id="etat-version">—</dd></div>
+              <div><dt>Flavor</dt><dd id="etat-flavor">—</dd></div>
+              <div><dt>FreeBSD</dt><dd id="etat-freebsd">—</dd></div>
+            </dl>
+          </section>
+
+          <section class="carte" aria-labelledby="titre-services">
+            <h2 id="titre-services">Heure et DNS</h2>
+            <dl>
+              <div><dt>Heure de l'appliance</dt><dd><time id="etat-heure">—</time></dd></div>
+              <div><dt>Synchronisation</dt><dd id="etat-synchro">—</dd></div>
+              <div><dt>Résolveur DNS</dt><dd id="etat-dns">—</dd></div>
+              <div><dt>Nom sondé</dt><dd id="etat-sonde">—</dd></div>
+            </dl>
+          </section>
+
+          <section class="carte" aria-labelledby="titre-session">
+            <h2 id="titre-session">Session</h2>
+            <dl>
+              <div><dt>Compte</dt><dd id="qui-compte">—</dd></div>
+              <div><dt>Second facteur</dt><dd id="qui-facteur">—</dd></div>
+              <div><dt>Expiration</dt><dd><time id="qui-expiration">—</time></dd></div>
+            </dl>
+            <p class="aide">La session n'est pas renouvelable : à l'expiration, reconnectez-vous.</p>
+          </section>
+        </div>
+      </section>
+    </main>
+
+      <footer class="pied">
+        <span>CloisonOS — No need for a plan B</span>
+      </footer>
+    </div>
+  </div>
 </body>
 </html>

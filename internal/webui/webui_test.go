@@ -146,7 +146,8 @@ func TestSourcesObeyCSP(t *testing.T) {
 func TestAccessibilityBasics(t *testing.T) {
 	index := sources(t)["/index.html"]
 	for _, want := range []string{`<html lang="fr">`, `<title>CloisonOS</title>`, `<main id="contenu"`,
-		`role="alert"`, `<noscript>`, `autocomplete="username"`, `autocomplete="current-password"`,
+		`role="alert"`, `role="status"`, `<noscript>`, `aria-controls="lateral"`, `aria-expanded="false"`,
+		`aria-pressed=`, `id="vue-non-initialisee"`, `autocomplete="username"`, `autocomplete="current-password"`,
 		`autocomplete="one-time-code"`} {
 		if !strings.Contains(index, want) {
 			t.Errorf("index.html sans %s", want)
@@ -180,5 +181,28 @@ func TestAPIPathsInOneModule(t *testing.T) {
 	if strings.Count(api, "/v0") != 2 || !strings.Contains(api, "const BASE = '/v0';") ||
 		strings.Count(api, "fetch(") != 1 {
 		t.Errorf("js/api.js : chemin de base attendu une seule fois (constante BASE et son commentaire), un seul fetch")
+	}
+}
+
+// Défauts relevés sur mobile (ADR-0039) : aucune prise de focus ne fait défiler
+// la page, et la navigation devient un tiroir sur petite largeur.
+func TestMobileGuards(t *testing.T) {
+	src := sources(t)
+	bare := regexp.MustCompile(`\.focus\(\s*\)`)
+	for name, text := range src {
+		if path.Ext(name) == ".js" && bare.MatchString(text) {
+			t.Errorf("%s : focus() sans preventScroll", name)
+		}
+	}
+	css := src["/css/cloison.css"]
+	for _, want := range []string{`@media (max-width: 48rem)`, `.tiroir-ouvert .lateral`, `:root[data-densite="compacte"]`,
+		`@media (prefers-color-scheme: dark)`} {
+		if !strings.Contains(css, want) {
+			t.Errorf("cloison.css sans %s", want)
+		}
+	}
+	// Le code not_initialized est traité à part de l'API indisponible.
+	if !strings.Contains(src["/js/app.js"], "'not_initialized'") || !strings.Contains(src["/js/login.js"], "'not_initialized'") {
+		t.Error("code not_initialized non distingué dans app.js ou login.js")
 	}
 }

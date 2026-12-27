@@ -3,6 +3,7 @@
 // Vue d'état, en lecture seule (cloisonos#22) : status et whoami.
 
 import * as api from './api.js';
+import { updateBar } from './layout.js';
 
 const vue = document.getElementById('vue-etat');
 const message = document.getElementById('etat-message');
@@ -30,7 +31,12 @@ const FACTEUR = {
 
 const dateUTC = new Intl.DateTimeFormat('fr-FR', { dateStyle: 'medium', timeStyle: 'medium', timeZone: 'UTC' });
 
-let onExpired = () => {};
+// Actualisation périodique tant que la vue est affichée : la barre d'état et la
+// page restent justes sans intervention.
+const ACTUALISATION_MS = 60000;
+
+let onRefused = () => {};
+let periodique = 0;
 
 function text(id, value) {
   document.getElementById(id).textContent = value === undefined || value === null || value === '' ? '—' : String(value);
@@ -88,11 +94,13 @@ function renderStatus(st) {
 async function refresh() {
   actualiser.disabled = true;
   try {
-    renderStatus(await api.status());
+    const st = await api.status();
+    renderStatus(st);
+    updateBar(st);
     say('', false);
   } catch (err) {
-    if (err.status === 401) {
-      onExpired();
+    if (err.status === 401 || err.code === 'not_initialized') {
+      onRefused(err);
     } else {
       say(`État indisponible : ${err.message}`, true);
     }
@@ -101,20 +109,25 @@ async function refresh() {
   }
 }
 
-// Branche les événements une fois. expired est appelé quand l'API refuse la session.
-export function setupStatus(expired) {
-  onExpired = expired;
+// Branche les événements une fois. refused reçoit l'erreur quand l'API refuse la
+// session (401) ou se dit non initialisée.
+export function setupStatus(refused) {
+  onRefused = refused;
   actualiser.addEventListener('click', refresh);
 }
 
 export function showStatus(who) {
   renderWho(who);
   vue.hidden = false;
-  contenu.focus();
+  // Sans défilement : sur mobile, le contenu ne doit pas passer sous la barre.
+  contenu.focus({ preventScroll: true });
+  window.clearInterval(periodique);
+  periodique = window.setInterval(refresh, ACTUALISATION_MS);
   return refresh();
 }
 
 export function hideStatus() {
+  window.clearInterval(periodique);
   vue.hidden = true;
   say('', false);
   secoursAlerte.hidden = true;

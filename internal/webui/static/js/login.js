@@ -21,6 +21,7 @@ const basculeSecours = document.getElementById('bascule-secours');
 const retourCompte = document.getElementById('retour-compte');
 
 let onOpened = async () => {};
+let onNotInitialized = () => {};
 
 function say(text, isError) {
   message.textContent = text;
@@ -44,7 +45,7 @@ function setRecovery(recovery) {
 function setStep(second) {
   etapeCompte.hidden = second;
   etapeCode.hidden = !second;
-  (second ? code : compte).focus();
+  (second ? code : compte).focus({ preventScroll: true });
 }
 
 // Vide les secrets saisis et revient à la première étape.
@@ -71,7 +72,7 @@ function requireFilled(champs) {
   }
   if (first) {
     say('Renseignez les champs demandés.', true);
-    first.focus();
+    first.focus({ preventScroll: true });
   }
   return first === null;
 }
@@ -112,20 +113,27 @@ async function submit(event) {
     await onOpened();
   } catch (err) {
     reset();
+    if (err.code === 'not_initialized') {
+      // Appliance non initialisée : rien à corriger dans la saisie.
+      onNotInitialized();
+      return;
+    }
     say(refusal(err), true);
-    compte.focus();
+    compte.focus({ preventScroll: true });
   } finally {
     envoi.disabled = false;
   }
 }
 
-// Branche les événements une fois. opened est appelé après une connexion réussie.
-export function setupLogin(opened) {
+// Branche les événements une fois. opened est appelé après une connexion réussie,
+// notInitialized si l'API répond que l'appliance n'est pas initialisée.
+export function setupLogin(opened, notInitialized) {
   onOpened = opened;
+  onNotInitialized = notInitialized;
   formulaire.addEventListener('submit', submit);
   basculeSecours.addEventListener('click', () => {
     setRecovery(basculeSecours.getAttribute('aria-pressed') !== 'true');
-    code.focus();
+    code.focus({ preventScroll: true });
   });
   retourCompte.addEventListener('click', () => {
     code.value = '';
@@ -137,7 +145,7 @@ export function showLogin(text, isError) {
   reset();
   say(text || '', isError);
   vue.hidden = false;
-  compte.focus();
+  compte.focus({ preventScroll: true });
 }
 
 export function hideLogin() {

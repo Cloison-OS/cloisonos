@@ -391,7 +391,7 @@ func TestNotInitialized(t *testing.T) {
 	hz.srv.Ready = func() bool { return ready }
 	hz.h = hz.srv.Handler()
 	for _, rq := range [][2]string{{"POST", "/v0/session"}, {"GET", "/v0/status"}, {"GET", "/v0/whoami"},
-		{"GET", "/v0/automatic"}, {"DELETE", "/v0/session"}, {"GET", "/v0/inconnu"}, {"GET", "/"}} {
+		{"GET", "/v0/automatic"}, {"DELETE", "/v0/session"}, {"GET", "/v0/inconnu"}, {"GET", "/v0/"}} {
 		body := ""
 		if rq[0] == "POST" {
 			body = login("alice", "bonne", "123456")
@@ -402,9 +402,29 @@ func TestNotInitialized(t *testing.T) {
 		if w.Code != http.StatusServiceUnavailable || e.Error != "not_initialized" || w.Header().Get("Retry-After") == "" {
 			t.Errorf("%s %s : %d %s", rq[0], rq[1], w.Code, w.Body)
 		}
-		if w.Header().Get("Strict-Transport-Security") == "" || w.Header().Get("Cache-Control") != "no-store" && rq[1] != "/" {
+		if w.Header().Get("Strict-Transport-Security") == "" || w.Header().Get("Cache-Control") != "no-store" {
 			t.Errorf("%s %s : en-têtes de sécurité absents", rq[0], rq[1])
 		}
+	}
+	// Les fichiers statiques de l'interface web restent servis, pour qu'elle
+	// affiche l'état « non initialisée » (A37) ; une écriture à la racine n'ouvre rien.
+	for path, code := range map[string]int{"/": 200, "/js/app.js": 200, "/css/cloison.css": 200, "/inconnu": 404} {
+		if w := hz.do("GET", path, "", ""); w.Code != code || w.Header().Get("Content-Security-Policy") != WebCSP {
+			t.Errorf("GET %s avant l'initialisation : %d", path, w.Code)
+		}
+	}
+	if w := hz.do("POST", "/", login("alice", "bonne", "123456"), ""); w.Code != http.StatusMethodNotAllowed {
+		t.Errorf("POST / avant l'initialisation : %d", w.Code)
+	}
+	// Sans interface web branchée, rien n'échappe au 503.
+	bare := *hz.srv
+	bare.Web = nil
+	r := httptest.NewRequest("GET", "/", nil)
+	r.RemoteAddr = "192.0.2.50:41000"
+	rec := httptest.NewRecorder()
+	bare.Handler().ServeHTTP(rec, r)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("GET / sans interface web : %d", rec.Code)
 	}
 	if hz.auth.calls != 0 {
 		t.Fatalf("cloison-authd interrogé %d fois avant l'initialisation", hz.auth.calls)

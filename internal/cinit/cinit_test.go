@@ -613,8 +613,10 @@ func TestHostnameDefault(t *testing.T) {
 	// Datasource sans nom d'hôte, ou avec un nom refusé : nom par défaut. Un nom
 	// valide du datasource l'emporte (voir TestFlex, TestNoDatasource).
 	for name, ud := range map[string]string{
-		"sans nom":   "#cloud-config\nruncmd: []\n",
-		"nom refusé": "#cloud-config\nhostname: \"x; reboot\"\n",
+		"sans nom":      "#cloud-config\nruncmd: []\n",
+		"nom refusé":    "#cloud-config\nhostname: \"x; reboot\"\n",
+		"nom complet":   "#cloud-config\nfqdn: fw.example.net\n",
+		"nom trop long": "#cloud-config\nhostname: " + strings.Repeat("a", 32) + "\n",
 	} {
 		e := newEnv(t, Flex, twoIfs, &plan.Input{Kind: plan.KindNoCloud, MetaData: []byte("instance-id: iid-sans-nom\n"), UserData: []byte(ud)})
 		_ = e.r.Local(context.Background())

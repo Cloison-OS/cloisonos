@@ -155,7 +155,7 @@ Seul le format `#cloud-config` est accepté. Un script (`#!`), une archive MIME,
 
 | Clé | Traitement |
 |---|---|
-| `hostname`, `fqdn` | appliqués (`/etc/rc.conf.d/hostname`) ; `fqdn` l'emporte ; à défaut, `local-hostname` de `meta-data` ; sans aucun nom valide, `cloisonos` (`DefaultHostname`), jamais celui de l'image FreeBSD |
+| `hostname`, `fqdn` | appliqués (`/etc/rc.conf.d/hostname`) ; `fqdn` l'emporte ; à défaut, `local-hostname` de `meta-data`. **Nom court** : un seul label RFC 1123, 31 caractères au plus, sans domaine (le domaine est géré à part). Un nom avec domaine est **refusé** (motif `fqdn`), jamais tronqué au premier label : le nom retenu ne serait pas celui donné, sans que l'exploitant le sache ; un nom trop long est refusé (`too_long`). Sans aucun nom valide, `cloisonos` (`DefaultHostname`), jamais celui de l'image FreeBSD |
 | `write_files` | **Flex seulement**. `path`, `content`, `encoding` (`b64`), `permissions` (0777 au plus), `owner`, `append`. Écriture atomique ; un lien symbolique à la destination est remplacé, jamais suivi |
 | `bootcmd`, `runcmd` | **Flex seulement**, refusés en Locked (ADR-0010). Exécutés une fois, par `/bin/sh`, sous root. Une liste d'arguments est exécutée telle quelle. Sortie dans `/var/log/cloison-init-output.log` (0600) |
 | `cloison` | namespace d'extension, voir plus bas |

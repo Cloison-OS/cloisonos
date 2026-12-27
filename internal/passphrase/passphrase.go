@@ -7,8 +7,9 @@
 // 122 bits. Même format à chaque rotation.
 //
 // La phrase est rendue en []byte, jamais en string, pour pouvoir l'effacer
-// (Wipe) dès qu'elle ne sert plus. Les groupes ne servent qu'à l'affichage :
-// la phrase de passe du compte est la suite des 30 lettres, sans espace.
+// (Wipe) dès qu'elle ne sert plus. La phrase de passe du compte est la suite
+// des 30 lettres, sans espace ; la saisie est acceptée avec ou sans les espaces
+// de la forme affichée (Ungroup, helpers#16).
 package passphrase
 
 import (
@@ -69,15 +70,50 @@ func Grouped(p []byte) []byte {
 // ErrMismatch : la saisie ne correspond pas.
 var ErrMismatch = errors.New("la saisie ne correspond pas")
 
-// ErrSpaces : la saisie correspond, mais avec des espaces, que la connexion
-// refuse (la phrase de passe du compte n'en a pas).
-var ErrSpaces = errors.New("saisie correcte, mais avec des espaces")
+// ErrSpaces : les lettres correspondent, mais les espaces ne sont pas ceux de
+// la forme groupée (un espace simple entre les groupes de 5 lettres) : refusée,
+// comme à la connexion (pam_cloison_passphrase, helpers#16).
+var ErrSpaces = errors.New("lettres correctes, mais espaces mal placés")
+
+// Ungroup rend les 30 lettres si typed a exactement la forme groupée d'une
+// phrase de passe (6 groupes de 5 lettres de l'alphabet, un espace simple entre
+// les groupes), et typed inchangé sinon. Même règle que le module PAM
+// pam_cloison_passphrase (helpers#16) : saisie acceptée avec ou sans les espaces
+// d'origine, toute autre forme passe telle quelle. Le résultat est une copie à
+// effacer par l'appelant quand la forme est groupée.
+func Ungroup(typed []byte) []byte {
+	if len(typed) != Len+Groups-1 {
+		return typed
+	}
+	out := make([]byte, 0, Len)
+	for i, c := range typed {
+		if (i+1)%(GroupLen+1) == 0 {
+			if c != ' ' {
+				Wipe(out)
+				return typed
+			}
+			continue
+		}
+		out = append(out, c)
+	}
+	if !Valid(out) {
+		Wipe(out)
+		return typed
+	}
+	return out
+}
 
 // Check compare une saisie (fin de ligne retirée par l'appelant) à la phrase de
-// passe, en temps constant sur la partie comparée. Une saisie qui ne diffère que
-// par des espaces rend ErrSpaces.
+// passe, en temps constant sur la partie comparée. La saisie est acceptée sans
+// espaces ou avec les espaces d'origine (Ungroup) ; une saisie dont seules les
+// espaces diffèrent rend ErrSpaces.
 func Check(p, typed []byte) error {
-	if len(typed) == len(p) && subtle.ConstantTimeCompare(p, typed) == 1 {
+	u := Ungroup(typed)
+	ok := len(u) == len(p) && subtle.ConstantTimeCompare(p, u) == 1
+	if len(u) != len(typed) {
+		Wipe(u) // copie rendue par Ungroup
+	}
+	if ok {
 		return nil
 	}
 	stripped := make([]byte, 0, len(typed))

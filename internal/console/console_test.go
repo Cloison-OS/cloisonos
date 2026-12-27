@@ -71,11 +71,14 @@ type fakeSys struct {
 	enrollOK bool
 	groups   []string
 	onEnroll func()
+	// existingGroups : groupes présents (GroupExists) ; shells : shell de chaque compte créé.
+	existingGroups []string
+	shells         map[string]string
 }
 
 func newSys() *fakeSys {
 	return &fakeSys{accounts: map[string]*Account{}, pass: map[string]string{}, locked: map[string]bool{},
-		totp: map[string]bool{}, enrollOK: true}
+		totp: map[string]bool{}, enrollOK: true, shells: map[string]string{}}
 }
 
 func (s *fakeSys) LookupAccount(name string) (Account, error) {
@@ -85,11 +88,22 @@ func (s *fakeSys) LookupAccount(name string) (Account, error) {
 	return Account{}, nil
 }
 
-func (s *fakeSys) CreateAccount(name, comment string, pass []byte) error {
+func (s *fakeSys) GroupExists(name string) (bool, error) {
+	for _, g := range s.existingGroups {
+		if g == name {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (s *fakeSys) CreateAccount(a NewAccount, pass []byte) error {
 	s.calls = append(s.calls, "create")
-	s.accounts[name] = &Account{Exists: true, Comment: comment, Groups: append([]string{name}, s.groups...)}
-	s.pass[name] = string(pass)
-	s.locked[name] = true
+	groups := append(append([]string{a.Name}, a.Groups...), s.groups...)
+	s.accounts[a.Name] = &Account{Exists: true, Comment: a.Comment, Groups: groups}
+	s.shells[a.Name] = a.Shell
+	s.pass[a.Name] = string(pass)
+	s.locked[a.Name] = true
 	return nil
 }
 
@@ -239,18 +253,67 @@ func TestFirstbootConfirmationFails(t *testing.T) {
 	checkAudit(t, aud)
 }
 
+// Saisie acceptée avec ou sans les espaces d'origine ; d'autres espaces sont
+// refusés en le disant (helpers#16).
 func TestFirstbootSpacesThenOK(t *testing.T) {
 	grouped := string(passphrase.Grouped([]byte(wantPass)))
-	term := &fakeTerm{lines: []string{grouped, wantPass, "", "", ""}}
-	sys := newSys()
-	f, aud := newFlow(t, term, sys)
+	for _, typed := range []string{grouped, wantPass} {
+		term := &fakeTerm{lines: []string{strings.Replace(grouped, " ", "  ", 1), typed, "", "", ""}}
+		sys := newSys()
+		f, aud := newFlow(t, term, sys)
+		if err := f.Run(context.Background()); err != nil {
+			t.Fatalf("%q : %v", typed, err)
+		}
+		if !strings.Contains(term.out.String(), "espaces mal placés") || !strings.Contains(term.out.String(), "(1/3)") {
+			t.Error("espaces mal placés non signalés")
+		}
+		if sys.pass[DefaultAccount] != wantPass {
+			t.Error("phrase du compte : les 30 lettres attendues")
+		}
+		checkAudit(t, aud)
+	}
+}
+
+// Chaque écran, entre deux effacements, tient en 80 × 24 (console série).
+func TestScreensFit80x24(t *testing.T) {
+	check := func(name string, term *fakeTerm) {
+		t.Helper()
+		term.Clear()
+		for i, sc := range term.screens {
+			lines := strings.Split(strings.TrimSuffix(sc, "\n"), "\n")
+			if len(lines) > 24 {
+				t.Errorf("%s, écran %d : %d lignes", name, i, len(lines))
+			}
+			for _, l := range lines {
+				if n := len([]rune(l)); n > 80 {
+					t.Errorf("%s, écran %d : %d colonnes : %q", name, i, n, l)
+				}
+			}
+		}
+	}
+	term := &fakeTerm{lines: []string{"x", "y", wantPass, "", "", ""}}
+	f, _ := newFlow(t, term, newSys())
+	f.Welcome()
 	if err := f.Run(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(term.out.String(), "refuse les espaces (1/3)") {
-		t.Error("saisie avec espaces non signalée")
+	check("compte initial", term)
+	term = &fakeTerm{lines: []string{"root", "alice", "x", wantPass, ""}}
+	sys := newSys()
+	sys.enrollOK = false
+	a, _ := newAdmin(t, term, sys)
+	_ = a.Run(context.Background())
+	out := term.out.String()
+	if !strings.Contains(out, "vérifiez que l'application gère SHA-256") || !strings.Contains(out, "Yubico Authenticator") {
+		t.Error("rappel SHA-256 absent de l'échec")
 	}
-	checkAudit(t, aud)
+	check("compte d'administration, échec", term)
+	term = &fakeTerm{lines: []string{"alice", wantPass, "", "", ""}}
+	a, _ = newAdmin(t, term, newSys())
+	if err := a.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	check("compte d'administration", term)
 }
 
 func TestFirstbootTOTPFailsRollsBack(t *testing.T) {

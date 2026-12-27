@@ -86,7 +86,7 @@ Seule voie réseau vers l'API (ADR-0025 § 5). Il ne déchiffre rien, ne garde a
 - **Limites** : 256 connexions simultanées (4096 au plus), 32 par origine, 2 min d'inactivité mesurée sur les deux sens (10 min au plus), 15 min de durée de vie (1 h au plus).
 - **Transmission** : en-tête PROXY v2 (adresse du client), puis copie des octets dans les deux sens, avec demi-fermeture.
 
-## cloison-console : premier démarrage et compte initial (#17, B29)
+## cloison-console : premier démarrage, compte initial et comptes d'administration (#17, #23, B29)
 
 Console de l'appliance, sur le port série (`ttyu0`) et la console vidéo (`ttyv0`) : init(8) la lance **à la place de getty** sur chaque console (`/etc/ttys` : `"/usr/local/libexec/cloison-console getty 3wire"`, init ajoute le nom de la console). Le marqueur `/var/db/cloison-console/initialized` décide :
 
@@ -95,9 +95,9 @@ Console de l'appliance, sur le port série (`ttyu0`) et la console vidéo (`ttyv
 
 Le parcours, sur 80 × 24 :
 
-1. **Phrase de passe** générée par `crypto/rand`, sans biais (paquet `internal/passphrase`) : 6 groupes de 5 lettres de `bcdefghjknprstuvx` (≈ 122 bits), affichée une seule fois, groupée pour la lecture. Elle se saisit **sans espaces**, à la confirmation (sans écho) comme à la connexion. Trois essais, sinon abandon, rien n'est créé.
+1. **Phrase de passe** générée par `crypto/rand`, sans biais (paquet `internal/passphrase`) : 6 groupes de 5 lettres de `bcdefghjknprstuvx` (≈ 122 bits), affichée une seule fois, groupée pour la lecture. **Saisie acceptée avec ou sans les espaces** d'origine (exactement la forme affichée : un espace simple entre les groupes de 5 lettres), à la confirmation (sans écho) comme à la connexion (module PAM `pam_cloison_passphrase`, helpers#16) ; toute autre forme est refusée, en le disant si seuls les espaces diffèrent. Trois essais, sinon abandon, rien n'est créé.
 2. **Compte** créé **verrouillé** par `pw useradd -h 0` : la phrase passe par un tube et pw la hache selon `passwd_format` de login.conf ; elle est effacée de la mémoire aussitôt. Shell : ce binaire (menu, voir plus bas), répertoire `/var/empty`, groupe à lui seul ; jamais `wheel`, `operator` ni `cloison-admin` (contrôlé, sinon abandon).
-3. **TOTP** par `cloison-totp enroll -q` (dépôt helpers), sur la console : QR code texte seul à l'écran, en rendu `ansiutf8` (demi-blocs Unicode, **blanc sur noir imposé** par SGR de base : lisible quel que soit le thème du terminal ; 45 × 23 sur 80 × 24, marge de 4 modules) ; `r` puis Entrée passe à un autre rendu (`utf8`, et `ansi`, sans aucun caractère Unicode, si la console est assez grande : 90 × 46 au moins, taille lue par `TIOCGWINSZ`, 80 × 24 si inconnue comme sur le port série) ; Graine HMAC-SHA-256 seule ; libellé `CloisonOS:<compte>@<nom d'hôte court>` (31 caractères au plus, jamais le FQDN : pire cas en 45 × 23, marge 2). Entrée efface l'écran et affiche la graine base32, puis vérification d'un premier code (trois essais), puis **codes de secours**. La graine et les codes ne passent jamais par ce binaire.
+3. **TOTP** par `cloison-totp enroll -q` (dépôt helpers), sur la console : QR code texte seul à l'écran, en rendu `ansiutf8` (demi-blocs Unicode, **blanc sur noir imposé** par SGR de base : lisible quel que soit le thème du terminal ; 45 × 23 sur 80 × 24, marge de 4 modules) ; `r` puis Entrée passe à un autre rendu (`utf8`, et `ansi`, sans aucun caractère Unicode, si la console est assez grande : 90 × 46 au moins, taille lue par `TIOCGWINSZ`, 80 × 24 si inconnue comme sur le port série) ; Graine HMAC-SHA-256 seule : l'écran le rappelle avant le QR code, avec les applications compatibles (liste non exhaustive, état 01/2027 : Aegis, Stratum, Bitwarden, Proton, Yubico Authenticator, FreeOTP ; **pas Microsoft ni Google Authenticator**, qui ignorent `algorithm=SHA256` et calculent en SHA-1), et l'écran d'échec après trois codes refusés renvoie à ce point ; libellé `CloisonOS:<compte>@<nom d'hôte court>` (31 caractères au plus, jamais le FQDN : pire cas en 45 × 23, marge 2). Entrée efface l'écran et affiche la graine base32, puis vérification d'un premier code (trois essais), puis **codes de secours**. La graine et les codes ne passent jamais par ce binaire.
 4. **Ouverture** : compte déverrouillé, puis marqueur posé d'un seul coup (`atomicfile`), en dernier : l'API s'ouvre. L'écran final donne l'empreinte SHA-256 de la racine de l'appliance (pour `cloison -fingerprint`).
 
 Garanties :
@@ -106,7 +106,16 @@ Garanties :
 - **Clavier** : la phrase et les codes de secours n'utilisent que des lettres placées au même endroit en AZERTY, QWERTY et QWERTZ ; pour les chiffres du TOTP, l'écran rappelle le pavé numérique et la saisie est visible (ADR-0029 § 3). L'heure UTC et l'état de synchronisation du noyau sont affichés.
 - **Audit** (`LOG_AUTH`, `cloison-console`) : `console.firstboot.started`, `console.firstboot.cleanup` (alerte), `console.account.created`, `console.totp.enrolled` ou `console.totp.failed`, `console.firstboot.aborted` (étape, motif), `console.firstboot.completed`, `console.api.opened` ; `cloison-totp` journalise chaque code refusé, `cloison-apid` son ouverture (`api.opened`).
 
-**Menu du compte initial** : shell du compte (login(1) le lance en `-cloison-console`), premier menu minimal, sans shell : **État** (flavor, nom d'hôte, heure et synchronisation, initialisation, présence du socket de l'API) et **Quitter**. Chaque session est une alerte (`console.session.opened`, `LOG_ALERT`, ADR-0018). La console fermée (#23, #12) y ajoute ses entrées (`console.Menu.Items`).
+**Menu du compte initial** : shell du compte (login(1) le lance en `-cloison-console`), premier menu minimal, sans shell : **État** (flavor, nom d'hôte, heure et synchronisation, initialisation, présence du socket de l'API), **Créer un compte d'administration** et **Quitter**. Chaque session est une alerte (`console.session.opened`, `LOG_ALERT`, ADR-0018). La console fermée complète (#12) y ajoutera ses entrées (`console.Menu.Items`).
+
+**Créer un compte d'administration** (#23) : le compte initial est refusé à l'API (ADR-0018, A13) ; le compte d'administration, membre de `cloison-admin`, est le seul accès à l'API, à l'interface web et à la CLI. Plusieurs comptes possibles (relancer l'entrée).
+- **Élévation** : le menu tourne sous le compte initial, sans privilège. L'entrée relance ce binaire en root par `doas -n /usr/local/libexec/cloison-console admin`, seule commande permise par la règle du rôle `console` (dépôt build : `permit nopass cloisonos as root cmd /usr/local/libexec/cloison-console args admin`) ; le menu étant le shell du compte, aucune autre commande n'atteint doas, qui journalise chaque usage. La session root refuse (alerte `console.admin.refused`) hors d'une console (`no_tty`), sur une appliance non initialisée, ou si le nom de connexion de la session (`getlogin(2)`, posé par login(1), inchangé par doas) n'est pas le compte initial du marqueur, signé de son commentaire. Une création à la fois, toutes consoles confondues (verrou de la console).
+- **Nom** : 31 caractères au plus, minuscules, chiffres, `-` et `_`, commence par une lettre ; refusés : `root`, `toor`, `admin`, `administrator`, le compte initial, tout nom commençant par `cloison`, et tout compte ou groupe existant (comptes système compris). Trois essais ; Entrée seule annule.
+- **Parcours** : celui du compte initial (phrase de passe B29 affichée une fois et confirmée, TOTP par `cloison-totp enroll -q` vérifié par un premier code, codes de secours affichés une fois). Compte créé par `pw useradd -G cloison-admin -s /usr/sbin/nologin -d /var/empty`, commentaire `CloisonOS compte d'administration (console)`, **verrouillé** jusqu'à la fin ; groupes contrôlés : `cloison-admin` et son groupe à lui, rien d'autre (ni `wheel` ni `operator`). Pas de shell : l'accès passe par l'API, la CLI et le web ; la console reste au compte initial (brise-glace, ADR-0029).
+- **Rien d'à moitié créé** : abandon (Entrée seule au nom, confirmation manquée, codes refusés, Ctrl-C, coupure de la ligne) : graine et compte retirés, retour au menu. Le parcours en cours est noté (`/var/db/cloison-console/admin-pending`, nom du compte seulement) avant la création et retiré après le déverrouillage : après une coupure de courant, le compte noté, s'il porte la signature, est retiré au parcours suivant.
+- **Écran final** : adresses d'administration (interface `-mgmt-interface`, `vtnet1` par défaut, adresses des plages compilées), empreinte de la racine de l'appliance, rappel « Connectez-vous à l'interface web ou à la CLI avec ce compte ».
+- **Audit** (`LOG_AUTH`) : `console.admin.started`, `console.admin.name_refused` (motif : `format`, `reserved`, `account_exists`, `group_exists`), `console.admin.account.created`, `console.totp.enrolled` ou `console.totp.failed`, `console.admin.completed`, `console.admin.aborted` (étape, motif), `console.admin.cleanup` et `console.admin.refused` (alertes), `console.admin.rollback_failed` ; doas journalise l'élévation. Jamais de secret.
+- **Hors périmètre de ce lot** : suppression, verrouillage et rotation d'un compte d'administration, renouvellement de ses codes de secours (console fermée, #12).
 
 **Remise usine** : effacer le marqueur suffit (puis redémarrer). Au démarrage suivant, le parcours retire d'abord le compte initial resté (graine, codes de secours, compte), puis recommence. L'image exportée part sans marqueur (rôle `finalize` du dépôt build).
 
@@ -116,7 +125,7 @@ Garanties :
 |---|---|
 | `Entrée pour commencer.` | Entrée |
 | `  Phrase de passe : xxxxx xxxxx xxxxx xxxxx xxxxx xxxxx` | (à relever, espaces retirés) |
-| `Saisissez-la pour confirmer` | la phrase, sans espaces |
+| `Saisissez-la pour confirmer` | la phrase, avec ou sans les espaces d'origine |
 | `Entrée pour afficher le QR code.` | Entrée |
 | `scanner, puis Entrée (base32 ensuite)` | Entrée (`r` puis Entrée : autre rendu, même invite) |
 | `  Secret      : <base32>` | (à relever : HMAC-SHA-256, 6 chiffres, 30 s) |
@@ -126,9 +135,13 @@ Garanties :
 | `Étape 4/4 : appliance initialisée, API ouverte.` | — |
 | `Entrée pour revenir à l'invite de connexion.` | Entrée, puis `login:` |
 | `login: ` | `cloisonos` |
-| `Password:` | la phrase, sans espaces |
+| `Password:` | la phrase, avec ou sans les espaces d'origine (sans : avant `pam_cloison_passphrase`, helpers#16) |
 | `TOTP code (numeric keypad) or recovery code: ` | code TOTP d'une période suivante (anti-rejeu), ou code de secours |
-| `Choix : ` | `1` (État), `q` (Quitter) |
+| `Choix : ` | `1` (État), `2` (compte d'administration), `q` (Quitter) |
+| `Nom du compte (minuscules, chiffres, - et _ ; Entrée seule : annuler) : ` | nom du compte d'administration (refus : l'invite revient, trois essais) |
+| `  Phrase de passe : …` puis `Saisissez-la pour confirmer` … `Entrée une fois les codes conservés hors ligne.` | comme pour le compte initial |
+| `Étape 4/4 : compte d'administration « <nom> » ouvert.` | — (`Adresse d'administration : https://…/`, empreinte de la racine) |
+| `Entrée pour revenir au menu. ` | Entrée, puis `Choix : ` |
 
 ## cloison-init : initialisation compatible cloud-init (#8, #27)
 

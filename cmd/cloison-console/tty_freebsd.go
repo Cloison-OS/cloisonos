@@ -91,3 +91,23 @@ func ttyOf(f *os.File) string {
 	}
 	return ""
 }
+
+// maxLogName : MAXLOGNAME de <sys/param.h>, fin de chaîne comprise.
+const maxLogName = 33
+
+// loginName rend le nom de connexion de la session (getlogin(2)) : posé par
+// login(1) à l'ouverture de la session, seul root peut le changer. doas ne le
+// change pas : il désigne le compte qui a ouvert la session à la console, quel
+// que soit l'environnement.
+func loginName() (string, error) {
+	var b [maxLogName]byte
+	if _, _, e := syscall.Syscall(syscall.SYS_GETLOGIN, uintptr(unsafe.Pointer(&b[0])), uintptr(len(b)), 0); e != 0 {
+		return "", e
+	}
+	for i, c := range b {
+		if c == 0 {
+			return string(b[:i]), nil
+		}
+	}
+	return "", errors.New("nom de connexion trop long")
+}

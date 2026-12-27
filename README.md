@@ -73,7 +73,7 @@ Le parcours, sur 80 × 24 :
 
 1. **Phrase de passe** générée par `crypto/rand`, sans biais (paquet `internal/passphrase`) : 6 groupes de 5 lettres de `bcdefghjknprstuvx` (≈ 122 bits), affichée une seule fois, groupée pour la lecture. Elle se saisit **sans espaces**, à la confirmation (sans écho) comme à la connexion. Trois essais, sinon abandon, rien n'est créé.
 2. **Compte** créé **verrouillé** par `pw useradd -h 0` : la phrase passe par un tube et pw la hache selon `passwd_format` de login.conf ; elle est effacée de la mémoire aussitôt. Shell : ce binaire (menu, voir plus bas), répertoire `/var/empty`, groupe à lui seul ; jamais `wheel`, `operator` ni `cloison-admin` (contrôlé, sinon abandon).
-3. **TOTP** par `cloison-totp enroll -q` (dépôt helpers), sur la console : QR code texte seul à l'écran, puis graine base32, vérification d'un premier code (trois essais), puis **codes de secours**. La graine et les codes ne passent jamais par ce binaire.
+3. **TOTP** par `cloison-totp enroll -q` (dépôt helpers), sur la console : QR code texte seul à l'écran, en rendu `ansiutf8` (demi-blocs Unicode, **blanc sur noir imposé** par SGR de base : lisible quel que soit le thème du terminal ; 45 × 23 sur 80 × 24, marge de 4 modules) ; `r` puis Entrée passe à un autre rendu (`utf8`, et `ansi`, sans aucun caractère Unicode, si la console est assez grande : 90 × 46 au moins, taille lue par `TIOCGWINSZ`, 80 × 24 si inconnue comme sur le port série) ; Entrée efface l'écran et affiche la graine base32, puis vérification d'un premier code (trois essais), puis **codes de secours**. La graine et les codes ne passent jamais par ce binaire.
 4. **Ouverture** : compte déverrouillé, puis marqueur posé d'un seul coup (`atomicfile`), en dernier : l'API s'ouvre. L'écran final donne l'empreinte SHA-256 de la racine de l'appliance (pour `cloison -fingerprint`).
 
 Garanties :
@@ -94,7 +94,7 @@ Garanties :
 | `  Phrase de passe : xxxxx xxxxx xxxxx xxxxx xxxxx xxxxx` | (à relever, espaces retirés) |
 | `Saisissez-la pour confirmer` | la phrase, sans espaces |
 | `Entrée pour afficher le QR code.` | Entrée |
-| `scanner, puis Entrée (base32 ensuite)` | Entrée |
+| `scanner, puis Entrée (base32 ensuite)` | Entrée (`r` puis Entrée : autre rendu, même invite) |
 | `  Secret      : <base32>` | (à relever : HMAC-SHA-256, 6 chiffres, 30 s) |
 | `Premier code pour activer : ` | code TOTP |
 | `   1.  xxxx xxxx xxxx xxxx` … `  10.` | (codes de secours, à relever) |

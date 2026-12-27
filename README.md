@@ -334,19 +334,64 @@ Le journal ne reprend jamais le contenu de `user-data` : seulement des noms de c
 - **Console fermée** : y afficher les refus, aujourd'hui écrits sur la console du démarrage et au journal.
 ## cloison : CLI minimale (#21)
 
-La CLI tourne sur le poste de l'administrateur (Linux, FreeBSD, macOS, Windows) et joint l'API par le relais de `mgmt`. Lecture seule : aucune commande de configuration. Décisions : [ADR-0018](https://github.com/Cloison-OS/docs/blob/main/docs/decisions/ADR-0018-authentication.md), révisions du 2026-12-24 et du 2026-12-26 ; [ADR-0026](https://github.com/Cloison-OS/docs/blob/main/docs/decisions/ADR-0026-secret-generation-mini-pki.md), révision du 2026-12-25, point 7.
+La CLI tourne sur le poste de l'administrateur (Linux, FreeBSD, macOS, Windows) et joint l'API par le relais de `mgmt`. Lecture seule : aucune commande de configuration. Décisions : [ADR-0018](https://github.com/Cloison-OS/docs/blob/main/docs/decisions/ADR-0018-authentication.md), révisions du 2026-12-24, du 2026-12-26 et du 2026-12-27 (profils) ; [ADR-0026](https://github.com/Cloison-OS/docs/blob/main/docs/decisions/ADR-0026-secret-generation-mini-pki.md), révision du 2026-12-25, point 7.
+
+De bout en bout, premier contact puis commandes sans option :
 
 ```
-export CLOISON_API=10.0.3.15
-cloison -fingerprint AA:BB:… login   # premier contact : la racine est enregistrée
-cloison whoami                       # ensuite, la racine enregistrée suffit
-cloison status
-cloison logout                       # révoque le jeton côté API, puis supprime son fichier
-cloison forget-root                  # oublie la racine enregistrée (et la session locale)
+$ cloison -api 10.0.3.15 -fingerprint AA:BB:… -user alice login
+Phrase de passe :
+Code TOTP ou code de secours :
+Session ouverte pour alice jusqu'à 10:15:00 (15 min). Second facteur : TOTP.
+Racine de l'appliance enregistrée pour 10.0.3.15 (empreinte AA:BB:…) : -fingerprint n'est plus nécessaire.
+Profil demo0 créé et devenu le profil courant (API 10.0.3.15:443, nom vérifié 10.0.3.15, compte alice) : les commandes suivantes n'ont plus besoin d'options.
+$ cloison status                     # profil courant : ni -api, ni -fingerprint, ni -user
+$ cloison whoami
+$ cloison login                      # compte du profil, seules phrase et code sont demandés
+$ cloison logout                     # révoque le jeton côté API, puis supprime son fichier ; le profil reste
+$ cloison forget-root                # oublie la racine enregistrée (et la session locale) ; le profil reste, sans empreinte
 ```
+
+### Profils d'appliance (#64)
+
+Un profil désigne une appliance : adresse de l'API, nom vérifié, empreinte de la racine, compte par défaut. **Aucun secret** n'y est écrit.
+
+```
+cloison profile list                 # * : profil courant ; session ouverte ou non
+cloison profile show [demo0]         # détail (-json : sortie JSON, jamais de jeton)
+cloison profile use demo1            # change de profil courant
+cloison profile add demo1 -api 10.0.3.16 -fingerprint CC:DD:… [-server-name …] [-user bob]   # sans connexion
+cloison profile set demo1 -user carol         # compte par défaut ; -api, -server-name aussi
+cloison profile rm demo1             # révoque la session si l'appliance répond, puis efface jeton, racine et profil
+cloison -profile demo1 status        # ou CLOISON_PROFILE=demo1
+```
+
+- **Création automatique** : le premier login réussi (ou la première commande qui ouvre une session) avec `-api` et `-fingerprint` (ou `-ca`) crée le profil et en fait le profil courant, et la CLI le dit. Son nom vient du nom vérifié s'il n'est pas une adresse, sinon des noms du certificat de l'API, où l'image inscrit le nom d'hôte de l'appliance (premier label, hors `cloison.internal`) ; `appliance` à défaut, suffixé `-2`, `-3`… s'il est pris. Un contact refusé ne crée rien.
+- **Compte par défaut** : celui du premier login réussi, gardé dans le profil ; `login` ne le redemande plus et l'annonce (« Compte du profil demo0 : alice »). `-user` en prend un autre pour une commande, sans changer le profil ; `profile set -user` le change.
+- **Priorité**, réglage par réglage : options, puis variables d'environnement (`CLOISON_API`, `CLOISON_SERVER_NAME`, `CLOISON_FINGERPRINT`, `CLOISON_CA`, `CLOISON_USER`), puis le profil choisi (`-profile`, puis `CLOISON_PROFILE`), puis le profil courant. Une adresse donnée (`-api` ou `CLOISON_API`) désigne le profil qui la porte (plusieurs : le profil courant s'il en est, sinon `-profile` est exigé) ; aucun : premier contact. Un profil choisi avec l'adresse ou le nom vérifié d'une autre API est refusé.
+- **Empreinte** : celle du profil vaut comme une racine enregistrée. Une autre ancre donnée est refusée, comme avant ; `profile set -fingerprint` refuse de la changer : `cloison -profile <nom> forget-root` d'abord.
+- **`profile rm`** : révoque la session si l'appliance est joignable, puis efface le jeton dans tous les cas, la racine et le profil ; une révocation impossible est signalée (code 1), comme pour `logout`. Le profil courant supprimé, il n'y en a plus.
+- **Reprise de l'existant** : la racine et la session rangées par adresse avant les profils (`root-<clé>.pem`, `session-<clé>.json` à la racine du répertoire) sont reprises dans le profil au premier usage : la commande suivante avec `-api` crée le profil sans redemander l'empreinte ni rouvrir de session ; `profile add` les reprend aussi. Une racine qui diffère de l'empreinte donnée n'est jamais reprise.
+- **Fichier** : `profiles.json` dans le répertoire des sessions (emplacements ci-dessous), en 0600, écrit de façon atomique (`internal/atomicfile`), mêmes refus de droits que les sessions. Un fichier illisible ou invalide (JSON, champ inconnu, version, nom) est refusé et jamais remplacé d'office : rien n'est tenté. Exemple :
+
+  ```json
+  {
+    "version": 1,
+    "current": "demo0",
+    "profiles": {
+      "demo0": {
+        "api": "10.0.3.15:443",
+        "server_name": "10.0.3.15",
+        "fingerprint": "AA:BB:…",
+        "user": "alice"
+      }
+    }
+  }
+  ```
+- **Noms** : règle des noms d'objets (31 caractères au plus, minuscules, chiffres, `-`, `_`, commence par une lettre) ; les noms de périphériques de Windows (`con`, `nul`, `com1`…) sont refusés partout, pour qu'un profil se range de même sur tous les systèmes.
 
 - **Racine épinglée** : le TLS se termine dans l'API. L'administrateur donne l'empreinte SHA-256 de la **racine** de l'appliance, affichée à la console par `cloison-apid` (`-fingerprint` ou `CLOISON_FINGERPRINT`), ou la racine elle-même (`-ca` ou `CLOISON_CA` : le fichier `<data>/root.crt` de l'appliance, ou celui d'un profil). Le certificat de l'API est ensuite vérifié par la vérification standard de TLS de Go : chaîne jusqu'à cette racine seule (pas les racines du système) et **nom d'hôte**. Sans ancre, la CLI ne tente aucune connexion. Il n'y a pas de confiance au premier usage : la première ancre vient toujours de l'administrateur.
-  - **Racine enregistrée** : après la première connexion vérifiée, la CLI enregistre la racine dans le répertoire des sessions (`root-<clé>.pem`, mêmes droits et mêmes refus que les sessions). La clé est un SHA-256 de l'adresse et du nom vérifié. Les commandes suivantes s'en servent seule (`RootCAs`), en une poignée de main, sans `-fingerprint`. Si `-fingerprint` ou `-ca` est donné et diffère de la racine enregistrée, la CLI refuse et ne remplace rien. `cloison forget-root` oublie la racine, et la session locale qui lui est liée ; on reprend ensuite avec `-fingerprint` ou `-ca`. `logout` garde la racine.
+  - **Racine enregistrée** : après la première connexion vérifiée, la CLI enregistre la racine dans le répertoire du profil (`profiles/<nom>/root-<clé>.pem`, mêmes droits et mêmes refus que les sessions), et son empreinte dans le profil. La clé est un SHA-256 de l'adresse et du nom vérifié. Les commandes suivantes s'en servent seule (`RootCAs`), en une poignée de main, sans `-fingerprint`. Si `-fingerprint` ou `-ca` est donné et diffère de la racine enregistrée, la CLI refuse et ne remplace rien. `cloison forget-root` oublie la racine, et la session locale qui lui est liée ; on reprend ensuite avec `-fingerprint` ou `-ca`. `logout` garde la racine.
   - **Obtention de la racine avec l'empreinte seule** : `cloison-apid` sert sa chaîne complète, racine comprise (feuille, intermédiaire « services », racine ; la RFC 8446 § 4.4.2 l'admet). Au premier contact, la CLI ouvre d'abord une poignée de main vérifiée contre un ensemble de racines vide : elle échoue toujours, avant toute donnée applicative, et `crypto/tls` rend la chaîne présentée. La CLI n'en retient qu'une autorité auto-signée dont l'empreinte est celle saisie, puis rouvre une connexion vérifiée normalement. Aucun contournement de la vérification (`InsecureSkipVerify`) n'existe dans le code.
   - **Nom vérifié** : l'hôte de `-api` par défaut. Si l'API est jointe par une adresse que son certificat ne porte pas (par défaut il ne porte que `api.cloison.internal`, ou les noms de `-hosts`), `-server-name` (ou `CLOISON_SERVER_NAME`) indique le nom à vérifier.
   - Si les empreintes diffèrent, ou si le certificat n'est pas émis par la racine, ou ne porte pas le nom, rien n'est envoyé.
@@ -354,14 +399,14 @@ cloison forget-root                  # oublie la racine enregistrée (et la sess
 - **Saisie** : compte (`-user`, `CLOISON_USER`, ou demandé), phrase de passe, puis code TOTP ou code de secours, sans écho, **sur un terminal seulement**. La lecture hors terminal (`-stdin`) n'est compilée que dans les binaires de test (étiquette `e2e`) ; `cloison version` la signale alors.
 - **Session dans un fichier** : `cloison login` range le jeton (15 min par défaut) dans un fichier propre à l'utilisateur. `whoami` et `status` le réutilisent ; ils ne redemandent les identifiants que si le jeton manque, a expiré ou est refusé par l'API. Chaque commande rend la main : pas d'invite gardée, comme les outils équivalents.
   - **Contenu** : le jeton et son expiration, rien d'autre. Jamais de phrase de passe ni de code.
-  - **Emplacement** : un fichier par API, `session-<clé>.json`. La clé est un SHA-256 de l'empreinte de la racine, de l'adresse et du nom vérifié : les nœuds d'un cluster partagent la racine mais pas leurs sessions, et un jeton n'est rendu qu'à l'API qui l'a émis.
+  - **Emplacement** : un fichier par API dans le répertoire de son profil, `profiles/<nom>/session-<clé>.json`, à côté de `profiles.json`. La clé est un SHA-256 de l'empreinte de la racine, de l'adresse et du nom vérifié : les nœuds d'un cluster partagent la racine mais pas leurs sessions, et un jeton n'est rendu qu'à l'API qui l'a émis.
 
     | Système | Répertoire |
     |---|---|
     | Linux, FreeBSD | `$XDG_CONFIG_HOME/cloison/`, à défaut `~/.config/cloison/` |
     | macOS | `~/Library/Application Support/cloison/` |
     | Windows | `%LocalAppData%\cloison\` (profil local, pas le profil itinérant) |
-  - **Droits** : fichier en 0600, répertoire en 0700, écriture atomique. La CLI refuse de lire comme d'écrire si le fichier ou son répertoire est accessible à d'autres, n'appartient pas à l'utilisateur ou est un lien symbolique ; elle ne corrige rien d'elle-même. Sous Windows, la protection est celle des ACL du profil ; elle n'est pas contrôlée.
+  - **Droits** : fichiers en 0600, répertoires en 0700 (celui des sessions, `profiles/` et chaque profil), écriture atomique. La CLI refuse de lire comme d'écrire si le fichier ou son répertoire est accessible à d'autres, n'appartient pas à l'utilisateur ou est un lien symbolique ; elle ne corrige rien d'elle-même. Sous Windows, la protection est celle des ACL du profil ; elle n'est pas contrôlée.
   - **`logout`** : révoque le jeton côté API, puis supprime le fichier. Si l'API est injoignable, le fichier est supprimé quand même et la CLI le dit : le jeton expire alors de lui-même.
 - **Sorties** : invites et messages sur la sortie d'erreur ; `-json` rend la réponse brute de l'API sur la sortie standard. Le jeton n'est jamais affiché.
 

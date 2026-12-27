@@ -8,6 +8,7 @@ package atomicfile
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 )
 
 // Write remplace path par data, avec les droits mode.
@@ -41,7 +42,12 @@ func Write(path string, data []byte, mode os.FileMode) (err error) {
 	if err = os.Rename(tmp, path); err != nil {
 		return err
 	}
-	// Le renommage n'est durable qu'une fois le répertoire synchronisé.
+	// Le renommage n'est durable qu'une fois le répertoire synchronisé. Windows
+	// ne synchronise pas un répertoire (la CLI y range sa session) : le
+	// renommage y est journalisé par NTFS.
+	if runtime.GOOS == "windows" {
+		return nil
+	}
 	d, err := os.Open(dir)
 	if err != nil {
 		return err

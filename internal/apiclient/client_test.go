@@ -263,6 +263,10 @@ func TestPinMismatch(t *testing.T) {
 	other := srv.pin
 	other[0] ^= 1
 	c, _ := New(srv.addr, Trust{Pin: &other}, 5*time.Second)
+	if _, err := c.Login(context.Background(), "alice", "bonn\xe9", "123456"); err == nil || !strings.Contains(err.Error(), "UTF-8") ||
+		strings.Contains(err.Error(), "bonn") {
+		t.Errorf("phrase hors UTF-8 : %v", err)
+	}
 	_, err := c.Login(context.Background(), "alice", "bonne", "123456")
 	var pe *PinError
 	if !errors.Is(err, ErrPin) || !errors.As(err, &pe) || !pe.Presented || pe.Got != srv.pin {

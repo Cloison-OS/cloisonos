@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/Cloison-OS/cloisonos/internal/apiv0"
+	"github.com/Cloison-OS/cloisonos/internal/authd"
 	"github.com/Cloison-OS/cloisonos/internal/naming"
 	"github.com/Cloison-OS/cloisonos/internal/schema"
 	"github.com/Cloison-OS/cloisonos/internal/status"
@@ -53,7 +54,7 @@ func (rt route) params() []string {
 func (rt route) codes() []string {
 	set := map[string]bool{apiv0.CodePayloadTooLarge: true, apiv0.CodeInvalidHeader: true, apiv0.CodeNotInitialized: true}
 	if rt.request != nil {
-		set[apiv0.CodeInvalidBody], set[apiv0.CodeUnsupportedMediaType] = true, true
+		set[apiv0.CodeInvalidBody], set[apiv0.CodeInvalidField], set[apiv0.CodeUnsupportedMediaType] = true, true, true
 	}
 	if rt.session != nil {
 		set[apiv0.CodeUnauthenticated], set[apiv0.CodeInvalidToken] = true, true
@@ -76,12 +77,23 @@ func (rt route) codes() []string {
 	return out
 }
 
-// handler rend le gestionnaire de la route pour s.
+// handler rend le gestionnaire de la route pour s. Le corps est reçu et validé ici,
+// après l'authentification s'il en faut une ; le gestionnaire n'en voit que la valeur
+// validée (received).
 func (rt route) handler(s *Server) http.HandlerFunc {
+	body := newBodyReader(rt)
 	if rt.session != nil {
-		return s.withSession(func(w http.ResponseWriter, r *http.Request, a authed) { rt.session(s, w, r, a) })
+		return s.withSession(func(w http.ResponseWriter, r *http.Request, a authed) {
+			if r, ok := s.receive(w, r, body, a.sess.User); ok {
+				rt.session(s, w, r, a)
+			}
+		})
 	}
-	return func(w http.ResponseWriter, r *http.Request) { rt.public(s, w, r) }
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r, ok := s.receive(w, r, body, ""); ok {
+			rt.public(s, w, r)
+		}
+	}
 }
 
 // safeMethod : méthode sûre (RFC 9110 § 9.2.1), sans jeton anti-CSRF.
@@ -110,7 +122,7 @@ var routes = []route{
 			SessionCookie + " et csrf_token dans le corps, aucun jeton.",
 		public: (*Server).login, request: loginRequest{}, maxBody: MaxSessionBody,
 		status: http.StatusCreated, response: loginResponse{}, okDesc: "Session ouverte.", headers: []string{hdrSetCookie},
-		errors: []string{apiv0.CodeInvalidField, apiv0.CodeAuthenticationFailed, apiv0.CodeTooManyAttempts,
+		errors: []string{apiv0.CodeAuthenticationFailed, apiv0.CodeTooManyAttempts,
 			apiv0.CodeAuthUnavailable}},
 	{method: "DELETE", path: apiv0.PathSession, id: "deleteSession", tag: tagSession,
 		summary:     "Fermer la session",
@@ -176,13 +188,15 @@ func anchorRef() *schema.Schema {
 func (loginRequest) Schema() schema.Object {
 	return schema.Object{Name: "SessionRequest", Description: "Ouverture de session (A15, A33).",
 		Fields: map[string]schema.Field{
-			// Bornes de cloison-authd (paquet authd), en octets ; au-delà, refus
-			// indistinct (401).
-			"user": {Description: "Compte local, membre de cloison-admin (32 octets au plus).", MinLength: 1, MaxLength: 32},
-			"password": {Description: "Phrase de passe (256 octets au plus). Jamais journalisée.", MinLength: 1,
-				MaxLength: 256},
-			"code": {Description: "Code TOTP à 6 chiffres, ou code de secours (64 octets au plus).", MinLength: 1,
-				MaxLength: 64},
+			// Bornes et caractères de cloison-authd (paquet authd), en octets : ce que le
+			// schéma admet, le helper le lit en entier, sans troncature. Un compte ne se
+			// décrit que par sa forme, la même qu'il existe ou non.
+			"user": {Description: "Compte local, membre de cloison-admin (32 octets au plus).", MinLength: 1,
+				MaxLength: authd.UserMax, Pattern: `^[A-Za-z0-9_][A-Za-z0-9_.-]*$`},
+			"password": {Description: "Phrase de passe (256 octets UTF-8 au plus, sans caractère de contrôle). " +
+				"Jamais journalisée.", MinLength: 1, MaxLength: authd.PassMax, Pattern: `^[^\x00-\x1f\x7f]*$`},
+			"code": {Description: "Code TOTP à 6 chiffres, ou code de secours, espaces admis (64 octets au plus).",
+				MinLength: 1, MaxLength: authd.CodeMax, Pattern: `^[0-9A-Za-z ]*$`},
 			"transport": {Description: "Transport de la session : bearer (jeton dans le corps) ou cookie (interface web).",
 				Enum: []string{transportBearer, transportCookie}, Optional: true, Default: transportBearer},
 		}}

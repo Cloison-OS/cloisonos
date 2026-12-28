@@ -45,7 +45,7 @@ Toutes les routes sont sous **`/api/v0/`** (révision A32 de l'API, #46 ; [réf�
 | `GET /api/v0/enclaves/{enclave}/tunnels/{tunnel}/automatic` | ceux d'un tunnel |
 | `GET /api/v0/openapi.json` | spécification OpenAPI 3.1 de l'API (ci-dessous), après authentification, Flex comme Locked |
 
-**Spécification OpenAPI 3.1** (#45, ADR-0038) : [`apispec/openapi.json`](apispec/openapi.json), versionnée, embarquée dans `cloison-apid` et servie telle quelle à `GET /api/v0/openapi.json`. Elle n'est jamais écrite à la main : `go generate ./apispec` la produit depuis le code Go, à partir de la table des routes (`internal/api/routes.go`, la même que celle qu'enregistre le routeur) et des schémas déclarés à côté des types (méthode `Schema`, paquet `internal/schema` : contraintes par champ, objets fermés, ADR-0041), qui serviront aussi au validateur strict des corps (#66). Elle fait foi pour les schémas ; le référentiel des routes, pour les statuts. Test de conformité (`internal/api`, en CI) : fichier identique à celui que produit le générateur, document OpenAPI 3.1 valide (contrôle structurel du paquet `internal/openapi`, sans dépendance), routes enregistrées et routes de la spécification identiques, codes d'erreur, statuts et `type` identiques à ceux d'`internal/apiv0`, et toute réponse rendue pendant les tests déclarée pour sa route. L'interface web (`GET /` et ses fichiers) reste hors de la spécification. Après toute modification d'une route ou d'un type de corps :
+**Spécification OpenAPI 3.1** (#45, ADR-0038) : [`apispec/openapi.json`](apispec/openapi.json), versionnée, embarquée dans `cloison-apid` et servie telle quelle à `GET /api/v0/openapi.json`. Elle n'est jamais écrite à la main : `go generate ./apispec` la produit depuis le code Go, à partir de la table des routes (`internal/api/routes.go`, la même que celle qu'enregistre le routeur) et des schémas déclarés à côté des types (méthode `Schema`, paquet `internal/schema` : contraintes par champ, objets fermés, ADR-0041), ceux-là mêmes qu'applique le validateur strict des corps (#66, plus bas). Elle fait foi pour les schémas ; le référentiel des routes, pour les statuts. Test de conformité (`internal/api`, en CI) : fichier identique à celui que produit le générateur, document OpenAPI 3.1 valide (contrôle structurel du paquet `internal/openapi`, sans dépendance), routes enregistrées et routes de la spécification identiques, codes d'erreur, statuts et `type` identiques à ceux d'`internal/apiv0`, et toute réponse rendue pendant les tests déclarée pour sa route. L'interface web (`GET /` et ses fichiers) reste hors de la spécification. Après toute modification d'une route ou d'un type de corps :
 
 ```sh
 go generate ./apispec
@@ -57,7 +57,7 @@ go generate ./apispec
 
 | Statut | `code` |
 |---|---|
-| 400 | `invalid_body` (JSON illisible, champ inconnu, second objet), `invalid_field`, `invalid_parameter`, `invalid_header` (en-tête `CloisonOS-*` non admis), `invalid_reference`, `reserved_name` |
+| 400 | `invalid_body` (corps refusé par l'analyse stricte, champ inconnu), `invalid_field` (valeur refusée par le schéma), `invalid_parameter`, `invalid_header` (en-tête `CloisonOS-*` non admis), `invalid_reference`, `reserved_name` |
 | 401 | `unauthenticated`, `invalid_token`, `authentication_failed` |
 | 403 | `csrf_failed` |
 | 404, 405 | `not_found`, `method_not_allowed` |
@@ -65,7 +65,18 @@ go generate ./apispec
 | 429 | `too_many_attempts` |
 | 503 | `not_initialized` (appliance non initialisée), `auth_unavailable` (`cloison-authd` indisponible) |
 
-**Tailles des corps** (A32.20) : 4 Kio pour la session, 64 Kio pour un objet, 2 Mio pour une opération groupée ; au-delà, `413 payload_too_large`. Avant le routage et l'authentification, sur tout chemin (API et interface web) : **64 Kio au plus sans en-tête de groupe** ; seuls `CloisonOS-API-Force-Create: true` ou `CloisonOS-API-Force-Delete: true` (A32.13) ouvrent la limite, jusqu'au **plafond absolu compilé de 2 Mio**. Refus sur la seule longueur annoncée, sinon lecture coupée à la limite (`Content-Length` absent ou faux compris) ; ce contrôle passe avant le `503 not_initialized`. Un en-tête de groupe sur une route qui n'en admet pas n'ouvre rien : la limite de la route s'applique. Tout corps JSON passe par une seule fonction (`decodeBody` : taille, `application/json`, champs inconnus et données après la valeur refusés), point d'accroche du validateur strict à venir (I-JSON, RFC 7493).
+**Tailles des corps** (A32.20) : 4 Kio pour la session, 64 Kio pour un objet, 2 Mio pour une opération groupée ; au-delà, `413 payload_too_large`. Avant le routage et l'authentification, sur tout chemin (API et interface web) : **64 Kio au plus sans en-tête de groupe** ; seuls `CloisonOS-API-Force-Create: true` ou `CloisonOS-API-Force-Delete: true` (A32.13) ouvrent la limite, jusqu'au **plafond absolu compilé de 2 Mio**. Refus sur la seule longueur annoncée, sinon lecture coupée à la limite (`Content-Length` absent ou faux compris) ; ce contrôle passe avant le `503 not_initialized`. Un en-tête de groupe sur une route qui n'en admet pas n'ouvre rien : la limite de la route s'applique.
+
+**Corps JSON stricts** (ADR-0041, #66). Un seul point d'entrée, appelé par la table des routes avant tout gestionnaire (`internal/api/body.go`) ; le gestionnaire ne reçoit que la valeur validée et ne lit jamais le corps :
+
+1. **lecture** bornée par la taille de la route (`413`) ; `Content-Type: application/json`, seul `charset=utf-8` toléré (`415`) ;
+2. **analyse I-JSON** (RFC 7493, paquet `internal/ijson`, bibliothèque standard seulement) et **forme canonique** (RFC 8785), en une passe : UTF-8 valide sans BOM, substitut isolé ni non-caractère ; octet nul, clé en double (même échappée), `__proto__`, `constructor`, `prototype` et clé hors de `^[a-z][a-z0-9_]{0,62}$` refusés ; entiers décimaux de ±(2^53-1), sans exposant ni `-0` ; 16 niveaux, 64 clés par objet, 1 000 éléments par tableau (opération groupée : le tableau de premier niveau n'est borné que par la taille du corps) ;
+3. **schéma de la route** (`schema.Validator`, les déclarations d'où vient la spécification) sur la forme canonique : champ inconnu, type, `null`, champ obligatoire, énumération sensible à la casse, motif, bornes. La longueur d'une chaîne se compte en **octets UTF-8**, comme dans `cloison-authd` (`x-cloison-max-bytes` dans la spécification) : une valeur admise n'est jamais tronquée ensuite ;
+4. **décodage** de la forme canonique seule, puis effacement des deux zones (elles peuvent porter une phrase de passe).
+
+Refus : `400 invalid_body` (points 2 et champ inconnu) ou `400 invalid_field` (valeur), champ fautif dans `errors[].pointer`, **jamais la valeur** ; le nom d'une clé refusée est échappé, et omis au-delà de 63 octets. Les refus de structure vont à l'audit, sans nom de champ ni valeur : `event=request.refused cause=… route=… origin=… [user=…]`, `cause` parmi `duplicate_key`, `nul_byte`, `too_deep`, `too_many_keys`, `too_many_items`, `invalid_key`, `prototype_key`, `unknown_field`. `POST /session` : un corps mal formé est refusé avant le compteur d'échecs et `cloison-authd`, sur sa seule forme, la même réponse que le compte existe ou non ; un corps bien formé garde le `401` indistinct et le délai plancher.
+
+Pour une nouvelle route à corps : déclarer `request` et `maxBody` dans la table, le schéma à côté du type, et lire la valeur par `received[T](r)`.
 
 **Règles de connexion** :
 - Les échecs reçoivent tous la même réponse (401), avec un délai plancher de 1,5 s : on ne peut savoir ni le motif ni si le compte existe. Le motif réel va à l'audit.
@@ -509,7 +520,7 @@ ECDSA P-384 et SHA-384 seulement. Clés et état dans le cache scellé (`pki.sta
   - dépendances limitées à la liste explicite des modules admis, vérifiées et vendorisées (`go mod vendor` sans écart) ;
   - `go vet` pour Linux et FreeBSD, flavor Locked comprise ;
   - `go test -race`, puis les tests avec l'étiquette `locked` ;
-  - fuzz court de l'analyseur de cloison-init ;
+  - fuzz court de l'analyseur de cloison-init et de l'analyse stricte des corps JSON (`FuzzCanonical`, `FuzzValidate`) ;
   - compilation statique pour FreeBSD (`cloison-console` compris) ;
   - compilation de la CLI pour Linux, FreeBSD, macOS et Windows.
 - Bout en bout ([test/e2e](test/e2e/e2e_test.go)) : en root sur un FreeBSD de test (builder du banc), jamais sur l'appliance. Le test utilise le vrai `cloison-authd`, PAM, `pam_cloison_totp` et de vrais comptes, puis supprime tout :

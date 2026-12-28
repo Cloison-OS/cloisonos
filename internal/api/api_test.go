@@ -502,16 +502,13 @@ func TestBodySizes(t *testing.T) {
 			}
 		}
 	}
-	// Objet et opération groupée : decodeBody, à la taille de chaque route.
+	// Objet et opération groupée : réception du corps, à la taille de chaque route.
 	for _, limit := range []int64{MaxObjectBody, MaxBulkBody} {
 		for n, want := range map[int64]int{limit: 0, limit + 1: http.StatusRequestEntityTooLarge} {
 			body := `{"name":"` + strings.Repeat("a", int(n)-len(`{"name":""}`)) + `"}`
 			r := httptest.NewRequest("POST", "/", strings.NewReader(body))
 			r.Header.Set("Content-Type", "application/json")
-			var v struct {
-				Name string `json:"name"`
-			}
-			p := decodeBody(httptest.NewRecorder(), r, &v, limit)
+			_, p := newBodyReader(route{request: blobBody{}, maxBody: limit}).read(httptest.NewRecorder(), r)
 			if (p == nil) != (want == 0) || (p != nil && (apiv0.StatusOf(p.code) != want || p.code != apiv0.CodePayloadTooLarge)) {
 				t.Errorf("limite %d, %d octets : %+v", limit, n, p)
 			}
@@ -592,29 +589,25 @@ func TestBodySizes(t *testing.T) {
 			}
 		}
 	}
+	bulkReader := newBodyReader(route{request: blobBody{}, maxBody: MaxBulkBody})
 	// Corps de la route limité par limitBody plus bas qu'elle : la limite rendue
 	// est la plus basse.
 	r := httptest.NewRequest("POST", "/", strings.NewReader(`{"name":"`+strings.Repeat("a", MaxObjectBody)+`"}`))
 	r.Header.Set("Content-Type", "application/json")
 	r.ContentLength = -1
 	limitBody(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var v struct {
-			Name string `json:"name"`
-		}
-		if p := decodeBody(w, r, &v, MaxBulkBody); p == nil || p.maxBytes != MaxObjectBody {
+		if _, p := bulkReader.read(w, r); p == nil || p.maxBytes != MaxObjectBody {
 			t.Errorf("sans en-tête de groupe, route à 2 Mio : %+v", p)
 		}
 	})).ServeHTTP(httptest.NewRecorder(), r)
 	// Opération groupée de 2 Mio exactement, avec son en-tête : admise.
 	body := `{"name":"` + strings.Repeat("a", MaxRequestBody-len(`{"name":""}`)) + `"}`
-	var v struct {
-		Name string `json:"name"`
-	}
 	r = httptest.NewRequest("POST", "/", strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set(ForceCreateHeader, "true")
 	limitBody(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if p := decodeBody(w, r, &v, MaxBulkBody); p != nil || len(v.Name) != MaxRequestBody-len(`{"name":""}`) {
+		v, p := bulkReader.read(w, r)
+		if p != nil || len(v.(*blobBody).Name) != MaxRequestBody-len(`{"name":""}`) {
 			t.Errorf("2 Mio : %+v", p)
 		}
 	})).ServeHTTP(httptest.NewRecorder(), r)

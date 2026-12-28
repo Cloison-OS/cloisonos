@@ -33,6 +33,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Cloison-OS/cloisonos/internal/apiv0"
 )
@@ -412,6 +413,11 @@ func (c *Client) do(ctx context.Context, method, path, token string, in any, wan
 // Login ouvre une session : compte local, phrase de passe, puis TOTP ou code de secours.
 func (c *Client) Login(ctx context.Context, user, password, code string) (Session, error) {
 	var s Session
+	// encoding/json remplacerait en silence un octet hors UTF-8 (terminal en Latin-1) :
+	// l'API recevrait une autre phrase que celle saisie, et répondrait 401.
+	if !utf8.ValidString(user) || !utf8.ValidString(password) || !utf8.ValidString(code) {
+		return s, errors.New("saisie hors UTF-8 : vérifier l'encodage du terminal")
+	}
 	raw, err := c.do(ctx, http.MethodPost, apiv0.PathSession, "",
 		map[string]string{"user": user, "password": password, "code": code}, http.StatusCreated)
 	if err != nil {

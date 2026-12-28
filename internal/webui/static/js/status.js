@@ -24,6 +24,12 @@ const DNS = {
   unreachable: 'injoignable',
 };
 
+const SANTE = {
+  healthy: 'sain',
+  degraded: 'dégradé',
+  unhealthy: 'en défaut',
+};
+
 const FACTEUR = {
   totp: 'TOTP',
   recovery: 'code de secours',
@@ -81,6 +87,13 @@ function renderWho(who) {
 }
 
 function renderStatus(st) {
+  const components = st.components || {};
+  text('etat-global', label(SANTE, st.status));
+  text('etat-composant-dns', label(SANTE, components.dns));
+  text('etat-composant-ntp', label(SANTE, components.ntp));
+  text('etat-nom', st.name);
+  text('etat-machine', st.machine_id);
+  text('etat-vm', st.vm_uuid);
   text('etat-produit', st.product);
   text('etat-version', st.version);
   text('etat-flavor', st.flavor);
@@ -131,7 +144,7 @@ export function hideStatus() {
   vue.hidden = true;
   say('', false);
   secoursAlerte.hidden = true;
-  for (const id of ['etat-produit', 'etat-version', 'etat-flavor', 'etat-freebsd', 'etat-synchro', 'etat-dns',
+  for (const id of ['etat-global', 'etat-composant-dns', 'etat-composant-ntp', 'etat-nom', 'etat-machine', 'etat-vm', 'etat-produit', 'etat-version', 'etat-flavor', 'etat-freebsd', 'etat-synchro', 'etat-dns',
     'etat-sonde', 'qui-compte', 'qui-facteur']) {
     text(id, '');
   }

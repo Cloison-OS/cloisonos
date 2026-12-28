@@ -85,10 +85,10 @@ function pill(id, table, value, prefix) {
   el.className = niveau ? `pastille ${niveau}` : 'pastille';
 }
 
-// Met la barre à jour depuis la réponse de status. L'API ne rend pas le nom de
-// l'hôte : c'est l'adresse par laquelle l'interface est jointe qui est affichée.
+// Met la barre à jour depuis la réponse de status : nom court de l'appliance ; à
+// défaut de nom, l'adresse par laquelle l'interface est jointe.
 export function updateBar(st) {
-  document.getElementById('barre-hote').textContent = window.location.host;
+  document.getElementById('barre-hote').textContent = st.name || window.location.host;
   const version = [st.flavor, st.version].filter(Boolean).join(' ');
   document.getElementById('barre-version').textContent = version || '—';
   pill('barre-synchro', SYNCHRO, st.time_sync, 'heure');

@@ -81,7 +81,7 @@
             <button type="button" id="deconnexion" class="bouton">Se déconnecter</button>
           </div>
         </div>
-        <!-- Barre d'état permanente : hôte, flavor et version, heure, DNS, fin de session. -->
+        <!-- Barre d'état permanente : nom court, flavor et version, heure, DNS, fin de session. -->
         <ul class="barre-etat" aria-label="État de l'appliance">
           <li id="barre-hote" class="mono"></li>
           <li id="barre-version">—</li>
@@ -162,13 +162,26 @@
         <p id="secours-alerte" class="message attention" hidden></p>
 
         <div class="grille">
+          <section class="carte" aria-labelledby="titre-sante">
+            <h2 id="titre-sante">Santé</h2>
+            <dl>
+              <div><dt>État global</dt><dd id="etat-global">—</dd></div>
+              <div><dt>DNS</dt><dd id="etat-composant-dns">—</dd></div>
+              <div><dt>Heure</dt><dd id="etat-composant-ntp">—</dd></div>
+            </dl>
+            <p class="aide">Un défaut récent est dégradé ; il passe en défaut s'il dure.</p>
+          </section>
+
           <section class="carte" aria-labelledby="titre-appliance">
             <h2 id="titre-appliance">Appliance</h2>
             <dl>
+              <div><dt>Nom</dt><dd id="etat-nom">—</dd></div>
               <div><dt>Produit</dt><dd id="etat-produit">—</dd></div>
               <div><dt>Version</dt><dd id="etat-version">—</dd></div>
               <div><dt>Flavor</dt><dd id="etat-flavor">—</dd></div>
               <div><dt>FreeBSD</dt><dd id="etat-freebsd">—</dd></div>
+              <div><dt>Identifiant de machine</dt><dd id="etat-machine" class="mono">—</dd></div>
+              <div><dt>UUID de la machine virtuelle</dt><dd id="etat-vm" class="mono">—</dd></div>
             </dl>
           </section>
 

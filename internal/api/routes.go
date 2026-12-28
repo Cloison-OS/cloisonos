@@ -22,10 +22,13 @@ type route struct {
 	id, summary  string
 	description  string
 	tag          string
-	// Un seul des deux gestionnaires : public (aucune session) ou session (session
-	// exigée, par withSession). La sécurité de la spécification s'en déduit.
-	public  func(*Server, http.ResponseWriter, *http.Request)
-	session func(*Server, http.ResponseWriter, *http.Request, authed)
+	// Un seul des trois gestionnaires : public (aucune session), session (session
+	// exigée, par withSession) ou optional (publique, réponse plus complète avec une
+	// session, par withOptionalSession ; nil : sans session). La sécurité de la
+	// spécification s'en déduit.
+	public   func(*Server, http.ResponseWriter, *http.Request)
+	session  func(*Server, http.ResponseWriter, *http.Request, authed)
+	optional func(*Server, http.ResponseWriter, *http.Request, *authed)
 	// request : prototype du corps reçu (nil : aucun) ; maxBody : sa limite.
 	request any
 	maxBody int64
@@ -36,6 +39,19 @@ type route struct {
 	okDesc   string
 	headers  []string
 	errors   []string
+	// anonymous : prototype du corps rendu sans session (optional) ; others : autres
+	// réponses qui ne sont pas des erreurs RFC 9457, par statut.
+	anonymous any
+	others    []otherResponse
+}
+
+// otherResponse : réponse de plus d'une route, hors erreurs RFC 9457. body : même
+// corps que la réponse réussie ; sinon aucun.
+type otherResponse struct {
+	status  int
+	desc    string
+	headers []string
+	body    bool
 }
 
 // params rend les paramètres du chemin ({enclave}…), dans l'ordre.
@@ -56,7 +72,7 @@ func (rt route) codes() []string {
 	if rt.request != nil {
 		set[apiv0.CodeInvalidBody], set[apiv0.CodeInvalidField], set[apiv0.CodeUnsupportedMediaType] = true, true, true
 	}
-	if rt.session != nil {
+	if rt.session != nil || rt.optional != nil {
 		set[apiv0.CodeUnauthenticated], set[apiv0.CodeInvalidToken] = true, true
 		if !safeMethod(rt.method) {
 			set[apiv0.CodeCSRFFailed] = true
@@ -86,6 +102,17 @@ func (rt route) handler(s *Server) http.HandlerFunc {
 		return s.withSession(func(w http.ResponseWriter, r *http.Request, a authed) {
 			if r, ok := s.receive(w, r, body, a.sess.User); ok {
 				rt.session(s, w, r, a)
+			}
+		})
+	}
+	if rt.optional != nil {
+		return s.withOptionalSession(func(w http.ResponseWriter, r *http.Request, a *authed) {
+			user := ""
+			if a != nil {
+				user = a.sess.User
+			}
+			if r, ok := s.receive(w, r, body, user); ok {
+				rt.optional(s, w, r, a)
 			}
 		})
 	}
@@ -135,9 +162,20 @@ var routes = []route{
 		session:     (*Server).whoami, status: http.StatusOK, response: whoamiResponse{}, okDesc: "Session en cours."},
 	{method: "GET", path: apiv0.PathStatus, id: "getStatus", tag: tagStatus,
 		summary: "État de l'appliance",
-		description: "Produit, version, flavor, FreeBSD, heure et DNS. Forme revue par A38.2 (route d'état publique " +
-			"minimale et détail authentifié, cloisonos#57) : cette spécification décrit la forme actuelle.",
-		session: (*Server).status, status: http.StatusOK, response: status.Status{}, okDesc: "État courant."},
+		description: "Route publique (A38.2), pour les sondes des passerelles et des répartiteurs de charge. Sans session : " +
+			"état minimal (StatusPublic : état global, nom court, état de chaque composant). Avec une session : le détail " +
+			"(Status). Une session présentée mais inconnue, expirée ou mal formée reçoit 401, jamais l'état minimal. " +
+			"État relevé en arrière-plan toutes les 10 s : une requête ne déclenche aucune sonde. " +
+			"État unhealthy : 503 avec le corps JSON de l'état (application/json) et Retry-After: 30, distinct de " +
+			"503 not_initialized (application/problem+json, code). Réglages de l'exploitant : status.unhealthy_code " +
+			"(503 par défaut, ou 200) et status.public (true par défaut ; false : 204 sans corps à toute requête sans session).",
+		optional: (*Server).status, status: http.StatusOK, response: status.Status{}, anonymous: status.Public{},
+		okDesc: "État healthy ou degraded ; état unhealthy aussi si status.unhealthy_code vaut 200.",
+		others: []otherResponse{
+			{status: http.StatusNoContent, desc: "Requête sans session, état minimal désactivé (status.public à false)."},
+			{status: http.StatusServiceUnavailable, body: true, headers: []string{hdrRetryAfter},
+				desc: "application/json : état unhealthy, corps de l'état."},
+		}},
 	{method: "GET", path: apiv0.PathAutomatic, id: "listAutomatic", tag: tagAutomatic,
 		summary:     "Objets automatiques de toutes les Enclaves",
 		description: "Alias et règles en lecture seule, regroupés par parent (ADR-0034). Aucun paramètre de requête admis.",

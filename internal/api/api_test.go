@@ -96,6 +96,16 @@ func (hz *harness) do(method, path, body, token string) *httptest.ResponseRecord
 	return w
 }
 
+// doHeader : requête avec un en-tête quelconque, même vide.
+func (hz *harness) doHeader(method, path, name, value string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, path, nil)
+	r.RemoteAddr = "192.0.2.50:41000"
+	r.Header[http.CanonicalHeaderKey(name)] = []string{value}
+	w := httptest.NewRecorder()
+	hz.h.ServeHTTP(w, r)
+	return w
+}
+
 // doWeb : requête d'un navigateur, avec le cookie de session et, s'il est donné,
 // le jeton anti-CSRF.
 func (hz *harness) doWeb(method, path, body string, cookie *http.Cookie, csrf string) *httptest.ResponseRecorder {
@@ -615,7 +625,7 @@ func TestBodySizes(t *testing.T) {
 
 func TestAuthRequiredAndHeaders(t *testing.T) {
 	hz := newHarness(t)
-	for _, p := range []string{"/api/v0/whoami", "/api/v0/status"} {
+	for _, p := range []string{"/api/v0/whoami", "/api/v0/openapi.json"} {
 		w := hz.do("GET", p, "", "")
 		problemOf(t, w, http.StatusUnauthorized, apiv0.CodeUnauthenticated)
 		if w.Header().Get("WWW-Authenticate") != `Bearer realm="cloisonos"` {

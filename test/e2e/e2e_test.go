@@ -63,6 +63,8 @@ const (
 	bob     = "zte2ebob"   // hors du groupe (comme le compte initial)
 	pamSvc  = "cloison-api-e2e"
 	totpDir = "/var/db/cloison/totp"
+	// UUID SMBIOS donné à l'API comme le fait son script rc.
+	e2eVMUUID = "1b4e28ba-2fa1-41d2-883f-0016d3cca427"
 )
 
 type env struct {
@@ -252,7 +254,7 @@ func setup(t *testing.T) *env {
 	}
 	apid := exec.Command(e.apid, "-socket", filepath.Join(runDir, "api.sock"), "-socket-group", relayer, "-authd", authdSock,
 		"-data", apiDir, "-flavor", flavorFile, "-initialized", marker,
-		"-hosts", "localhost", "-os-release", "/var/run/os-release")
+		"-hosts", "localhost", "-os-release", "/var/run/os-release", "-vm-uuid", strings.ToUpper(e2eVMUUID))
 	apid.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid),
 		Groups: []uint32{uint32(gid), uint32(relayGid)}}}
 	e.start(t, apid)
@@ -382,9 +384,21 @@ func TestEndToEnd(t *testing.T) {
 	}
 
 	t.Run("sans session", func(t *testing.T) {
-		if r := e.call(t, c, "GET", "/status", "", nil); r.code != 401 || r.body["code"] != apiv0.CodeUnauthenticated ||
+		if r := e.call(t, c, "GET", "/whoami", "", nil); r.code != 401 || r.body["code"] != apiv0.CodeUnauthenticated ||
 			r.ctype != apiv0.ProblemType {
 			t.Fatalf("%d %s %v", r.code, r.ctype, r.body)
+		}
+		// État minimal, public (A38.2) : au démarrage, jamais unhealthy, quel que soit
+		// l'état du résolveur et de l'heure de la machine de test.
+		host, _ := os.Hostname()
+		short, _, _ := strings.Cut(host, ".")
+		r := e.call(t, c, "GET", "/status", "", nil)
+		if r.code != 200 || (r.body["status"] != "healthy" && r.body["status"] != "degraded") || r.body["name"] != short ||
+			len(r.body) != 3 || r.header.Get("Cache-Control") != "no-store" {
+			t.Fatalf("status : %d %v %v", r.code, r.header, r.body)
+		}
+		if r := e.call(t, c, "GET", "/status", "inconnu", nil); r.code != 401 || r.body["code"] != apiv0.CodeInvalidToken {
+			t.Fatalf("status, jeton inconnu : %d %v", r.code, r.body)
 		}
 	})
 	t.Run("erreurs RFC 9457", func(t *testing.T) {
@@ -546,8 +560,14 @@ func TestEndToEnd(t *testing.T) {
 			t.Fatalf("whoami %d %v", r.code, r.body)
 		}
 		r = e.call(t, c, "GET", "/status", token, nil)
-		if r.code != 200 || r.body["time_sync"] == nil || r.body["dns"] == nil {
+		if r.code != 200 || r.body["time_sync"] == nil || r.body["dns"] == nil || r.body["components"] == nil {
 			t.Fatalf("status %d %v", r.code, r.body)
+		}
+		if id, err := os.ReadFile("/etc/machine-id"); err == nil && r.body["machine_id"] != strings.TrimSpace(string(id)) {
+			t.Fatalf("machine_id %v", r.body["machine_id"])
+		}
+		if r.body["vm_uuid"] != e2eVMUUID {
+			t.Fatalf("vm_uuid %v", r.body["vm_uuid"])
 		}
 	})
 	t.Run("spécification OpenAPI", func(t *testing.T) {

@@ -39,7 +39,7 @@ func TestEnclaveAndInterface(t *testing.T) {
 			{ID: 0, Name: "system", Status: "up"},
 			{ID: 1, Name: "mgmt", Status: "up", Interfaces: []enclavestate.Interface{
 				{UUID: "019b59e8-2c42-7109-b4d2-6e9a1f8c3b75", Name: "vtnet1", Selector: &ifsel.Selector{Kind: ifsel.ByOrder}, Source: "default", MAC: "52:54:00:12:34:57", Up: true, Addresses: []netip.Prefix{netip.MustParsePrefix("10.0.3.15/24")}},
-				{Name: "epair0a", Link: true, Up: true}}},
+				{Name: "epair0a", EnclaveLink: true, Up: true}}},
 			{ID: 2, UUID: "019b59e8-2c41-7e82-8a19-3c7b5d0f2a41", Name: "edge", Status: "failed", Error: "interface introuvable"},
 		}}); err != nil {
 		t.Fatal(err)

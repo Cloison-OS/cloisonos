@@ -81,13 +81,13 @@ type EnclaveRef struct {
 // InterfaceStatus est l'état constaté d'une interface. Selector et Source : ce qui l'a
 // rattachée à l'Enclave ; absents du lien, et si l'état ne les donne pas.
 type InterfaceStatus struct {
-	Up         bool      `json:"up"`
-	Link       bool      `json:"link"`
-	MAC        string    `json:"mac,omitempty"`
-	Addresses  []string  `json:"addresses"`
-	Selector   *Selector `json:"selector,omitempty"`
-	Source     string    `json:"source,omitempty"`
-	ObservedAt time.Time `json:"observed_at"`
+	Up          bool      `json:"up"`
+	EnclaveLink bool      `json:"enclave_link"`
+	MAC         string    `json:"mac,omitempty"`
+	Addresses   []string  `json:"addresses"`
+	Selector    *Selector `json:"selector,omitempty"`
+	Source      string    `json:"source,omitempty"`
+	ObservedAt  time.Time `json:"observed_at"`
 }
 
 // Selector est le sélecteur appliqué : un seul champ, comme dans le namespace cloison:.
@@ -177,7 +177,7 @@ func build(f *enclavestate.File) (*State, error) {
 }
 
 func iface(i enclavestate.Interface) (Interface, error) {
-	out := Interface{UUID: i.UUID, Name: i.Name, Status: InterfaceStatus{Up: i.Up, Link: i.Link, Addresses: []string{},
+	out := Interface{UUID: i.UUID, Name: i.Name, Status: InterfaceStatus{Up: i.Up, EnclaveLink: i.EnclaveLink, Addresses: []string{},
 		Selector: selector(i.Selector), Source: i.Source}}
 	if naming.CheckName(i.Name) != nil || len(i.Name) > maxIfName {
 		return out, fmt.Errorf("nom d'interface %q invalide", i.Name)

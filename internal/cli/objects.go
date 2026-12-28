@@ -99,7 +99,7 @@ func (a *app) iface(ctx context.Context, token string) error {
 		fmt.Fprintln(tw, "NOM\tENCLAVE\tÉTAT\tTYPE\tADRESSES")
 		for _, i := range all {
 			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", clean(i.Name), clean(i.Enclave.Name), ifState(i.Status.Up),
-				ifType(i.Status.Link), names(i.Status.Addresses))
+				ifType(i.Status.EnclaveLink), names(i.Status.Addresses))
 		}
 		return tw.Flush()
 	}
@@ -113,7 +113,7 @@ func (a *app) iface(ctx context.Context, token string) error {
 	_, err = fmt.Fprintf(a.Stdout, "Interface : %s\nUUID      : %s\nEnclave   : %s (%d)\nÉtat      : %s\nType      : %s\n"+
 		"Sélecteur : %s\nOrigine   : %s\nMAC       : %s\nAdresses  : %s\nConstat   : %s\n",
 		clean(i.Name), orDash(i.UUID), clean(i.Enclave.Name), i.Enclave.ID, ifState(i.Status.Up),
-		ifType(i.Status.Link), selector(i), origin(i.Status.Source), orDash(i.Status.MAC), names(i.Status.Addresses), date(i.Status.ObservedAt))
+		ifType(i.Status.EnclaveLink), selector(i), origin(i.Status.Source), orDash(i.Status.MAC), names(i.Status.Addresses), date(i.Status.ObservedAt))
 	return err
 }
 

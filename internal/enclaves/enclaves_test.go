@@ -21,7 +21,7 @@ func sample() *enclavestate.File {
 		Enclaves: []enclavestate.Enclave{
 			{ID: 2, Name: Edge, Status: Up, Interfaces: []enclavestate.Interface{
 				{Name: "vtnet0", MAC: "52-54-00-12-34-56", Up: true, Addresses: []netip.Prefix{netip.MustParsePrefix("2001:db8::1/64")}},
-				{Name: "epair0b", Up: true, Link: true}}},
+				{Name: "epair0b", Up: true, EnclaveLink: true}}},
 			{ID: 0, Name: System, Status: Up},
 			{ID: 1, Name: Mgmt, Status: Up, Interfaces: []enclavestate.Interface{{Name: "vtnet1", MAC: "52:54:00:12:34:57", Up: true,
 				Addresses: []netip.Prefix{netip.MustParsePrefix("10.0.3.15/24")}}}},
@@ -45,9 +45,9 @@ func TestBuild(t *testing.T) {
 		`{"id":1,"name":"mgmt","status":{"state":"up","interfaces":["vtnet1"],"observed_at":"2026-12-28T15:00:00Z"}},` +
 		`{"id":2,"name":"edge","status":{"state":"up","interfaces":["epair0b","vtnet0"],"observed_at":"2026-12-28T15:00:00Z"}}],` +
 		`"Interfaces":[` +
-		`{"name":"epair0b","enclave":{"id":2,"name":"edge"},"status":{"up":true,"link":true,"addresses":[],"observed_at":"2026-12-28T15:00:00Z"}},` +
-		`{"name":"vtnet0","enclave":{"id":2,"name":"edge"},"status":{"up":true,"link":false,"mac":"52:54:00:12:34:56","addresses":["2001:db8::1/64"],"observed_at":"2026-12-28T15:00:00Z"}},` +
-		`{"name":"vtnet1","enclave":{"id":1,"name":"mgmt"},"status":{"up":true,"link":false,"mac":"52:54:00:12:34:57","addresses":["10.0.3.15/24"],"observed_at":"2026-12-28T15:00:00Z"}}]}`
+		`{"name":"epair0b","enclave":{"id":2,"name":"edge"},"status":{"up":true,"enclave_link":true,"addresses":[],"observed_at":"2026-12-28T15:00:00Z"}},` +
+		`{"name":"vtnet0","enclave":{"id":2,"name":"edge"},"status":{"up":true,"enclave_link":false,"mac":"52:54:00:12:34:56","addresses":["2001:db8::1/64"],"observed_at":"2026-12-28T15:00:00Z"}},` +
+		`{"name":"vtnet1","enclave":{"id":1,"name":"mgmt"},"status":{"up":true,"enclave_link":false,"mac":"52:54:00:12:34:57","addresses":["10.0.3.15/24"],"observed_at":"2026-12-28T15:00:00Z"}}]}`
 	if string(b) != want {
 		t.Fatalf("rendu\n%s\nattendu\n%s", b, want)
 	}

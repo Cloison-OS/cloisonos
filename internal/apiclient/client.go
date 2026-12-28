@@ -208,11 +208,11 @@ type Interface struct {
 		Name string `json:"name"`
 	} `json:"enclave"`
 	Status struct {
-		Up        bool      `json:"up"`
-		Link      bool      `json:"link"`
-		MAC       string    `json:"mac"`
-		Addresses []string  `json:"addresses"`
-		Selector  *struct { // un seul champ ; nil : lien, ou inconnu de l'API
+		Up          bool      `json:"up"`
+		EnclaveLink bool      `json:"enclave_link"`
+		MAC         string    `json:"mac"`
+		Addresses   []string  `json:"addresses"`
+		Selector    *struct { // un seul champ ; nil : lien, ou inconnu de l'API
 			ByOrder   *int   `json:"by_order"`
 			ByName    string `json:"by_name"`
 			ByMAC     string `json:"by_mac"`

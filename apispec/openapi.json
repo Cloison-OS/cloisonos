@@ -1971,9 +1971,9 @@
               "description": "Adresse IPv4 ou IPv6 en notation CIDR."
             }
           },
-          "link": {
+          "enclave_link": {
             "type": "boolean",
-            "description": "Vrai pour un lien entre Enclaves, créé par la plateforme ; faux pour une interface rattachée à l'Enclave."
+            "description": "Vrai pour un lien entre Enclaves, créé par la plateforme ; faux pour une interface rattachée à l'Enclave. Ne dit rien du câble."
           },
           "mac": {
             "type": "string",
@@ -2002,7 +2002,7 @@
         },
         "required": [
           "addresses",
-          "link",
+          "enclave_link",
           "observed_at",
           "up"
         ],

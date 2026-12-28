@@ -70,8 +70,8 @@ func (InterfaceStatus) Schema() schema.Object {
 	return schema.Object{Name: "InterfaceStatus", Description: "État constaté d'une interface.",
 		Fields: map[string]schema.Field{
 			"up": {Description: "Interface active."},
-			"link": {Description: "Vrai pour un lien entre Enclaves, créé par la plateforme ; faux pour une interface " +
-				"rattachée à l'Enclave."},
+			"enclave_link": {Description: "Vrai pour un lien entre Enclaves, créé par la plateforme ; faux pour une interface " +
+				"rattachée à l'Enclave. Ne dit rien du câble."},
 			"mac": {Description: "Adresse MAC ; absente si l'interface n'en a pas.", Pattern: macPattern},
 			"addresses": {Description: "Adresses et longueur de préfixe.",
 				Items: &schema.Field{Description: "Adresse IPv4 ou IPv6 en notation CIDR."}},

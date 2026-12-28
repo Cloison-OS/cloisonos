@@ -53,7 +53,7 @@ func TestEnclaves(t *testing.T) {
 	tok := hz.token(t)
 	const at = `"observed_at":"2026-12-28T15:00:00Z"`
 	const mgmt = `{"id":1,"uuid":"` + uuidMgmt + `","name":"mgmt","status":{"state":"up","interfaces":["vtnet1"],` + at + `}}`
-	const vtnet1 = `{"uuid":"` + uuidVtnet1 + `","name":"vtnet1","enclave":{"id":1,"name":"mgmt"},"status":{"up":true,"link":false,"mac":"52:54:00:12:34:57",` +
+	const vtnet1 = `{"uuid":"` + uuidVtnet1 + `","name":"vtnet1","enclave":{"id":1,"name":"mgmt"},"status":{"up":true,"enclave_link":false,"mac":"52:54:00:12:34:57",` +
 		`"addresses":["10.0.3.15/24"],"selector":{"by_order":0},"source":"default",` + at + `}}`
 	for path, want := range map[string]string{
 		"/enclaves": `{"items":[{"id":0,"name":"system","status":{"state":"up","interfaces":[],` + at + `}},` + mgmt +

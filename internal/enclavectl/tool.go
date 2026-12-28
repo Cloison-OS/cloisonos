@@ -724,11 +724,14 @@ func (t *Tool) waitOpened(ctx context.Context, encl, name string, ended <-chan s
 }
 
 func (t *Tool) dhclient(ctx context.Context, encl, name string) {
-	_, err := t.Exec(ctx, Command{Timeout: dhcpTimeout, Args: []string{"/usr/sbin/jexec", encl, "/sbin/dhclient",
+	out, err := t.Exec(ctx, Command{Timeout: dhcpTimeout, Args: []string{"/usr/sbin/jexec", encl, "/sbin/dhclient",
 		"-c", inJail + "/dhclient.conf." + name, "-l", "/var/run/dhclient/leases." + name,
 		"-p", "/var/run/dhclient/pid." + name, name}})
 	if err != nil {
 		audit.Alert(t.Audit, "enclave.dhcp.failed", "enclave", encl, "interface", name, "reason", clip(err.Error(), 200))
+	}
+	if l := refusedRoutes(out); l != "" {
+		audit.Alert(t.Audit, "enclave.dhcp.routes_refused", "enclave", encl, "interface", name, "routes", l)
 	}
 }
 

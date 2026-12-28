@@ -315,6 +315,47 @@ func TestDhclientScript(t *testing.T) {
 	}
 }
 
+// D'un bail, seule la route par défaut est gardée, avec le chemin de sa passerelle.
+func TestDhclientRoutes(t *testing.T) {
+	const gw = "gw=10.0.0.1 cl="
+	for _, c := range []struct{ name, routes, want, refused string }{
+		{"sans option 121", "", "gw=10.0.0.9 cl=", ""},
+		{"route par défaut", "0 10 0 0 1", gw, ""},
+		{"destination détournée", "0 10 0 0 1 32 80 67 169 12 10 0 0 66", gw, "80.67.169.12/32 par 10.0.0.66"},
+		{"détournée d'abord", "32 80 67 169 12 10 0 0 66 0 10 0 0 1", gw, "80.67.169.12/32 par 10.0.0.66"},
+		{"deux moitiés", "1 0 10 0 0 66 1 128 10 0 0 66", "gw= cl=", "0.0.0.0/1 par 10.0.0.66, 128.0.0.0/1 par 10.0.0.66"},
+		{"préfixes courts", "8 9 10 0 0 66 12 172 16 10 0 0 66 24 192 168 7 10 0 0 66 0 10 0 0 1", gw,
+			"9.0.0.0/8 par 10.0.0.66, 172.16.0.0/12 par 10.0.0.66, 192.168.7.0/24 par 10.0.0.66"},
+		{"passerelle hors du préfixe", "32 10 0 0 1 0 0 0 0 0 10 0 0 1", "gw=10.0.0.1 cl=32 10 0 0 1 0 0 0 0 0 10 0 0 1", ""},
+		{"passerelle, ordre inverse", "0 10 0 0 1 32 10 0 0 1 0 0 0 0", "gw=10.0.0.1 cl=32 10 0 0 1 0 0 0 0 0 10 0 0 1", ""},
+		{"autre voisin direct", "32 10 0 0 7 0 0 0 0 0 10 0 0 1", gw, "10.0.0.7/32 par 0.0.0.0"},
+		{"deux routes par défaut", "0 10 0 0 1 0 10 0 0 66", gw, "0.0.0.0/0 par 10.0.0.66"},
+		{"par défaut sans passerelle", "0 0 0 0 0", "gw= cl=", "0.0.0.0/0 par 0.0.0.0"},
+		{"tronquée", "0 10 0 0 1 32 80 67 169 12 10", gw, ""},
+		{"très tronquée", "32 80 67 169 12", "gw= cl=", ""},
+		{"longueur fausse", "33 1 2 3 4 5 6 7 8 9", "gw= cl=", ""},
+	} {
+		e := &enclave{Name: "edge", GatewayPort: "vtnet0"}
+		script := strings.Replace(dhclientScript(e, "vtnet0"), ". /sbin/dhclient-script", `echo "gw=$new_routers cl=$new_classless_routes"`, 1)
+		cmd := exec.Command("sh", "-c", script)
+		cmd.Env = []string{"reason=BOUND", "new_ip_address=10.0.0.5", "new_routers=10.0.0.9", "new_classless_routes=" + c.routes}
+		out, err := cmd.CombinedOutput()
+		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+		if got := lines[len(lines)-1]; err != nil || got != c.want {
+			t.Errorf("%s : %q %v, attendu %q", c.name, out, err, c.want)
+		}
+		if got := refusedRoutes(out); got != c.refused {
+			t.Errorf("%s : refusées %q, attendu %q", c.name, got, c.refused)
+		}
+	}
+	conf := dhclientConf("vtnet0")
+	for _, l := range []string{"\tignore interface-mtu;\n", "\tsend host-name \"\";\n"} {
+		if !strings.Contains(conf, l) {
+			t.Errorf("dhclient.conf sans %q", l)
+		}
+	}
+}
+
 func TestParseProbe(t *testing.T) {
 	raw := `[{"name":"vtnet1","mac":"52:54:00:00:00:02","up":true,"addrs":["10.0.3.15/24","10.0.3.15/24","n'importe quoi"]},
 		{"name":"epair0a","mac":"zz","up":true,"addrs":["192.0.0.2/29"]},{"name":"vtnet0","mac":"","up":true,"addrs":["1.2.3.4/8"]}]`

@@ -4,9 +4,15 @@ package enclavectl
 
 import (
 	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
+	"github.com/Cloison-OS/cloisonos/internal/atomicfile"
+	"github.com/Cloison-OS/cloisonos/internal/audit"
 	"github.com/Cloison-OS/cloisonos/internal/enclavestate"
 )
 
@@ -28,12 +34,13 @@ func dhclientConf(name string) string {
 
 // dhclientScript rend le script qu'appelle dhclient dans la jail. Il contrôle le bail,
 // écarte ce que la plateforme n'accepte pas d'un serveur DHCP, puis laisse la main au
-// script de la base. Un bail refusé rend 1 : aucune adresse n'est posée.
+// script de la base. Un bail refusé rend 1 : aucune adresse n'est posée. Les refus sont
+// notés dans refusedDir, que lit le relevé.
 //
 //   - mgmt : une adresse hors des plages d'administration est refusée (ADR-0025, B13) ;
 //   - partout : une adresse du lien entre mgmt et edge est refusée ;
 //   - routes (option 121) : seule la route par défaut est gardée, et celle qui mène à sa
-//     passerelle ; les autres sont refusées et affichées (refusedRoutes) ;
+//     passerelle ; les autres sont refusées ;
 //   - passerelle : celle du bail ne sert que si l'interface donne la route de
 //     l'Enclave, et si aucune passerelle statique n'est déclarée.
 func dhclientScript(e *enclave, name string) string {
@@ -41,15 +48,17 @@ func dhclientScript(e *enclave, name string) string {
 	b.WriteString("#!/bin/sh\n# Écrit par cloison-enclave : ne pas modifier.\n")
 	b.WriteString("unset new_domain_name new_domain_name_servers new_domain_search new_host_name old_host_name new_static_routes old_static_routes old_classless_routes\n")
 	b.WriteString("resolvconf_enable=NO\n")
+	fmt.Fprintf(&b, "umask 022\nnotes=%s/refused.%s\nrefus() { echo \"$*\" >> \"$notes\"; }\n", refusedDir, name)
+	b.WriteString("case \"$reason\" in BOUND|RENEW|REBIND|REBOOT|TIMEOUT) true > \"$notes\" ;; esac\n")
 	b.WriteString(routesFilter)
 	if e.Gateway4 != "" || (e.GatewayPort != "" && e.GatewayPort != name) {
 		b.WriteString("unset new_routers old_routers new_classless_routes\n")
 	}
 	b.WriteString("case \"$reason\" in\nBOUND|RENEW|REBIND|REBOOT|TIMEOUT)\n\tcase \"$new_ip_address\" in\n")
-	b.WriteString("\t192.0.0.[0-7]) echo \"bail refusé : adresse du lien entre Enclaves\"; exit 1 ;;\n")
+	b.WriteString("\t192.0.0.[0-7]) refus \"bail $new_ip_address\"; exit 1 ;;\n")
 	if e.Name == enclavestate.Mgmt {
 		b.WriteString("\t" + strings.Join(mgmtPatterns(), "|") + ") ;;\n")
-		b.WriteString("\t*) echo \"bail refusé : $new_ip_address hors des plages d'administration\"; exit 1 ;;\n")
+		b.WriteString("\t*) refus \"bail $new_ip_address\"; exit 1 ;;\n")
 	}
 	b.WriteString("\tesac\n\t;;\nesac\n. /sbin/dhclient-script\n")
 	return b.String()
@@ -72,7 +81,7 @@ func mgmtPatterns() []string {
 // est une suite d'octets : longueur du préfixe, octets utiles du préfixe, passerelle. Si
 // l'option est là, new_routers est ignoré, comme le veut la RFC.
 const routesFilter = `routes() {
-	defaut= refus=
+	defaut= autres=
 	while [ $# -ge 5 ]; do
 		n=$1 d= i=0; shift
 		[ "$n" -le 32 ] || break
@@ -88,15 +97,15 @@ const routesFilter = `routes() {
 		if [ "$n" -eq 0 ] && [ -z "$defaut" ] && [ "$1.$2.$3.$4" != 0.0.0.0 ]; then
 			defaut="$1 $2 $3 $4" new_routers="$1.$2.$3.$4"
 		else
-			refus="$refus $d/$n,$1.$2.$3.$4"
+			autres="$autres $d/$n,$1.$2.$3.$4"
 		fi
 		shift 4
 	done
-	for r in $refus; do
+	for r in $autres; do
 		if [ -n "$defaut" ] && [ "$r" = "$new_routers/32,0.0.0.0" ]; then
 			new_classless_routes="32 $defaut 0 0 0 0 0 $defaut"
 		else
-			echo "route refusée : ${r%,*} par ${r#*,}"
+			refus "route ${r%,*} par ${r#*,}"
 		fi
 	done
 }
@@ -107,14 +116,34 @@ if [ -n "$new_classless_routes" ]; then
 fi
 `
 
-// refusedRoute : ligne affichée par routesFilter.
-var refusedRoute = regexp.MustCompile(`(?m)^route refusée : ([0-9./]{9,18}) par ([0-9.]{7,15})$`)
+// refusedDir : tmpfs de dhclient dans la jail. Le script y note ce qu'il refuse, un
+// fichier par interface : dhclient jette ses sorties.
+const refusedDir = "/var/run/dhclient"
 
-// refusedRoutes relève, dans la sortie de dhclient, les routes écartées du bail.
-func refusedRoutes(out []byte) string {
-	var l []string
-	for _, m := range refusedRoute.FindAllSubmatch(out, 8) {
-		l = append(l, string(m[1])+" par "+string(m[2]))
+// refusedLine : ligne notée par le script. Elle vient d'une jail : rien d'autre n'est gardé.
+var refusedLine = regexp.MustCompile(`(?m)^(bail [0-9.]{7,15}|route [0-9.]{7,15}/[0-9]{1,2} par [0-9.]{7,15})$`)
+
+// Bornes d'une note.
+const (
+	maxRefused      = 4 << 10
+	maxRefusedLines = 8
+)
+
+func refusedList(note string) string {
+	return strings.Join(refusedLine.FindAllString(note, maxRefusedLines), ", ")
+}
+
+// noteRefused journalise ce qu'une interface a refusé de son serveur DHCP, une fois par
+// changement : le relevé revient chaque minute.
+func (t *Tool) noteRefused(encl string, refused map[string]string) {
+	for _, name := range slices.Sorted(maps.Keys(refused)) {
+		seen := filepath.Join(filepath.Dir(t.StateFile), "dhcp-refused."+name)
+		if old, err := os.ReadFile(seen); err == nil && string(old) == refused[name] {
+			continue
+		}
+		audit.Alert(t.Audit, "enclave.dhcp.refused", "enclave", encl, "interface", name, "refused", refused[name])
+		if err := atomicfile.Write(seen, []byte(refused[name]), 0o600); err != nil {
+			audit.Alert(t.Audit, "enclave.dhcp.failed", "enclave", encl, "interface", name, "reason", clip(err.Error(), 200))
+		}
 	}
-	return strings.Join(l, ", ")
 }

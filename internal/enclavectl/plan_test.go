@@ -5,6 +5,7 @@ package enclavectl
 import (
 	"fmt"
 	"net/netip"
+	"os"
 	"os/exec"
 	"slices"
 	"strings"
@@ -286,10 +287,11 @@ func TestLeasePatterns(t *testing.T) {
 }
 
 func TestDhclientScript(t *testing.T) {
+	notes := t.TempDir()
 	run := func(script, reason, ip string) (string, error) {
 		// Le script de la base est remplacé par l'affichage de ce qu'il recevrait.
 		script = strings.Replace(script, ". /sbin/dhclient-script", `echo "suite ip=$new_ip_address gw=$new_routers dns=$new_domain_name_servers"`, 1)
-		cmd := exec.Command("sh", "-c", script)
+		cmd := exec.Command("sh", "-c", strings.ReplaceAll(script, refusedDir, notes))
 		cmd.Env = []string{"reason=" + reason, "new_ip_address=" + ip, "new_routers=10.0.0.1", "new_domain_name_servers=10.0.0.9"}
 		b, err := cmd.Output()
 		return strings.TrimSpace(string(b)), err
@@ -301,6 +303,9 @@ func TestDhclientScript(t *testing.T) {
 	for _, ip := range []string{"203.0.113.5", "192.0.0.3", ""} {
 		if out, err := run(dhclientScript(mgmt, "vtnet1"), "BOUND", ip); err == nil || strings.Contains(out, "suite") {
 			t.Errorf("bail %q admis dans mgmt : %q", ip, out)
+		}
+		if b, _ := os.ReadFile(notes + "/refused.vtnet1"); ip != "" && refusedList(string(b)) != "bail "+ip {
+			t.Errorf("bail %s : noté %q", ip, b)
 		}
 	}
 	if out, err := run(dhclientScript(mgmt, "vtnet1"), "PREINIT", ""); err != nil || !strings.Contains(out, "suite") {
@@ -318,6 +323,7 @@ func TestDhclientScript(t *testing.T) {
 // D'un bail, seule la route par défaut est gardée, avec le chemin de sa passerelle.
 func TestDhclientRoutes(t *testing.T) {
 	const gw = "gw=10.0.0.1 cl="
+	notes := t.TempDir()
 	for _, c := range []struct{ name, routes, want, refused string }{
 		{"sans option 121", "", "gw=10.0.0.9 cl=", ""},
 		{"route par défaut", "0 10 0 0 1", gw, ""},
@@ -337,15 +343,21 @@ func TestDhclientRoutes(t *testing.T) {
 	} {
 		e := &enclave{Name: "edge", GatewayPort: "vtnet0"}
 		script := strings.Replace(dhclientScript(e, "vtnet0"), ". /sbin/dhclient-script", `echo "gw=$new_routers cl=$new_classless_routes"`, 1)
-		cmd := exec.Command("sh", "-c", script)
+		cmd := exec.Command("sh", "-c", strings.ReplaceAll(script, refusedDir, notes))
 		cmd.Env = []string{"reason=BOUND", "new_ip_address=10.0.0.5", "new_routers=10.0.0.9", "new_classless_routes=" + c.routes}
 		out, err := cmd.CombinedOutput()
-		lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-		if got := lines[len(lines)-1]; err != nil || got != c.want {
-			t.Errorf("%s : %q %v, attendu %q", c.name, out, err, c.want)
+		if got := strings.TrimSpace(string(out)); err != nil || got != c.want {
+			t.Errorf("%s : %q %v, attendu %q", c.name, got, err, c.want)
 		}
-		if got := refusedRoutes(out); got != c.refused {
-			t.Errorf("%s : refusées %q, attendu %q", c.name, got, c.refused)
+		var want []string
+		for _, r := range strings.Split(c.refused, ", ") {
+			if r != "" {
+				want = append(want, "route "+r)
+			}
+		}
+		b, err := os.ReadFile(notes + "/refused.vtnet0")
+		if got := refusedList(string(b)); err != nil || got != strings.Join(want, ", ") {
+			t.Errorf("%s : noté %q %v, attendu %q", c.name, got, err, want)
 		}
 	}
 	conf := dhclientConf("vtnet0")
@@ -356,10 +368,21 @@ func TestDhclientRoutes(t *testing.T) {
 	}
 }
 
+// Une note vient de la jail : seules les lignes attendues passent, en nombre borné.
+func TestRefusedNote(t *testing.T) {
+	note := "route 80.67.169.12/32 par 10.0.0.66\nroute x\" level=info/32 par 1.2.3.4\nevent=faux\nbail 203.0.113.5\n"
+	if got := refusedList(note); got != "route 80.67.169.12/32 par 10.0.0.66, bail 203.0.113.5" {
+		t.Errorf("note : %q", got)
+	}
+	if got := refusedList(strings.Repeat("bail 203.0.113.5\n", 50)); strings.Count(got, "bail") != maxRefusedLines {
+		t.Errorf("note non bornée : %q", got)
+	}
+}
+
 func TestParseProbe(t *testing.T) {
 	raw := `[{"name":"vtnet1","mac":"52:54:00:00:00:02","up":true,"addrs":["10.0.3.15/24","10.0.3.15/24","n'importe quoi"]},
 		{"name":"epair0a","mac":"zz","up":true,"addrs":["192.0.0.2/29"]},{"name":"vtnet0","mac":"","up":true,"addrs":["1.2.3.4/8"]}]`
-	got, err := parseProbe([]byte(raw), []string{"epair0a", "vtnet1"}, "epair0a")
+	got, _, err := parseProbe([]byte(raw), []string{"epair0a", "vtnet1"}, "epair0a")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -367,11 +390,11 @@ func TestParseProbe(t *testing.T) {
 	if len(got) != 2 || !got[0].EnclaveLink || got[0].MAC != "" || got[1].EnclaveLink || len(got[1].Addresses) != 1 {
 		t.Errorf("relevé : %+v", got)
 	}
-	if _, err := parseProbe([]byte(raw), []string{"epair0a", "vtnet9"}, "epair0a"); err == nil {
+	if _, _, err := parseProbe([]byte(raw), []string{"epair0a", "vtnet9"}, "epair0a"); err == nil {
 		t.Error("interface absente acceptée")
 	}
 	for _, bad := range []string{"", "{}", strings.Repeat(" ", maxProbe+1)} {
-		if _, err := parseProbe([]byte(bad), nil, ""); err == nil {
+		if _, _, err := parseProbe([]byte(bad), nil, ""); err == nil {
 			t.Errorf("relevé invalide accepté (%d octets)", len(bad))
 		}
 	}
@@ -379,7 +402,7 @@ func TestParseProbe(t *testing.T) {
 	for i := range 200 {
 		many += fmt.Sprintf(`"10.0.%d.1/24",`, i)
 	}
-	if got, err := parseProbe([]byte(strings.TrimSuffix(many, ",")+"]}]"), []string{"vtnet1"}, ""); err != nil || len(got[0].Addresses) != maxProbeAddresses {
+	if got, _, err := parseProbe([]byte(strings.TrimSuffix(many, ",")+"]}]"), []string{"vtnet1"}, ""); err != nil || len(got[0].Addresses) != maxProbeAddresses {
 		t.Errorf("adresses non bornées : %v", err)
 	}
 }

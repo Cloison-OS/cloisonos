@@ -20,7 +20,7 @@ import (
 )
 
 // IDsFile garde les UUID, dans le répertoire d'état de cloison-init (root, 0700). La
-// généralisation de l'image l'efface avec interfaces.json.
+// généralisation de l'image doit l'effacer avec interfaces.json.
 const IDsFile = "enclave-ids.json"
 
 const maxIDs = 64 << 10

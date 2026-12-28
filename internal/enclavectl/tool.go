@@ -554,7 +554,8 @@ var errUnfiltered = errors.New("pf ne filtre pas la jail")
 // errExposed : bpf n'a pas pu être masqué dans la jail.
 var errExposed = errors.New("bpf non masqué dans la jail")
 
-// checkPF vérifie que pf filtre bien : actif, et refus par défaut en tête.
+// checkPF vérifie que pf filtre bien : actif, refus par défaut en tête du filtrage IP et
+// en fin de filtrage Ethernet.
 func (t *Tool) checkPF(ctx context.Context, name string) error {
 	info, err := t.pfctl(ctx, name, "-s", "info")
 	if err != nil {
@@ -569,6 +570,13 @@ func (t *Tool) checkPF(ctx context.Context, name string) error {
 	}
 	if !bytes.HasPrefix(rules, []byte("block drop all\n")) {
 		return fmt.Errorf("%w : règles inattendues", errUnfiltered)
+	}
+	ether, err := t.pfctl(ctx, name, "-s", "ether")
+	if err != nil {
+		return err
+	}
+	if !bytes.HasSuffix(bytes.TrimSpace(ether), []byte("ether block out l3 all")) {
+		return fmt.Errorf("%w : règles Ethernet inattendues", errUnfiltered)
 	}
 	return nil
 }

@@ -24,16 +24,17 @@ import (
 // bench simule l'hôte : il garde les commandes et l'existence des jails.
 type bench struct {
 	*Tool
-	t      *testing.T
-	mu     sync.Mutex // dhclient et son attente sont simultanés
-	log    []string
-	jails  map[string]bool
-	mounts []string
-	pfOff  map[string]bool
-	admin  string            // adresse de l'interface de mgmt
-	fail   func(string) bool // commande à faire échouer
-	dhcp   bool              // dhclient en cours
-	noLink bool              // interface de mgmt sans lien
+	t       *testing.T
+	mu      sync.Mutex // dhclient et son attente sont simultanés
+	log     []string
+	jails   map[string]bool
+	mounts  []string
+	pfOff   map[string]bool
+	admin   string            // adresse de l'interface de mgmt
+	fail    func(string) bool // commande à faire échouer
+	dhcp    bool              // dhclient en cours
+	noLink  bool              // interface de mgmt sans lien
+	noEther bool              // règles Ethernet absentes
 }
 
 func newBench(t *testing.T, af *cinit.AssignmentFile) *bench {
@@ -105,6 +106,11 @@ func (b *bench) exec(_ context.Context, c Command) ([]byte, error) {
 		return []byte("Status: Enabled for 0 days"), nil
 	case has("-s rules"):
 		return []byte("block drop all\npass ...\n"), nil
+	case has("-s ether"):
+		if b.noEther {
+			return nil, nil
+		}
+		return []byte("ether pass out quick l3 all tagged ENCLAVE\nether block out l3 all\n"), nil
 	case has(" .priv"): // né du dhclient lancé, donc après lui
 		if !slices.ContainsFunc(b.log, func(l string) bool { return strings.Contains(l, "/sbin/dhclient -c") }) {
 			return nil, errors.New("aucun")
@@ -418,7 +424,11 @@ func TestRefreshClosesUnfiltered(t *testing.T) {
 	if b.at("ifconfig -j mgmt vtnet1 down") < 0 || b.statuses() != "system=up mgmt=failed edge=up" {
 		t.Errorf("Enclave sans filtre laissée ouverte : %s\n%s", b.statuses(), strings.Join(b.log, "\n"))
 	}
-	b.pfOff["mgmt"] = false
+	b.pfOff["mgmt"], b.noEther = false, true
+	if err := b.Refresh(t.Context()); !errors.Is(err, ErrFailed) || b.statuses() != "system=up mgmt=failed edge=failed" {
+		t.Errorf("sans règles Ethernet : %v, %s", err, b.statuses())
+	}
+	b.noEther = false
 	if err := b.Up(t.Context()); err != nil || b.at("jail -c name=mgmt") < 0 {
 		t.Errorf("non recréée : %v", err)
 	}

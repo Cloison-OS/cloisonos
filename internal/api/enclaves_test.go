@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Cloison-OS/cloisonos/internal/apiv0"
+	"github.com/Cloison-OS/cloisonos/internal/cinit/ifsel"
 	"github.com/Cloison-OS/cloisonos/internal/enclavestate"
 )
 
@@ -29,27 +30,37 @@ func (hz *harness) setEnclaves(t *testing.T, enc ...enclavestate.Enclave) {
 	}
 }
 
+const (
+	uuidMgmt   = "019b59e8-2c41-7e82-8a19-3c7b5d0f2a41"
+	uuidVtnet1 = "019b59e8-2c42-7109-b4d2-6e9a1f8c3b75"
+	uuidNone   = "019b59e8-2c43-7109-b4d2-6e9a1f8c3b75" // aucun objet
+)
+
 func defaultEnclaves() []enclavestate.Enclave {
 	return []enclavestate.Enclave{
 		{ID: 0, Name: enclavestate.System, Status: enclavestate.Up},
-		{ID: 1, Name: enclavestate.Mgmt, Status: enclavestate.Up, Interfaces: []enclavestate.Interface{{Name: "vtnet1",
-			MAC: "52:54:00:12:34:57", Up: true, Addresses: []netip.Prefix{netip.MustParsePrefix("10.0.3.15/24")}}}},
+		{ID: 1, UUID: uuidMgmt, Name: enclavestate.Mgmt, Status: enclavestate.Up, Interfaces: []enclavestate.Interface{{UUID: uuidVtnet1, Name: "vtnet1",
+			Selector: &ifsel.Selector{Kind: ifsel.ByOrder}, Source: "default", MAC: "52:54:00:12:34:57", Up: true, Addresses: []netip.Prefix{netip.MustParsePrefix("10.0.3.15/24")}}}},
 		{ID: 2, Name: enclavestate.Edge, Status: enclavestate.Failed, Error: "interface introuvable"},
 	}
 }
+
+func short(uuid string) string { return strings.ReplaceAll(uuid, "-", "") }
 
 func TestEnclaves(t *testing.T) {
 	hz := newHarness(t)
 	hz.setEnclaves(t, defaultEnclaves()...)
 	tok := hz.token(t)
 	const at = `"observed_at":"2026-12-28T15:00:00Z"`
-	const mgmt = `{"id":1,"name":"mgmt","status":{"state":"up","interfaces":["vtnet1"],` + at + `}}`
-	const vtnet1 = `{"name":"vtnet1","enclave":{"id":1,"name":"mgmt"},"status":{"up":true,"link":false,"mac":"52:54:00:12:34:57",` +
-		`"addresses":["10.0.3.15/24"],` + at + `}}`
+	const mgmt = `{"id":1,"uuid":"` + uuidMgmt + `","name":"mgmt","status":{"state":"up","interfaces":["vtnet1"],` + at + `}}`
+	const vtnet1 = `{"uuid":"` + uuidVtnet1 + `","name":"vtnet1","enclave":{"id":1,"name":"mgmt"},"status":{"up":true,"link":false,"mac":"52:54:00:12:34:57",` +
+		`"addresses":["10.0.3.15/24"],"selector":{"by_order":0},"source":"default",` + at + `}}`
 	for path, want := range map[string]string{
 		"/enclaves": `{"items":[{"id":0,"name":"system","status":{"state":"up","interfaces":[],` + at + `}},` + mgmt +
 			`,{"id":2,"name":"edge","status":{"state":"failed","error":"interface introuvable","interfaces":[],` + at + `}}]}`,
 		"/enclaves/mgmt": mgmt, "/enclaves/1": mgmt,
+		"/enclaves/" + uuidMgmt: mgmt, "/enclaves/" + short(uuidMgmt): mgmt, "/enclaves/" + strings.ToUpper(uuidMgmt): mgmt,
+		"/interfaces/" + uuidVtnet1: vtnet1, "/interfaces/" + strings.ToUpper(short(uuidVtnet1)): vtnet1,
 		"/interfaces": `{"items":[` + vtnet1 + `]}`, "/interfaces/vtnet1": vtnet1,
 	} {
 		w := hz.do("GET", apiv0.Base+path, "", tok)
@@ -64,14 +75,13 @@ func TestEnclaves(t *testing.T) {
 	if w := hz.do("GET", "/api/v0/enclaves/automatic", "", tok); !strings.Contains(w.Body.String(), `"parents"`) {
 		t.Errorf("automatic : %d %s", w.Code, w.Body)
 	}
-	const uuid = "019b59e8-2c41-7e82-8a19-3c7b5d0f2a41"
 	for _, c := range []struct {
 		path, code string
 		status     int
 		param      string
 	}{
-		{"/enclaves/3", apiv0.CodeNotFound, 404, ""}, {"/enclaves/client", apiv0.CodeNotFound, 404, ""}, {"/enclaves/" + uuid, apiv0.CodeNotFound, 404, ""},
-		{"/interfaces/vtnet9", apiv0.CodeNotFound, 404, ""}, {"/interfaces/0", apiv0.CodeNotFound, 404, ""}, {"/interfaces/" + uuid, apiv0.CodeNotFound, 404, ""},
+		{"/enclaves/3", apiv0.CodeNotFound, 404, ""}, {"/enclaves/client", apiv0.CodeNotFound, 404, ""}, {"/enclaves/" + uuidNone, apiv0.CodeEnclavesUnavailable, 503, ""},
+		{"/interfaces/vtnet9", apiv0.CodeNotFound, 404, ""}, {"/interfaces/0", apiv0.CodeNotFound, 404, ""}, {"/interfaces/" + uuidNone, apiv0.CodeEnclavesUnavailable, 503, ""},
 		{"/interfaces/4294967295", apiv0.CodeNotFound, 404, ""}, {"/interfaces/", apiv0.CodeNotFound, 404, ""},
 		{"/enclaves/65536", apiv0.CodeInvalidReference, 400, "enclave"}, {"/enclaves/Mgmt", apiv0.CodeInvalidReference, 400, "enclave"},
 		{"/interfaces/4294967296", apiv0.CodeInvalidReference, 400, "interface"}, {"/interfaces/vtnet0.100", apiv0.CodeInvalidReference, 400, "interface"},
@@ -87,6 +97,90 @@ func TestEnclaves(t *testing.T) {
 		p := problemOf(t, hz.do("GET", apiv0.Base+c.path, "", tok), c.status, c.code)
 		if (c.param == "") != (len(p.Errors) == 0) || c.param != "" && p.Errors[0].Parameter != c.param {
 			t.Errorf("%s : %+v", c.path, p.Errors)
+		}
+	}
+}
+
+// UUID sans correspondance : 404 seulement si l'API connaît celui de tous les objets,
+// jamais un 404 qui ferait croire à une suppression.
+func TestUnknownUUID(t *testing.T) {
+	hz := newHarness(t)
+	tok := hz.token(t)
+	check := func(name, path string, status int) {
+		t.Helper()
+		code := apiv0.CodeNotFound
+		if status == 503 {
+			code = apiv0.CodeEnclavesUnavailable
+		}
+		t.Log(name, path)
+		problemOf(t, hz.do("GET", apiv0.Base+path, "", tok), status, code)
+	}
+	full := func() []enclavestate.Enclave {
+		e := defaultEnclaves()
+		e[0].UUID, e[2].UUID = "019b59e8-2c44-7109-b4d2-6e9a1f8c3b75", "019b59e8-2c45-7109-b4d2-6e9a1f8c3b75"
+		e[2].Status, e[2].Error = enclavestate.Up, ""
+		return e
+	}
+	enc := full()
+	hz.setEnclaves(t, enc...)
+	check("tous connus", "/enclaves/"+uuidNone, 404)
+	check("tous connus", "/interfaces/"+uuidNone, 404)
+	check("UUID d'un autre genre", "/enclaves/"+uuidVtnet1, 404)
+	check("UUID d'un autre genre", "/interfaces/"+uuidMgmt, 404)
+
+	enc[1].Interfaces[0].UUID = ""
+	hz.setEnclaves(t, enc...)
+	check("interface sans UUID", "/interfaces/"+uuidVtnet1, 503)
+	check("interface sans UUID", "/enclaves/"+uuidNone, 404)
+
+	enc = full()
+	enc[1].Status, enc[1].Error, enc[1].Interfaces = enclavestate.Failed, "création interrompue", nil
+	hz.setEnclaves(t, enc...)
+	check("Enclave en échec", "/interfaces/"+uuidVtnet1, 503)
+	check("Enclave en échec", "/interfaces/vtnet1", 404)
+
+	hz.setEnclaves(t, full()[:2]...)
+	check("Enclave manquante", "/enclaves/"+uuidNone, 503)
+	hz.srv.EnclavesFile = ""
+	check("sans fichier", "/enclaves/"+uuidMgmt, 503)
+}
+
+// Fichier d'un autre démarrage : rien n'en est rendu, comme sans fichier ; il est lu
+// si l'un des deux côtés ne connaît pas son démarrage.
+func TestStaleEnclaves(t *testing.T) {
+	hz := newHarness(t)
+	hz.setEnclaves(t, defaultEnclaves()...)
+	tok := hz.token(t)
+	now, before := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	for _, c := range []struct {
+		file, kernel string
+		stale        bool
+	}{{"", now, false}, {before, "", false}, {now, now, false}, {before, now, true}} {
+		f, err := enclavestate.Load(hz.srv.EnclavesFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.BootID, hz.srv.BootID = c.file, c.kernel
+		if err := enclavestate.Write(hz.srv.EnclavesFile, f); err != nil {
+			t.Fatal(err)
+		}
+		if !c.stale {
+			for _, p := range enclaveRoutes {
+				if w := hz.do("GET", p, "", tok); w.Code != 200 || strings.Contains(w.Body.String(), "unknown") {
+					t.Errorf("%+v, %s : %d %s", c, p, w.Code, w.Body)
+				}
+			}
+			continue
+		}
+		w := hz.do("GET", "/api/v0/enclaves/mgmt", "", tok)
+		if w.Code != 200 || strings.TrimSpace(w.Body.String()) != `{"id":1,"name":"mgmt","status":{"state":"unknown"}}` {
+			t.Errorf("%d %s", w.Code, w.Body)
+		}
+		for _, p := range append(enclaveRoutes[2:], "/api/v0/enclaves/"+uuidMgmt) {
+			problemOf(t, hz.do("GET", p, "", tok), 503, apiv0.CodeEnclavesUnavailable)
+		}
+		if w := hz.do("GET", "/api/v0/interfaces", "", tok); !strings.Contains(w.Body.String(), "autre démarrage") {
+			t.Errorf("%s", w.Body)
 		}
 	}
 }

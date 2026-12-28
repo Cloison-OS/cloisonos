@@ -130,7 +130,7 @@ var catalog = []struct {
 	{CodeUnsupportedMediaType, http.StatusUnsupportedMediaType, "Corps d'un autre type que application/json (seul paramètre toléré : charset=utf-8)."},
 	{CodeTooManyAttempts, http.StatusTooManyRequests, "Trop d'échecs de connexion, par origine ou par compte (Retry-After)."},
 	{CodeAuthUnavailable, http.StatusServiceUnavailable, "Vérification des identifiants indisponible (cloison-authd)."},
-	{CodeEnclavesUnavailable, http.StatusServiceUnavailable, "État des Enclaves absent (image sans Enclaves, ou création pas encore passée), illisible ou invalide : l'API ne peut pas répondre."},
+	{CodeEnclavesUnavailable, http.StatusServiceUnavailable, "État des Enclaves absent (image sans Enclaves, ou création pas encore passée depuis le démarrage), illisible, invalide ou sans l'UUID demandé : l'API ne peut pas répondre."},
 	{CodeNotInitialized, http.StatusServiceUnavailable, "Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After)."},
 }
 
@@ -163,7 +163,7 @@ const (
 	CodeUnsupportedMediaType = "unsupported_media_type" // 415 : application/json attendu
 	CodeTooManyAttempts      = "too_many_attempts"      // 429, avec Retry-After
 	CodeAuthUnavailable      = "auth_unavailable"       // 503 : cloison-authd indisponible
-	CodeEnclavesUnavailable  = "enclaves_unavailable"   // 503 : état des Enclaves absent ou invalide
+	CodeEnclavesUnavailable  = "enclaves_unavailable"   // 503 : état des Enclaves absent, périmé ou invalide
 	CodeNotInitialized       = "not_initialized"        // 503, avec Retry-After : appliance non initialisée (B29)
 )
 

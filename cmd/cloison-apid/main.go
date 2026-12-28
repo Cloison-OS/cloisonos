@@ -31,6 +31,7 @@ import (
 	"github.com/Cloison-OS/cloisonos/internal/api"
 	"github.com/Cloison-OS/cloisonos/internal/audit"
 	"github.com/Cloison-OS/cloisonos/internal/authd"
+	"github.com/Cloison-OS/cloisonos/internal/enclavectl"
 	"github.com/Cloison-OS/cloisonos/internal/enclavestate"
 	"github.com/Cloison-OS/cloisonos/internal/flavor"
 	"github.com/Cloison-OS/cloisonos/internal/initstate"
@@ -177,8 +178,9 @@ func main() {
 		log.Printf("appliance non initialisée (marqueur %s : %s) : API fermée jusqu'à la création du compte initial sur la console", *initMarker, reason)
 	}
 
+	boot := enclavectl.KernelBootID() // un état des Enclaves relevé avant ce démarrage est périmé
 	state := &status.Source{OSRelease: *osRelease, Flavor: string(fl), DNSServer: *dnsServer, DNSProbe: *dnsProbe, NTPSocket: *ntpSocket,
-		MachineIDFile: *machineID, VMUUID: uuid, EnclavesFile: *enclFile,
+		MachineIDFile: *machineID, VMUUID: uuid, EnclavesFile: *enclFile, BootID: boot,
 		Changed: func(from string, now status.Status) {
 			kv := []string{"from", from, "to", now.Status, "dns", now.Components.DNS, "ntp", now.Components.NTP}
 			if now.Components.Enclaves != "" {
@@ -198,6 +200,7 @@ func main() {
 		PerUser:      ratelimit.New(10, 5*time.Minute),
 		Status:       state,
 		EnclavesFile: *enclFile,
+		BootID:       boot,
 		Audit:        aud,
 		Floor:        *floor,
 		Ready:        gate.Open,

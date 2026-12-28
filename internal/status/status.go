@@ -86,6 +86,7 @@ type Source struct {
 	VMUUID        string // UUID SMBIOS, déjà validé (ParseVMUUID) ; vide : non rendu
 
 	EnclavesFile string // fichier d'état des Enclaves (enclavestate.Path) ; vide : non mesuré
+	BootID       string // démarrage courant (kern.boot_id) ; un état relevé pendant un autre est périmé ; vide : non comparé
 
 	// Changed est appelée quand l'état global, celui d'un composant ou la cause
 	// d'un défaut des Enclaves change (journal d'audit) ; from est vide au premier relevé.
@@ -159,7 +160,7 @@ func (s *Source) Refresh(ctx context.Context) {
 		DNS: s.dns.next(dnsHealth(st.DNS.State), now),
 		NTP: s.ntp.next(ntpHealth(st.TimeSync, stopped(ctx, s.NTPSocket)), now),
 	}
-	cond, cause := enclaves.Probe(s.EnclavesFile)
+	cond, cause := enclaves.Probe(s.EnclavesFile, s.BootID)
 	if v, measured := enclavesHealth(cond, s.encSeen); measured {
 		if cond == enclaves.Unmeasured {
 			cause = "missing"

@@ -102,6 +102,9 @@ type Server struct {
 	// EnclavesFile : fichier d'état des Enclaves (enclavestate.Path), source de
 	// /enclaves et /interfaces ; vide : traité comme un fichier absent.
 	EnclavesFile string
+	// BootID : démarrage courant (kern.boot_id, comme enclavestate.File.BootID) ; un
+	// état relevé pendant un autre est tenu pour absent. Vide : non comparé.
+	BootID string
 	// Floor : durée minimale d'une réponse à POST /api/v0/session, succès ou échec.
 	Floor time.Duration
 	// Web : fichiers statiques de l'interface web (cloisonos#22, paquet webui) ;

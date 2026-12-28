@@ -55,7 +55,7 @@ func ntpHealth(sync string, stopped bool) verdict {
 }
 
 // enclavesHealth : une Enclave en échec est un défaut du nœud. Un fichier d'état
-// illisible, ou disparu après avoir été lu (seen), ne prouve rien de tel : degraded au
+// illisible, d'un autre démarrage, ou disparu après avoir été lu (seen), ne prouve rien de tel : degraded au
 // pire. measured est faux sans fichier : image sans Enclaves, composant non déclaré.
 func enclavesHealth(c enclaves.Condition, seen bool) (v verdict, measured bool) {
 	switch c {

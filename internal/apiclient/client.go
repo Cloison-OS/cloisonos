@@ -189,6 +189,7 @@ type Status struct {
 // Enclave est un élément de GET /api/v0/enclaves.
 type Enclave struct {
 	ID     uint32 `json:"id"`
+	UUID   string `json:"uuid"` // vide : inconnu de l'API
 	Name   string `json:"name"`
 	Status struct {
 		State      string    `json:"state"` // up, failed, unknown
@@ -200,16 +201,24 @@ type Enclave struct {
 
 // Interface est un élément de GET /api/v0/interfaces.
 type Interface struct {
+	UUID    string `json:"uuid"` // vide : inconnu de l'API
 	Name    string `json:"name"`
 	Enclave struct {
 		ID   uint32 `json:"id"`
 		Name string `json:"name"`
 	} `json:"enclave"`
 	Status struct {
-		Up         bool      `json:"up"`
-		Link       bool      `json:"link"`
-		MAC        string    `json:"mac"`
-		Addresses  []string  `json:"addresses"`
+		Up        bool      `json:"up"`
+		Link      bool      `json:"link"`
+		MAC       string    `json:"mac"`
+		Addresses []string  `json:"addresses"`
+		Selector  *struct { // un seul champ ; nil : lien, ou inconnu de l'API
+			ByOrder   *int   `json:"by_order"`
+			ByName    string `json:"by_name"`
+			ByMAC     string `json:"by_mac"`
+			ByAddress string `json:"by_address"`
+		} `json:"selector"`
+		Source     string    `json:"source"` // default, declared, console…
 		ObservedAt time.Time `json:"observed_at"`
 	} `json:"status"`
 }

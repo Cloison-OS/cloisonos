@@ -63,7 +63,7 @@ go generate ./apispec
   |---|---|---|---|
   | `dns` | réponse validée par DNSSEC | réponse non validée, `SERVFAIL`, résolution sans réponse ; résolveur local muet depuis moins de 2 min | résolveur local muet depuis 2 min |
   | `ntp` | horloge synchronisée (noyau) | non synchronisée ou état inconnu ; démon de temps arrêté depuis moins de 2 min | démon de temps arrêté depuis 2 min |
-  | `enclaves` | toutes en place | Enclave en échec depuis moins de 2 min ; fichier d'état invalide, incomplet ou disparu | au moins une Enclave en échec depuis 2 min |
+  | `enclaves` | toutes en place | Enclave en échec depuis moins de 2 min ; fichier d'état périmé, invalide, incomplet ou disparu | au moins une Enclave en échec depuis 2 min |
 
   État global : `unhealthy` si l'un l'est, `healthy` si tous le sont, `degraded` sinon. Chaque changement est journalisé (`status.changed`).
 - **Mesures** : le nom sondé (`-dns-probe`), puis, s'il reste sans réponse, `localhost` sans récursion, qu'unbound sert lui-même : seul ce second silence met le résolveur local en cause. Démon de temps : connexion au socket d'observation de ntpd-rs (`-ntp-socket`, défaut `/var/run/ntpd-rs/observe`, ouvert à tous en lecture) ; socket absent ou connexion refusée, il est arrêté ; tout autre échec ne prouve rien et ne compte pas.
@@ -79,10 +79,11 @@ go generate ./apispec
 
 **Enclaves et interfaces** (ADR-0025, A46, #38, paquet `internal/enclaves`) : lecture seule, avec une session ; toute autre méthode reçoit `405`. Source : le fichier d'état qu'écrit l'outil de création (`-enclaves`, défaut `/var/run/cloison/enclaves/state.json`, paquet `internal/enclavestate`), relu à chaque requête et contrôlé en entier, une partie de son contenu venant des jails.
 
-- **Fichier absent** (image sans Enclaves, ou création pas encore passée) : `system`, `mgmt` et `edge` sont rendues à l'état `unknown` ; les interfaces ne sont pas connues, `503 enclaves_unavailable` plutôt qu'une liste vide. **Fichier illisible ou invalide** : `503 enclaves_unavailable` sur les quatre routes, cause au journal (`status.changed`, `enclaves_cause`).
-- **Ancienneté** : `observed_at` donne la date du constat ; l'API ne sait pas dire si elle est antérieure au démarrage en cours.
+- **Aucun constat pour ce démarrage** (image sans Enclaves, création pas encore passée, ou fichier relevé pendant un autre démarrage) : `system`, `mgmt` et `edge` sont rendues à l'état `unknown` ; les interfaces ne sont pas connues, `503 enclaves_unavailable` plutôt qu'une liste vide. **Fichier illisible ou invalide** : `503 enclaves_unavailable` sur les quatre routes, cause au journal (`status.changed`, `enclaves_cause`).
+- **Fichier périmé** : son `boot_id` diffère du `kern.boot_id` du noyau, lu au lancement de l'API. Rien n'en est rendu, pas même un échec. Un `boot_id` absent, d'un côté ou de l'autre, ne permet pas de comparer : le fichier est lu. L'outil relève l'état chaque minute ; `observed_at` donne la date du dernier relevé.
+- **UUID, sélecteur (`selector`, un seul champ : `by_order`, `by_name`, `by_mac` ou `by_address`) et origine (`source`)** : rendus si le fichier les donne, absents sinon ; ni sélecteur ni origine pour le lien entre Enclaves. Une Enclave se désigne par nom, UUID ou identifiant ; une interface, par nom ou UUID. UUID sans correspondance : `404` si l'API connaît ceux de tous les objets, `503 enclaves_unavailable` sinon (UUID manquant, Enclave sans constat, ou, pour une interface, Enclave en échec) : un client qui a l'UUID pour clé ne croit pas à une suppression.
 - **Pagination** (A32.19) : `?limit=` (100 par défaut, 1 000 au plus), `?cursor=` (`next_cursor` de la page précédente). Ni filtre ni tri pour l'instant ; tout autre paramètre : `400 invalid_parameter`.
-- **Pas encore rendus** : UUID, sélecteur appliqué (absents du fichier d'état) et classes d'adresses (politique de l'ADR-0037, J3).
+- **Pas encore rendues** : les classes d'adresses (politique de l'ADR-0037, J3).
 
 **Désignation** (A32.1 à A32.4, paquet `internal/naming`) : un objet se désigne dans son parent par son **nom**, son **UUID** (forme longue de 36 caractères ou courte de 32, majuscules admises en entrée) ou son **identifiant numérique** (décimal sans zéro de tête, 0 à 65 535 pour les Enclaves et les tunnels, qui portent une ancre pf). `/api/v0/enclaves/edge/tunnels/paris/automatic`, `/api/v0/enclaves/2/tunnels/117/automatic` et `/api/v0/enclaves/<uuid court>/tunnels/<uuid>/automatic` peuvent désigner la même ressource ; les réponses rendent toujours l'UUID en forme longue, en minuscules, et l'audit porte identifiant et UUID. Un nom compte 1 à 31 caractères (minuscules, chiffres, `-`, `_`), commence par une lettre et n'est jamais un mot réservé (`automatic`, `status`, et les noms des collections : `enclaves`, `interfaces`, `tunnels`, `clients`, `perimeters`, `bindings`, `service-accounts`, `certificates`) : les trois formes ne se recouvrent jamais. Désignation illisible : `400 invalid_reference` ; mot réservé : `400 reserved_name` ; objet inconnu : `404`.
 
@@ -96,7 +97,7 @@ go generate ./apispec
 | 404, 405 | `not_found`, `method_not_allowed` |
 | 413, 415 | `payload_too_large` (avec `max_bytes`, la limite dépassée), `unsupported_media_type` (`application/json` exigé) |
 | 429 | `too_many_attempts` |
-| 503 | `not_initialized` (appliance non initialisée), `auth_unavailable` (`cloison-authd` indisponible), `enclaves_unavailable` (état des Enclaves absent ou invalide) |
+| 503 | `not_initialized` (appliance non initialisée), `auth_unavailable` (`cloison-authd` indisponible), `enclaves_unavailable` (état des Enclaves absent, périmé, invalide, ou sans l'UUID demandé) |
 
 **Tailles des corps** (A32.20) : 4 Kio pour la session, 64 Kio pour un objet, 2 Mio pour une opération groupée ; au-delà, `413 payload_too_large`. Avant le routage et l'authentification, sur tout chemin (API et interface web) : **64 Kio au plus sans en-tête de groupe** ; seuls `CloisonOS-API-Force-Create: true` ou `CloisonOS-API-Force-Delete: true` (A32.13) ouvrent la limite, jusqu'au **plafond absolu compilé de 2 Mio**. Refus sur la seule longueur annoncée, sinon lecture coupée à la limite (`Content-Length` absent ou faux compris) ; ce contrôle passe avant le `503 not_initialized`. Un en-tête de groupe sur une route qui n'en admet pas n'ouvre rien : la limite de la route s'applique.
 

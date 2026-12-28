@@ -27,7 +27,12 @@ import (
 //     Enclaves par défaut existent toujours, dans un état unknown ; les interfaces ne
 //     sont pas connues, et une liste vide ou un 404 affirmerait qu'il n'y en a pas :
 //     503 enclaves_unavailable.
+//   - Fichier d'un autre démarrage (boot_id) : il ne dit rien de celui-ci, donc comme
+//     un fichier absent.
 //   - Fichier illisible ou invalide : 503 enclaves_unavailable partout.
+//   - UUID demandé qui ne correspond à aucun objet, alors que l'API ne connaît pas
+//     celui de tous : 503 plutôt qu'un 404, qu'un client qui a l'UUID pour clé
+//     (Terraform) lirait comme une suppression.
 
 // Pagination (A32.19).
 const (
@@ -150,22 +155,41 @@ func ref(w http.ResponseWriter, param, value string, maxID uint32) (out naming.R
 	return out, false
 }
 
-// enclaveState lit l'état des Enclaves. absent est vrai si le fichier n'existe pas.
-// Fichier illisible ou invalide : 503 écrit, ok est faux ; la cause va au journal
-// par la route d'état (status.changed), pas au client.
-func (s *Server) enclaveState(w http.ResponseWriter) (st *enclaves.State, absent, ok bool) {
+// enclaveState lit l'état des Enclaves. Sans constat pour ce démarrage (fichier absent
+// ou périmé), missing dit pourquoi les interfaces ne sont pas connues. Fichier illisible
+// ou invalide : 503 écrit, ok est faux ; la cause va au journal par la route d'état
+// (status.changed), pas au client.
+func (s *Server) enclaveState(w http.ResponseWriter) (st *enclaves.State, missing string, ok bool) {
 	if s.EnclavesFile == "" {
-		return enclaves.Absent(), true, true
+		return enclaves.Absent(), noState, true
 	}
-	st, err := enclaves.Read(s.EnclavesFile)
+	st, err := enclaves.Read(s.EnclavesFile, s.BootID)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		return enclaves.Absent(), true, true
+		return enclaves.Absent(), noState, true
+	case errors.Is(err, enclaves.ErrStale):
+		return enclaves.Absent(), staleState, true
 	case err != nil:
 		writeProblem(w, apiv0.CodeEnclavesUnavailable, "État des Enclaves illisible ou invalide.")
-		return nil, false, false
+		return nil, "", false
 	}
-	return st, false, true
+	return st, "", true
+}
+
+// Interfaces non connues.
+const (
+	noState    = "Interfaces inconnues : aucun état des Enclaves sur cette appliance."
+	staleState = "Interfaces inconnues : l'état des Enclaves date d'un autre démarrage."
+)
+
+// notFound répond qu'aucun objet ne correspond à want ; partial : l'API ne connaît pas
+// l'UUID de tous les objets, et ne peut donc pas affirmer que celui-ci n'existe pas.
+func notFound(w http.ResponseWriter, want naming.Ref, partial bool, detail string) {
+	if want.Kind == naming.ByUUID && partial {
+		writeProblem(w, apiv0.CodeEnclavesUnavailable, "UUID introuvable, mais l'état des Enclaves ne les donne pas tous.")
+		return
+	}
+	writeProblem(w, apiv0.CodeNotFound, detail)
 }
 
 func (s *Server) listEnclaves(w http.ResponseWriter, r *http.Request, a authed) {
@@ -195,30 +219,28 @@ func (s *Server) getEnclave(w http.ResponseWriter, r *http.Request, a authed) {
 	if !ok {
 		return
 	}
-	// Le fichier d'état ne porte pas encore d'UUID d'Enclave : aucun ne correspond.
+	partial := false
 	for _, e := range st.Enclaves {
-		if want.Matches(e.ID, "", e.Name) {
+		if want.Matches(e.ID, e.UUID, e.Name) {
 			writeJSON(w, http.StatusOK, e)
 			return
 		}
+		partial = partial || e.UUID == ""
 	}
-	writeProblem(w, apiv0.CodeNotFound, "Enclave inconnue.")
+	notFound(w, want, partial, "Enclave inconnue.")
 }
-
-// noInterfaces : aucun fichier d'état, donc aucune interface connue.
-const noInterfaces = "Interfaces inconnues : aucun état des Enclaves sur cette appliance."
 
 func (s *Server) listInterfaces(w http.ResponseWriter, r *http.Request, a authed) {
 	limit, after, ok := page(w, r, "i")
 	if !ok {
 		return
 	}
-	st, absent, ok := s.enclaveState(w)
+	st, missing, ok := s.enclaveState(w)
 	if !ok {
 		return
 	}
-	if absent {
-		writeProblem(w, apiv0.CodeEnclavesUnavailable, noInterfaces)
+	if missing != "" {
+		writeProblem(w, apiv0.CodeEnclavesUnavailable, missing)
 		return
 	}
 	var resp interfaceList
@@ -235,21 +257,23 @@ func (s *Server) getInterface(w http.ResponseWriter, r *http.Request, a authed) 
 	if !ok {
 		return
 	}
-	st, absent, ok := s.enclaveState(w)
+	st, missing, ok := s.enclaveState(w)
 	if !ok {
 		return
 	}
-	if absent {
-		writeProblem(w, apiv0.CodeEnclavesUnavailable, noInterfaces)
+	if missing != "" {
+		writeProblem(w, apiv0.CodeEnclavesUnavailable, missing)
 		return
 	}
-	// Le fichier d'état ne porte encore ni UUID ni identifiant numérique
-	// d'interface : ces formes sont lues, et ne désignent aucune interface.
+	// Une interface n'a pas d'identifiant numérique : cette forme n'en désigne aucune.
+	// Les interfaces d'une Enclave en échec ou sans constat ne sont pas toutes relevées.
+	partial := slices.ContainsFunc(st.Enclaves, func(e enclaves.Enclave) bool { return e.Status.State != enclaves.Up })
 	for _, i := range st.Interfaces {
-		if want.Kind == naming.ByName && want.Name == i.Name {
+		if want.Kind != naming.ByID && want.Matches(0, i.UUID, i.Name) {
 			writeJSON(w, http.StatusOK, i)
 			return
 		}
+		partial = partial || i.UUID == ""
 	}
-	writeProblem(w, apiv0.CodeNotFound, "Interface inconnue.")
+	notFound(w, want, partial, "Interface inconnue.")
 }

@@ -11,6 +11,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/Cloison-OS/cloisonos/internal/apiclient"
 	"github.com/Cloison-OS/cloisonos/internal/naming"
 )
 
@@ -23,9 +24,9 @@ const objectUsage = `Usage : cloison [options] %[1]s list
 // parseObject lit les arguments de « enclave » et « interface » : list, ou show et la
 // désignation, contrôlée ici avant toute connexion. -json est admis après la commande.
 func (a *app) parseObject(cmd string, args []string) error {
-	what, maxID := "Enclaves de l'appliance ; une Enclave se désigne par son nom ou son identifiant", naming.MaxAnchorID
+	what, maxID := "Enclaves de l'appliance ; une Enclave se désigne par son nom, son UUID ou son identifiant", naming.MaxAnchorID
 	if cmd == "interface" {
-		what, maxID = "Interfaces réseau de l'appliance ; une interface se désigne par son nom", naming.MaxID
+		what, maxID = "Interfaces réseau de l'appliance ; une interface se désigne par son nom ou son UUID", naming.MaxID
 	}
 	fs := flag.NewFlagSet("cloison "+cmd, flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
@@ -77,7 +78,7 @@ func (a *app) enclave(ctx context.Context, token string) error {
 	if a.json {
 		return a.raw(raw)
 	}
-	fmt.Fprintf(a.Stdout, "Enclave     : %s\nIdentifiant : %d\nÉtat        : %s\n", clean(e.Name), e.ID, label(enclaveState, e.Status.State))
+	fmt.Fprintf(a.Stdout, "Enclave     : %s\nIdentifiant : %d\nUUID        : %s\nÉtat        : %s\n", clean(e.Name), e.ID, orDash(e.UUID), label(enclaveState, e.Status.State))
 	if e.Status.Error != "" {
 		fmt.Fprintf(a.Stdout, "Cause       : %s\n", clean(e.Status.Error))
 	}
@@ -109,10 +110,39 @@ func (a *app) iface(ctx context.Context, token string) error {
 	if a.json {
 		return a.raw(raw)
 	}
-	_, err = fmt.Fprintf(a.Stdout, "Interface : %s\nEnclave   : %s (%d)\nÉtat      : %s\nType      : %s\nMAC       : %s\nAdresses  : %s\nConstat   : %s\n",
-		clean(i.Name), clean(i.Enclave.Name), i.Enclave.ID, ifState(i.Status.Up),
-		ifType(i.Status.Link), orDash(i.Status.MAC), names(i.Status.Addresses), date(i.Status.ObservedAt))
+	_, err = fmt.Fprintf(a.Stdout, "Interface : %s\nUUID      : %s\nEnclave   : %s (%d)\nÉtat      : %s\nType      : %s\n"+
+		"Sélecteur : %s\nOrigine   : %s\nMAC       : %s\nAdresses  : %s\nConstat   : %s\n",
+		clean(i.Name), orDash(i.UUID), clean(i.Enclave.Name), i.Enclave.ID, ifState(i.Status.Up),
+		ifType(i.Status.Link), selector(i), origin(i.Status.Source), orDash(i.Status.MAC), names(i.Status.Addresses), date(i.Status.ObservedAt))
 	return err
+}
+
+// selector rend le sélecteur appliqué comme il s'écrit dans le namespace cloison:.
+func selector(i apiclient.Interface) string {
+	s := i.Status.Selector
+	switch {
+	case s == nil:
+		return "-"
+	case s.ByOrder != nil:
+		return fmt.Sprintf("byOrder: %d", *s.ByOrder)
+	case s.ByName != "":
+		return "byName: " + clean(s.ByName)
+	case s.ByMAC != "":
+		return "byMAC: " + clean(s.ByMAC)
+	case s.ByAddress != "":
+		return "byAddress: " + clean(s.ByAddress)
+	}
+	return "-"
+}
+
+func origin(s string) string {
+	switch s {
+	case "default":
+		return "attribution par défaut"
+	case "declared":
+		return "déclarée"
+	}
+	return orDash(s)
 }
 
 func ifState(up bool) string {

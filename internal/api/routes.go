@@ -185,25 +185,26 @@ var routes = []route{
 	{method: "GET", path: apiv0.PathEnclaves, id: "listEnclaves", tag: tagEnclaves,
 		summary: "Enclaves",
 		description: "Enclaves, triées par identifiant : system (0), mgmt (1) et edge (2) y sont toujours (ADR-0025). Lecture " +
-			"seule. Sans fichier d'état (image sans Enclaves, ou création pas encore passée), leur état est unknown.",
+			"seule. Sans constat depuis le démarrage (image sans Enclaves, ou création pas encore passée), leur état est unknown.",
 		session: (*Server).listEnclaves, status: http.StatusOK, response: enclaveList{}, okDesc: "Enclaves.",
 		query: []string{paramLimit, paramCursor}, errors: []string{apiv0.CodeInvalidParameter, apiv0.CodeEnclavesUnavailable}},
 	{method: "GET", path: apiv0.PathEnclave, id: "getEnclave", tag: tagEnclaves,
 		summary: "Une Enclave",
-		description: "Enclave désignée par son nom ou son identifiant numérique. Aucune Enclave n'a encore d'UUID connu de l'API : " +
-			"un UUID bien formé reçoit 404.",
+		description: "Enclave désignée par son nom, son UUID (forme longue ou courte) ou son identifiant numérique. UUID sans " +
+			"correspondance : 404 si l'API connaît celui de toutes les Enclaves, 503 enclaves_unavailable sinon.",
 		session: (*Server).getEnclave, status: http.StatusOK, response: enclaves.Enclave{}, okDesc: "Enclave.",
 		errors: []string{apiv0.CodeInvalidParameter, apiv0.CodeEnclavesUnavailable}},
 	{method: "GET", path: apiv0.PathInterfaces, id: "listInterfaces", tag: tagEnclaves,
 		summary: "Interfaces",
-		description: "Interfaces de toutes les Enclaves, liens entre Enclaves compris, triées par nom. Lecture seule. Sans fichier " +
-			"d'état, les interfaces ne sont pas connues : 503 enclaves_unavailable, jamais une liste vide.",
+		description: "Interfaces de toutes les Enclaves, liens entre Enclaves compris, triées par nom. Lecture seule. Sans constat " +
+			"depuis le démarrage, les interfaces ne sont pas connues : 503 enclaves_unavailable, jamais une liste vide.",
 		session: (*Server).listInterfaces, status: http.StatusOK, response: interfaceList{}, okDesc: "Interfaces.",
 		query: []string{paramLimit, paramCursor}, errors: []string{apiv0.CodeInvalidParameter, apiv0.CodeEnclavesUnavailable}},
 	{method: "GET", path: apiv0.PathInterface, id: "getInterface", tag: tagEnclaves,
 		summary: "Une interface",
-		description: "Interface désignée par son nom. Aucune interface n'a encore d'UUID ni d'identifiant numérique connu de " +
-			"l'API : ces formes, bien écrites, reçoivent 404.",
+		description: "Interface désignée par son nom ou son UUID (forme longue ou courte). Une interface n'a pas d'identifiant " +
+			"numérique : cette forme, bien écrite, reçoit 404. UUID sans correspondance : 404 si toutes les Enclaves sont en place " +
+			"et l'UUID de toutes les interfaces connu, 503 enclaves_unavailable sinon.",
 		session: (*Server).getInterface, status: http.StatusOK, response: enclaves.Interface{}, okDesc: "Interface.",
 		errors: []string{apiv0.CodeInvalidParameter, apiv0.CodeEnclavesUnavailable}},
 	{method: "GET", path: apiv0.PathAutomatic, id: "listAutomatic", tag: tagAutomatic,

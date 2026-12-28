@@ -44,7 +44,7 @@
       "get": {
         "operationId": "listEnclaves",
         "summary": "Enclaves",
-        "description": "Enclaves, triées par identifiant : system (0), mgmt (1) et edge (2) y sont toujours (ADR-0025). Lecture seule. Sans fichier d'état (image sans Enclaves, ou création pas encore passée), leur état est unknown.",
+        "description": "Enclaves, triées par identifiant : system (0), mgmt (1) et edge (2) y sont toujours (ADR-0025). Lecture seule. Sans constat depuis le démarrage (image sans Enclaves, ou création pas encore passée), leur état est unknown.",
         "tags": [
           "enclaves"
         ],
@@ -128,7 +128,7 @@
             }
           },
           "503": {
-            "description": "enclaves_unavailable : État des Enclaves absent (image sans Enclaves, ou création pas encore passée), illisible ou invalide : l'API ne peut pas répondre. not_initialized : Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After).",
+            "description": "enclaves_unavailable : État des Enclaves absent (image sans Enclaves, ou création pas encore passée depuis le démarrage), illisible, invalide ou sans l'UUID demandé : l'API ne peut pas répondre. not_initialized : Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After).",
             "headers": {
               "Retry-After": {
                 "$ref": "#/components/headers/Retry-After",
@@ -271,7 +271,7 @@
       "get": {
         "operationId": "getEnclave",
         "summary": "Une Enclave",
-        "description": "Enclave désignée par son nom ou son identifiant numérique. Aucune Enclave n'a encore d'UUID connu de l'API : un UUID bien formé reçoit 404.",
+        "description": "Enclave désignée par son nom, son UUID (forme longue ou courte) ou son identifiant numérique. UUID sans correspondance : 404 si l'API connaît celui de toutes les Enclaves, 503 enclaves_unavailable sinon.",
         "tags": [
           "enclaves"
         ],
@@ -368,7 +368,7 @@
             }
           },
           "503": {
-            "description": "enclaves_unavailable : État des Enclaves absent (image sans Enclaves, ou création pas encore passée), illisible ou invalide : l'API ne peut pas répondre. not_initialized : Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After).",
+            "description": "enclaves_unavailable : État des Enclaves absent (image sans Enclaves, ou création pas encore passée depuis le démarrage), illisible, invalide ou sans l'UUID demandé : l'API ne peut pas répondre. not_initialized : Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After).",
             "headers": {
               "Retry-After": {
                 "$ref": "#/components/headers/Retry-After",
@@ -662,7 +662,7 @@
       "get": {
         "operationId": "listInterfaces",
         "summary": "Interfaces",
-        "description": "Interfaces de toutes les Enclaves, liens entre Enclaves compris, triées par nom. Lecture seule. Sans fichier d'état, les interfaces ne sont pas connues : 503 enclaves_unavailable, jamais une liste vide.",
+        "description": "Interfaces de toutes les Enclaves, liens entre Enclaves compris, triées par nom. Lecture seule. Sans constat depuis le démarrage, les interfaces ne sont pas connues : 503 enclaves_unavailable, jamais une liste vide.",
         "tags": [
           "enclaves"
         ],
@@ -746,7 +746,7 @@
             }
           },
           "503": {
-            "description": "enclaves_unavailable : État des Enclaves absent (image sans Enclaves, ou création pas encore passée), illisible ou invalide : l'API ne peut pas répondre. not_initialized : Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After).",
+            "description": "enclaves_unavailable : État des Enclaves absent (image sans Enclaves, ou création pas encore passée depuis le démarrage), illisible, invalide ou sans l'UUID demandé : l'API ne peut pas répondre. not_initialized : Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After).",
             "headers": {
               "Retry-After": {
                 "$ref": "#/components/headers/Retry-After",
@@ -783,7 +783,7 @@
       "get": {
         "operationId": "getInterface",
         "summary": "Une interface",
-        "description": "Interface désignée par son nom. Aucune interface n'a encore d'UUID ni d'identifiant numérique connu de l'API : ces formes, bien écrites, reçoivent 404.",
+        "description": "Interface désignée par son nom ou son UUID (forme longue ou courte). Une interface n'a pas d'identifiant numérique : cette forme, bien écrite, reçoit 404. UUID sans correspondance : 404 si toutes les Enclaves sont en place et l'UUID de toutes les interfaces connu, 503 enclaves_unavailable sinon.",
         "tags": [
           "enclaves"
         ],
@@ -880,7 +880,7 @@
             }
           },
           "503": {
-            "description": "enclaves_unavailable : État des Enclaves absent (image sans Enclaves, ou création pas encore passée), illisible ou invalide : l'API ne peut pas répondre. not_initialized : Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After).",
+            "description": "enclaves_unavailable : État des Enclaves absent (image sans Enclaves, ou création pas encore passée depuis le démarrage), illisible, invalide ou sans l'UUID demandé : l'API ne peut pas répondre. not_initialized : Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After).",
             "headers": {
               "Retry-After": {
                 "$ref": "#/components/headers/Retry-After",
@@ -1725,6 +1725,11 @@
           "status": {
             "$ref": "#/components/schemas/EnclaveStatus",
             "description": "État constaté."
+          },
+          "uuid": {
+            "type": "string",
+            "description": "UUID v7 de l'Enclave, stable d'un démarrage à l'autre, forme longue minuscule ; absent si l'API ne le connaît pas.",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
           }
         },
         "required": [
@@ -1807,12 +1812,12 @@
           },
           "observed_at": {
             "type": "string",
-            "description": "Date du constat, UTC : celle du dernier passage de l'outil de création, en général le démarrage. Absent si l'état est unknown.",
+            "description": "Date du constat, UTC : celle du dernier relevé de l'outil de création, qui passe chaque minute. Absent si l'état est unknown.",
             "format": "date-time"
           },
           "state": {
             "type": "string",
-            "description": "up : créée, interfaces en place, pf actif ; failed : création incomplète (error) ; unknown : aucun constat (image sans Enclaves, ou création pas encore passée).",
+            "description": "up : créée, interfaces en place, pf actif ; failed : création incomplète (error) ; unknown : aucun constat (image sans Enclaves, ou création pas encore passée depuis le démarrage).",
             "enum": [
               "up",
               "failed",
@@ -1865,6 +1870,11 @@
           "status": {
             "$ref": "#/components/schemas/InterfaceStatus",
             "description": "État constaté."
+          },
+          "uuid": {
+            "type": "string",
+            "description": "UUID v7 de l'interface ; il suit le nom de l'interface, stable d'un démarrage à l'autre, forme longue minuscule ; absent si l'API ne le connaît pas.",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
           }
         },
         "required": [
@@ -1922,6 +1932,33 @@
         ],
         "additionalProperties": false
       },
+      "InterfaceSelector": {
+        "type": "object",
+        "description": "Sélecteur d'interface (ADR-0025 § 3) : exactement un champ. by_order, by_name, by_mac et by_address sont byOrder, byName, byMAC et byAddress du namespace cloison:.",
+        "properties": {
+          "by_address": {
+            "type": "string",
+            "description": "Préfixe IPv4 ou IPv6, en notation CIDR, qui contient une adresse de l'interface."
+          },
+          "by_mac": {
+            "type": "string",
+            "description": "Adresse MAC.",
+            "pattern": "^[0-9a-f]{2}(:[0-9a-f]{2}){5}$"
+          },
+          "by_name": {
+            "type": "string",
+            "description": "Nom de l'interface.",
+            "maxLength": 15
+          },
+          "by_order": {
+            "type": "integer",
+            "description": "Rang, dans l'ordre du numéro d'unité.",
+            "minimum": 0,
+            "maximum": 255
+          }
+        },
+        "additionalProperties": false
+      },
       "InterfaceStatus": {
         "type": "object",
         "description": "État constaté d'une interface.",
@@ -1945,8 +1982,18 @@
           },
           "observed_at": {
             "type": "string",
-            "description": "Date du constat, UTC : celle du dernier passage de l'outil de création, en général le démarrage.",
+            "description": "Date du constat, UTC : celle du dernier relevé de l'outil de création, qui passe chaque minute.",
             "format": "date-time"
+          },
+          "selector": {
+            "$ref": "#/components/schemas/InterfaceSelector",
+            "description": "Sélecteur qui a rattaché l'interface à l'Enclave ; absent du lien, et si l'outil de création ne le donne pas."
+          },
+          "source": {
+            "type": "string",
+            "description": "Origine du rattachement : default (aucune déclaration), declared (namespace cloison:), ou nom de l'outil qui l'a fait (console) ; liste ouverte. Absente comme selector.",
+            "pattern": "^[a-z][a-z0-9_-]{0,30}$",
+            "maxLength": 31
           },
           "up": {
             "type": "boolean",
@@ -2141,7 +2188,7 @@
         ]
       },
       "Problem.enclaves_unavailable": {
-        "description": "État des Enclaves absent (image sans Enclaves, ou création pas encore passée), illisible ou invalide : l'API ne peut pas répondre.",
+        "description": "État des Enclaves absent (image sans Enclaves, ou création pas encore passée depuis le démarrage), illisible, invalide ou sans l'UUID demandé : l'API ne peut pas répondre.",
         "allOf": [
           {
             "$ref": "#/components/schemas/Problem"

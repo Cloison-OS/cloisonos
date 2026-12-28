@@ -22,6 +22,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/Cloison-OS/cloisonos/internal/cinit/ifsel"
 	"github.com/Cloison-OS/cloisonos/internal/enclavestate"
 	"github.com/Cloison-OS/cloisonos/internal/naming"
 )
@@ -42,9 +43,14 @@ var Defaults = []string{enclavestate.System, enclavestate.Mgmt, enclavestate.Edg
 // NUL final).
 const maxIfName = 15
 
-// Enclave est une Enclave telle que l'API la rend.
+// ErrStale : le fichier d'état a été relevé pendant un autre démarrage du noyau. Il ne
+// dit rien de celui-ci : les jails, leurs interfaces et leurs adresses ont disparu.
+var ErrStale = errors.New("état des Enclaves : relevé d'un autre démarrage")
+
+// Enclave est une Enclave telle que l'API la rend. UUID : vide si l'état ne le donne pas.
 type Enclave struct {
 	ID     uint32        `json:"id"`
+	UUID   string        `json:"uuid,omitempty"`
 	Name   string        `json:"name"`
 	Status EnclaveStatus `json:"status"`
 }
@@ -60,6 +66,7 @@ type EnclaveStatus struct {
 
 // Interface est une interface réseau telle que l'API la rend.
 type Interface struct {
+	UUID    string          `json:"uuid,omitempty"`
 	Name    string          `json:"name"`
 	Enclave EnclaveRef      `json:"enclave"`
 	Status  InterfaceStatus `json:"status"`
@@ -71,13 +78,24 @@ type EnclaveRef struct {
 	Name string `json:"name"`
 }
 
-// InterfaceStatus est l'état constaté d'une interface.
+// InterfaceStatus est l'état constaté d'une interface. Selector et Source : ce qui l'a
+// rattachée à l'Enclave ; absents du lien, et si l'état ne les donne pas.
 type InterfaceStatus struct {
 	Up         bool      `json:"up"`
 	Link       bool      `json:"link"`
 	MAC        string    `json:"mac,omitempty"`
 	Addresses  []string  `json:"addresses"`
+	Selector   *Selector `json:"selector,omitempty"`
+	Source     string    `json:"source,omitempty"`
 	ObservedAt time.Time `json:"observed_at"`
+}
+
+// Selector est le sélecteur appliqué : un seul champ, comme dans le namespace cloison:.
+type Selector struct {
+	ByOrder   *int   `json:"by_order,omitempty"` // 0 est un rang
+	ByName    string `json:"by_name,omitempty"`
+	ByMAC     string `json:"by_mac,omitempty"`
+	ByAddress string `json:"by_address,omitempty"`
 }
 
 // State est l'état lu : Enclaves triées par identifiant, interfaces par nom.
@@ -101,13 +119,19 @@ func unknown(id int) Enclave {
 }
 
 // Read lit et contrôle le fichier d'état. L'erreur satisfait os.ErrNotExist s'il est
-// absent ; toute autre erreur : fichier illisible ou invalide.
-func Read(path string) (*State, error) {
+// absent, ErrStale s'il vient d'un autre démarrage que boot (kern.boot_id) ; toute autre
+// erreur : fichier illisible ou invalide. Un fichier sans identifiant de démarrage, ou un
+// boot vide (noyau qui n'en donne pas), ne permet pas de comparer : il est lu tel quel.
+func Read(path, boot string) (*State, error) {
 	f, err := enclavestate.Load(path)
 	if err != nil {
 		return nil, err
 	}
-	return build(f)
+	st, err := build(f)
+	if err == nil && boot != "" && f.BootID != "" && f.BootID != boot {
+		return nil, ErrStale
+	}
+	return st, err
 }
 
 func build(f *enclavestate.File) (*State, error) {
@@ -128,7 +152,7 @@ func build(f *enclavestate.File) (*State, error) {
 			}
 			seen[id] = true
 		}
-		out := Enclave{ID: e.ID, Name: e.Name, Status: EnclaveStatus{State: e.Status, Error: printable(e.Error),
+		out := Enclave{ID: e.ID, UUID: e.UUID, Name: e.Name, Status: EnclaveStatus{State: e.Status, Error: printable(e.Error),
 			Interfaces: []string{}, ObservedAt: at}}
 		for _, i := range e.Interfaces {
 			n, err := iface(i)
@@ -153,7 +177,8 @@ func build(f *enclavestate.File) (*State, error) {
 }
 
 func iface(i enclavestate.Interface) (Interface, error) {
-	out := Interface{Name: i.Name, Status: InterfaceStatus{Up: i.Up, Link: i.Link, Addresses: []string{}}}
+	out := Interface{UUID: i.UUID, Name: i.Name, Status: InterfaceStatus{Up: i.Up, Link: i.Link, Addresses: []string{},
+		Selector: selector(i.Selector), Source: i.Source}}
 	if naming.CheckName(i.Name) != nil || len(i.Name) > maxIfName {
 		return out, fmt.Errorf("nom d'interface %q invalide", i.Name)
 	}
@@ -168,6 +193,17 @@ func iface(i enclavestate.Interface) (Interface, error) {
 		out.Status.Addresses = append(out.Status.Addresses, a.String())
 	}
 	return out, nil
+}
+
+// selector rend le sélecteur, déjà contrôlé par le contrat (enclavestate.File.Check).
+func selector(s *ifsel.Selector) *Selector {
+	if s == nil {
+		return nil
+	}
+	if s.Kind == ifsel.ByOrder {
+		return &Selector{ByOrder: &s.Order}
+	}
+	return &Selector{ByName: s.Name, ByMAC: s.MAC, ByAddress: s.Address}
 }
 
 // printable remplace par « ? » ce qui ne s'affiche pas : caractères de contrôle,
@@ -187,19 +223,22 @@ type Condition int
 const (
 	Unmeasured Condition = iota // aucun fichier : image sans Enclaves
 	Healthy                     // Enclaves par défaut toutes en place, aucune en échec
+	Stale                       // fichier d'un autre démarrage : aucun constat pour celui-ci
 	Doubtful                    // fichier illisible ou invalide, ou Enclave par défaut absente du fichier
 	Broken                      // au moins une Enclave en échec
 )
 
-// Probe lit path et le résume ; cause : ce qui ne va pas, vide sinon.
-func Probe(path string) (c Condition, cause string) {
+// Probe lit path et le résume (boot : comme Read) ; cause : ce qui ne va pas, vide sinon.
+func Probe(path, boot string) (c Condition, cause string) {
 	if path == "" {
 		return Unmeasured, ""
 	}
-	st, err := Read(path)
+	st, err := Read(path, boot)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		return Unmeasured, ""
+	case errors.Is(err, ErrStale):
+		return Stale, "stale"
 	case err != nil:
 		return Doubtful, printable(err.Error())
 	}

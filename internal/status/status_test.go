@@ -402,9 +402,12 @@ func TestEnclavesComponent(t *testing.T) {
 			t.Errorf("+%v : %s, enclaves %q ; attendu %s, %q", d, st.Status, st.Components.Enclaves, global, enclaves)
 		}
 	}
+	now, before := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	b.BootID = now
+	boot := ""
 	write := func(edge, cause string) {
 		t.Helper()
-		if err := enclavestate.Write(b.EnclavesFile, &enclavestate.File{Version: enclavestate.Version, UpdatedAt: b.now,
+		if err := enclavestate.Write(b.EnclavesFile, &enclavestate.File{Version: enclavestate.Version, UpdatedAt: b.now, BootID: boot,
 			Enclaves: []enclavestate.Enclave{{ID: 0, Name: "system", Status: "up"}, {ID: 1, Name: "mgmt", Status: "up"},
 				{ID: 2, Name: "edge", Status: edge, Error: cause}}}); err != nil {
 			t.Fatal(err)
@@ -436,8 +439,17 @@ func TestEnclavesComponent(t *testing.T) {
 	check(year, Degraded, Degraded)
 	write("up", "")
 	check(Period, Healthy, Healthy)
+	// Fichier d'un autre démarrage : degraded au pire, même s'il porte un échec ; puis
+	// l'outil passe.
+	boot = before
+	write("failed", "interface introuvable")
+	check(Period, Degraded, Degraded)
+	check(year, Degraded, Degraded)
+	boot = now
+	write("up", "")
+	check(Period, Healthy, Healthy)
 	got := strings.Join(causes, " | ")
-	for _, want := range []string{"degraded/failed: edge | unhealthy/failed: edge | degraded/état des Enclaves", "| degraded/missing | healthy/"} {
+	for _, want := range []string{"degraded/failed: edge | unhealthy/failed: edge | degraded/état des Enclaves", "| degraded/missing | healthy/ | degraded/stale | healthy/"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("audit sans %q : %s", want, got)
 		}

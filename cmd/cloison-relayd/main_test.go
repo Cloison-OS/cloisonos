@@ -20,7 +20,7 @@ func TestAdminInterfaces(t *testing.T) {
 	}
 	st := &enclavestate.File{Version: enclavestate.Version, UpdatedAt: time.Now(), Enclaves: []enclavestate.Enclave{
 		{ID: 1, Name: enclavestate.Mgmt, Status: enclavestate.Up, Interfaces: []enclavestate.Interface{
-			{Name: "epair0a", Link: true, Addresses: []netip.Prefix{}}, {Name: "vtnet1", Addresses: []netip.Prefix{}}}}}}
+			{Name: "epair0a", EnclaveLink: true, Addresses: []netip.Prefix{}}, {Name: "vtnet1", Addresses: []netip.Prefix{}}}}}}
 	if err := enclavestate.Write(p, st); err != nil {
 		t.Fatal(err)
 	}

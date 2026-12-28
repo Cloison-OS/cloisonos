@@ -16,7 +16,7 @@ func TestAdminAddrs(t *testing.T) {
 		m.Interfaces[0].Addresses = append(m.Interfaces[0].Addresses, netip.MustParsePrefix(a))
 	}
 	// Le lien porte une adresse ULA, qui n'est pas d'administration.
-	m.Interfaces = append(m.Interfaces, Interface{Name: "epair0a", Link: true, Addresses: []netip.Prefix{netip.MustParsePrefix("fd6b::2/126")}})
+	m.Interfaces = append(m.Interfaces, Interface{Name: "epair0a", EnclaveLink: true, Addresses: []netip.Prefix{netip.MustParsePrefix("fd6b::2/126")}})
 	if got := fmt.Sprint(f.AdminAddrs()); got != "[10.0.3.15 fd00::5]" {
 		t.Errorf("adresses : %s", got)
 	}

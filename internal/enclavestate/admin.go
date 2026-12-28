@@ -18,7 +18,7 @@ func (f *File) AdminInterfaces() []Interface {
 	}
 	var out []Interface
 	for _, i := range e.Interfaces {
-		if !i.Link {
+		if !i.EnclaveLink {
 			out = append(out, i)
 		}
 	}

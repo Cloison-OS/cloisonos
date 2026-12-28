@@ -79,16 +79,16 @@ type Enclave struct {
 	Interfaces []Interface `json:"interfaces"`
 }
 
-// Interface décrit une interface de l'Enclave. Link distingue le lien
+// Interface décrit une interface de l'Enclave. EnclaveLink distingue le lien
 // inter-Enclave, créé par la plateforme, des interfaces rattachées.
 type Interface struct {
 	// UUID : comme celui d'une Enclave ; il suit le nom de l'interface.
-	UUID      string         `json:"uuid,omitempty"`
-	Name      string         `json:"name"`
-	MAC       string         `json:"mac,omitempty"`
-	Up        bool           `json:"up"`
-	Link      bool           `json:"link,omitempty"`
-	Addresses []netip.Prefix `json:"addresses"`
+	UUID        string         `json:"uuid,omitempty"`
+	Name        string         `json:"name"`
+	MAC         string         `json:"mac,omitempty"`
+	Up          bool           `json:"up"`
+	EnclaveLink bool           `json:"enclave_link,omitempty"`
+	Addresses   []netip.Prefix `json:"addresses"`
 	// Selector et Source : ce qui a rattaché l'interface à l'Enclave, repris
 	// d'interfaces.json (ifsel.Assignment). Absents du lien.
 	Selector *ifsel.Selector `json:"selector,omitempty"`
@@ -147,7 +147,7 @@ func (f *File) Check() error {
 				return fmt.Errorf("interface %q : UUID invalide ou en double", i.Name)
 			}
 			uuids[i.UUID] = true
-			if i.Link && (i.Selector != nil || i.Source != "") {
+			if i.EnclaveLink && (i.Selector != nil || i.Source != "") {
 				return fmt.Errorf("interface %q : sélecteur ou origine sur le lien", i.Name)
 			}
 			if i.Selector != nil {

@@ -102,16 +102,16 @@ func (o *OperatorFactor) Seal(kek []byte) ([]byte, error) {
 	return append(hdr, out...), nil
 }
 
-// Unseal rend la KEK, ou une erreur si la phrase est fausse.
-func (o *OperatorFactor) Unseal(sealed []byte) ([]byte, error) {
+// Unseal écrit la KEK dans kek, ou renvoie une erreur si la phrase est fausse.
+func (o *OperatorFactor) Unseal(sealed, kek []byte) error {
 	if len(sealed) < operatorHeader || sealed[0] != 1 {
-		return nil, errors.New("seal : forme scellée opérateur inconnue")
+		return errors.New("seal : forme scellée opérateur inconnue")
 	}
 	hdr := sealed[:operatorHeader]
 	k, err := o.key(hdr)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer clear(k)
-	return decrypt(k, labelOperator, sealed[operatorHeader:], hdr)
+	return decryptKey(kek, k, labelOperator, sealed[operatorHeader:], hdr)
 }

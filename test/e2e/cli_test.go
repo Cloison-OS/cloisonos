@@ -29,7 +29,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Cloison-OS/cloisonos/internal/pki"
+	"github.com/Cloison-OS/cloisonos/internal/certinfo"
 	"github.com/Cloison-OS/cloisonos/internal/relay"
 )
 
@@ -161,7 +161,7 @@ func TestCLIThroughRelay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b := &cliBench{addr: addr, fingerprint: pki.Fingerprint(e.root.Raw), server: "localhost",
+	b := &cliBench{addr: addr, fingerprint: certinfo.Fingerprint(e.root.Raw), server: "localhost",
 		cfg: filepath.Join(e.dir, "config-nobody")}
 	b.uid, _ = strconv.Atoi(nobody.Uid)
 	b.gid, _ = strconv.Atoi(nobody.Gid)
@@ -233,11 +233,11 @@ func TestCLIThroughRelay(t *testing.T) {
 		if len(out) != 2 || out[0] != ru.Uid || out[1] != ru.Uid {
 			t.Fatalf("identité du relais : %v", out)
 		}
-		// Cache scellé (clés de la PKI et du certificat de l'API) et KEK locale : à
-		// l'utilisateur de l'API seul, hors de portée du relais.
-		au, _ := user.Lookup(apiUser)
-		for _, f := range []string{filepath.Join("seal-local", "kek"), filepath.Join("seal", "keystore.json")} {
-			path := filepath.Join(e.dir, "api", f)
+		// Cache scellé (clés de la PKI) et KEK locale : à cloison-secretd seul, hors de
+		// portée du relais.
+		au, _ := user.Lookup(secretUser)
+		for _, f := range []string{filepath.Join("secretd-key", "kek"), filepath.Join("secretd", "seal", "keystore.json")} {
+			path := filepath.Join(e.dir, f)
 			fi, err := os.Stat(path)
 			if err != nil || fi.Mode().Perm()&0o077 != 0 || strconv.Itoa(int(fi.Sys().(*syscall.Stat_t).Uid)) != au.Uid {
 				t.Fatalf("droits de %s : %v", f, err)

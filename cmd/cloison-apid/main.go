@@ -5,7 +5,9 @@
 // Tourne dans system, sans privilège, et n'écoute que sur un socket Unix
 // (ADR-0025 § 5). Le relais L4 de mgmt y transmet les connexions précédées d'un
 // en-tête PROXY v2 ; le TLS se termine ici. Les identifiants sont vérifiés par
-// cloison-authd (dépôt helpers), seul composant privilégié.
+// cloison-authd (dépôt helpers), seul composant privilégié. Aucun secret durable ici :
+// le cache scellé, la KEK et les clés de la mini-PKI sont à cloison-secretd
+// (cloisonos#9), qui n'émet à l'API que son certificat.
 package main
 
 import (
@@ -23,7 +25,6 @@ import (
 	"os/user"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
@@ -34,6 +35,7 @@ import (
 	"github.com/Cloison-OS/cloisonos/internal/initstate"
 	"github.com/Cloison-OS/cloisonos/internal/listener"
 	"github.com/Cloison-OS/cloisonos/internal/ratelimit"
+	"github.com/Cloison-OS/cloisonos/internal/secretd"
 	"github.com/Cloison-OS/cloisonos/internal/session"
 	"github.com/Cloison-OS/cloisonos/internal/status"
 	"github.com/Cloison-OS/cloisonos/internal/webui"
@@ -50,12 +52,9 @@ func main() {
 		sock       = flag.String("socket", "/var/run/cloison/api/api.sock", "socket Unix d'écoute (répertoire propre, monté seul dans mgmt)")
 		sockGroup  = flag.String("socket-group", "", "groupe du socket (celui du relais)")
 		authdSock  = flag.String("authd", "/var/run/cloison/authd.sock", "socket de cloison-authd")
+		secretSock = flag.String("secretd", "/var/run/cloison/secretd.sock", "socket de cloison-secretd, qui émet le certificat de l'API")
 		dataDir    = flag.String("data", "", "répertoire d'état de l'API, 0700 (défaut : "+defaultDataDir+")")
-		localKEK   = flag.String("local-kek", "", "clé du facteur KEK locale, Flex seulement (défaut : <data>/seal-local/kek)")
 		rootOut    = flag.String("root-cert", "", "racine publique de l'appliance, PEM (défaut : <data>/root.crt)")
-		certPath   = flag.String("cert", "", "obsolète (certificat provisoire) : son répertoire sert de -data si -data est vide")
-		keyPath    = flag.String("key", "", "obsolète : la clé provisoire en clair qu'il désigne est supprimée")
-		hosts      = flag.String("hosts", "", "noms, adresses et plages de l'appliance, séparés par des virgules (certificat de l'API, contraintes de noms)")
 		ttl        = flag.Duration("session-ttl", session.DefaultTTL, "durée d'une session (60 min au plus)")
 		floor      = flag.Duration("login-floor", 1500*time.Millisecond, "durée minimale d'une réponse de connexion")
 		osRelease  = flag.String("os-release", "/var/run/os-release", "fichier os-release")
@@ -108,16 +107,9 @@ func main() {
 		log.Fatalf("journal : %v", err)
 	}
 
-	// Mini-PKI de l'appliance (ADR-0026, A23), dans le cache scellé (ADR-0015, A3).
 	dir := *dataDir
-	if dir == "" && *certPath != "" {
-		dir = filepath.Dir(*certPath)
-	}
 	if dir == "" {
 		dir = defaultDataDir
-	}
-	if *localKEK == "" {
-		*localKEK = filepath.Join(dir, "seal-local", "kek")
 	}
 	if *rootOut == "" {
 		*rootOut = filepath.Join(dir, "root.crt")
@@ -127,30 +119,19 @@ func main() {
 	if flReason != "" {
 		log.Printf("flavor %s (%s : %s)", fl, *flavorFile, flReason)
 	}
-	sealed, err := openSeal(filepath.Join(dir, "seal"), *localKEK, fl, aud)
-	if err != nil {
-		log.Fatalf("cache scellé : %v", err)
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+
+	// Certificat de l'API : cloison-secretd, seul détenteur de la mini-PKI, l'émet pour
+	// une clé tirée ici (ADR-0026, A23 § 10). Sans certificat, rien à servir : le socket
+	// n'est ouvert qu'ensuite.
+	certs := newCertSource(&secretd.Client{Socket: *secretSock}, *rootOut, aud)
+	if err := certs.wait(ctx); err != nil {
+		log.Print("arrêt demandé avant l'obtention du certificat")
+		return
 	}
-	defer sealed.Close()
-	certs, created, err := newCertSource(sealed, splitList(*hosts), aud)
-	if err != nil {
-		log.Fatalf("PKI : %v", err)
-	}
-	if created {
-		log.Printf("autorité de l'appliance créée (%s, KEK locale : ne résiste pas à une copie du disque)", fl)
-	}
-	if err := writeRoot(*rootOut, certs.ca.RootPEM()); err != nil {
-		log.Fatalf("racine : %v", err)
-	}
-	// La clé du certificat provisoire (avant la mini-PKI) était en clair : elle ne
-	// sert plus.
-	if *keyPath != "" {
-		if err := os.Remove(*keyPath); err == nil {
-			aud.Event("tls.legacy_key.removed", "path", *keyPath)
-		}
-	}
-	log.Printf("empreinte SHA-256 de la racine de l'appliance : %s", certs.ca.RootFingerprint())
-	log.Printf("racine publique : %s ; certificat de l'API pour %s", *rootOut, strings.Join(certs.names, ","))
+	log.Printf("racine publique : %s", *rootOut)
 
 	gid := -1
 	if *sockGroup != "" {
@@ -228,8 +209,6 @@ func main() {
 		ErrorLog:          log.New(os.Stderr, "cloison-apid: http: ", 0),
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
-	defer stop()
 	// Premier relevé de l'état avant de servir (3 s au plus : délai de la sonde DNS),
 	// puis en arrière-plan : aucune requête n'en déclenche.
 	state.Refresh(ctx)
@@ -260,21 +239,7 @@ func main() {
 			}
 		}
 	}()
-	go func() {
-		t := time.NewTicker(time.Hour)
-		defer t.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-t.C:
-				if err := certs.maintain(); err != nil {
-					log.Printf("renouvellement des certificats : %v", err)
-					audit.Alert(aud, "pki.renewal.failed", "reason", err.Error())
-				}
-			}
-		}
-	}()
+	go certs.run(ctx)
 	go func() {
 		<-ctx.Done()
 		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -290,14 +255,4 @@ func main() {
 	}
 	_ = os.Remove(*sock)
 	aud.Event("api.stopped")
-}
-
-func splitList(s string) []string {
-	var out []string
-	for _, f := range strings.Split(s, ",") {
-		if f = strings.TrimSpace(f); f != "" {
-			out = append(out, f)
-		}
-	}
-	return out
 }

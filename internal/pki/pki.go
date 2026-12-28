@@ -19,8 +19,8 @@
 // valables. Les clés privées et l'état (registre des identités, révocations,
 // numéro de CRL) sont dans le cache scellé (internal/seal), jamais en clair.
 //
-// Ce paquet a vocation à passer dans cloison-secretd (A23 § 10) : l'API ne fera
-// plus que demander les émissions par le socket.
+// Seul cloison-secretd ouvre ce paquet (A23 § 10) : l'API ne fait que demander les
+// émissions par le socket (internal/secretd).
 package pki
 
 import (
@@ -38,11 +38,11 @@ import (
 	"math/big"
 	"net"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 
 	"github.com/Cloison-OS/cloisonos/internal/audit"
+	"github.com/Cloison-OS/cloisonos/internal/certinfo"
 	"github.com/Cloison-OS/cloisonos/internal/seal"
 )
 
@@ -202,7 +202,7 @@ func Init(store *seal.Store, names []string, o Options) (*Authority, error) {
 	if err := a.save(); err != nil {
 		return nil, err
 	}
-	a.event("pki.initialized", "root_sha256", hexFingerprint(root.Raw), "id", a.st.ID,
+	a.event("pki.initialized", "root_sha256", certinfo.Hex(root.Raw), "id", a.st.ID,
 		"root_not_after", root.NotAfter.UTC().Format(time.RFC3339))
 	a.issuedEvent(caRoot, "root", root)
 	for _, n := range []string{caServices, caIdentities, caUnlock} {
@@ -278,7 +278,7 @@ func (a *Authority) RootPEM() []byte {
 
 // RootFingerprint renvoie l'empreinte SHA-256 de la racine, affichée à la
 // console et épinglée par la CLI (A23 § 7).
-func (a *Authority) RootFingerprint() string { return Fingerprint(a.Root().Raw) }
+func (a *Authority) RootFingerprint() string { return certinfo.Fingerprint(a.Root().Raw) }
 
 // Intermediate renvoie le certificat courant d'un intermédiaire :
 // "services", "identities" ou "unlock".
@@ -296,36 +296,6 @@ func (a *Authority) Names() []string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return slices.Clone(a.st.Names)
-}
-
-// Fingerprint renvoie l'empreinte SHA-256 d'un certificat DER, en hexadécimal
-// majuscule séparé par « : » (forme de openssl x509 -fingerprint -sha256).
-func Fingerprint(der []byte) string {
-	h := strings.ToUpper(hexFingerprint(der))
-	var b strings.Builder
-	for i := 0; i < len(h); i += 2 {
-		if i > 0 {
-			b.WriteByte(':')
-		}
-		b.WriteString(h[i : i+2])
-	}
-	return b.String()
-}
-
-// hexFingerprint : SHA-256 en hexadécimal continu (64 caractères, pour l'audit).
-func hexFingerprint(der []byte) string {
-	sum := sha256.Sum256(der)
-	return hex.EncodeToString(sum[:])
-}
-
-// NeedsRenewal indique qu'un certificat est entré dans le dernier tiers de sa
-// vie (ou n'est pas valable à now) et doit être renouvelé.
-func NeedsRenewal(c *x509.Certificate, now time.Time) bool {
-	if now.Before(c.NotBefore) || !now.Before(c.NotAfter) {
-		return true
-	}
-	life := c.NotAfter.Sub(c.NotBefore)
-	return now.After(c.NotBefore.Add(life * 2 / 3))
 }
 
 // SetNames remplace les noms et plages de l'appliance. S'ils changent, les
@@ -368,7 +338,7 @@ func (a *Authority) Maintain() ([]string, error) {
 	now := a.now()
 	var done []string
 	for _, n := range []string{caServices, caIdentities, caUnlock} {
-		if !NeedsRenewal(a.cas[n].cert, now) {
+		if !certinfo.NeedsRenewal(a.cas[n].cert, now) {
 			continue
 		}
 		if err := a.certifyIntermediate(n, a.cas[n].key); err != nil {
@@ -385,7 +355,7 @@ func (a *Authority) Maintain() ([]string, error) {
 				"not_after", a.cas[n].cert.NotAfter.UTC().Format(time.RFC3339))
 		}
 	}
-	if NeedsRenewal(a.cas[caRoot].cert, now) && a.audit != nil {
+	if certinfo.NeedsRenewal(a.cas[caRoot].cert, now) && a.audit != nil {
 		audit.Alert(a.audit, "pki.root.expiring", "not_after", a.cas[caRoot].cert.NotAfter.UTC().Format(time.RFC3339))
 	}
 	return done, nil

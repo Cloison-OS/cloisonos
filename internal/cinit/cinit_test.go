@@ -20,6 +20,7 @@ import (
 	"github.com/Cloison-OS/cloisonos/internal/cinit/ifsel"
 	"github.com/Cloison-OS/cloisonos/internal/cinit/plan"
 	"github.com/Cloison-OS/cloisonos/internal/cinit/source"
+	"github.com/Cloison-OS/cloisonos/internal/sandbox"
 )
 
 // TestMain : relancé avec l'argument du processus d'analyse, le binaire d'essai
@@ -39,7 +40,7 @@ const probeArg = "sandbox-probe"
 
 // sandboxProbe rend 0 si l'ouverture d'un fichier est refusée une fois enfermé.
 func sandboxProbe() int {
-	if err := enterSandbox(); err != nil {
+	if err := sandbox.Enter(); err != nil {
 		return 2
 	}
 	if f, err := os.Open("/etc/passwd"); err == nil {
@@ -944,7 +945,7 @@ func TestParseSandboxed(t *testing.T) {
 	in := *seed("/tmp")
 	p, err := ParseSandboxed(context.Background(), exe, in)
 	if err != nil {
-		t.Fatalf("analyse cloisonnée (%s) : %v", SandboxKind, err)
+		t.Fatalf("analyse cloisonnée (%s) : %v", sandbox.Kind, err)
 	}
 	q, err := ParseInProcess(context.Background(), in)
 	if err != nil {
@@ -961,7 +962,7 @@ func TestParseSandboxed(t *testing.T) {
 }
 
 func TestSandboxDeniesFiles(t *testing.T) {
-	if SandboxKind != "capsicum" {
+	if sandbox.Kind != "capsicum" {
 		t.Skip("pas de mode capacité sur ce système")
 	}
 	exe, err := os.Executable()

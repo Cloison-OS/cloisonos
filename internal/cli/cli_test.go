@@ -100,7 +100,12 @@ func newBench(t *testing.T, ttl time.Duration) *bench {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sealed, err := seal.Create(filepath.Join(dir, "seal"), f)
+	sd, err := seal.OpenDir(filepath.Join(dir, "seal"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { sd.Close() })
+	sealed, err := seal.Create(sd, "essai", f)
 	if err != nil {
 		t.Fatal(err)
 	}

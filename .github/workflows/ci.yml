@@ -82,6 +82,12 @@ jobs:
           go test ./internal/ijson -run '^$' -fuzz '^FuzzCanonical$' -fuzztime 30s
           go test ./internal/schema -run '^$' -fuzz '^FuzzValidate$' -fuzztime 20s
 
+      - name: Fuzz du protocole de cloison-secretd (court, cloisonos#9)
+        run: |
+          for f in FuzzDecodeRequest FuzzDecodeResponse; do
+            go test ./internal/secretd -run '^$' -fuzz "^$f\$" -fuzztime 20s
+          done
+
       - name: Tests de la CLI en binaire de test (étiquette e2e)
         run: go test -race -count=1 -tags e2e ./internal/cli
 
@@ -93,6 +99,8 @@ jobs:
         run: |
           go build -trimpath -ldflags "-s -w -X main.version=${GITHUB_SHA::12}" -o cloison-apid ./cmd/cloison-apid
           go build -trimpath -ldflags "-s -w -X main.version=${GITHUB_SHA::12}" -o cloison-relayd ./cmd/cloison-relayd
+          go build -trimpath -ldflags "-s -w -X main.version=${GITHUB_SHA::12}" -o cloison-secretd ./cmd/cloison-secretd
+          go build -trimpath -tags locked -ldflags "-s -w -X main.version=${GITHUB_SHA::12}" -o cloison-secretd-locked ./cmd/cloison-secretd
           go build -trimpath -ldflags "-s -w -X main.version=${GITHUB_SHA::12}" -o cloison-init ./cmd/cloison-init
           go build -trimpath -ldflags "-s -w -X main.version=${GITHUB_SHA::12}" -o cloison-console ./cmd/cloison-console
           go build -trimpath -tags locked -ldflags "-s -w -X main.version=${GITHUB_SHA::12}" -o cloison-init-locked ./cmd/cloison-init

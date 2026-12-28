@@ -31,7 +31,12 @@ func authority(t *testing.T, names ...string) *pki.Authority {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := seal.Create(filepath.Join(dir, "seal"), f)
+	sd, err := seal.OpenDir(filepath.Join(dir, "seal"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { sd.Close() })
+	s, err := seal.Create(sd, "essai", f)
 	if err != nil {
 		t.Fatal(err)
 	}

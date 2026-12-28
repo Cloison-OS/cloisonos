@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
-package enclavectl
+package enclavestate
 
 import "syscall"
 
@@ -10,5 +10,5 @@ func KernelBootID() string {
 	if err != nil {
 		return ""
 	}
-	return formatBootID(raw)
+	return FormatBootID(raw)
 }

@@ -32,7 +32,7 @@ func TestIdentities(t *testing.T) {
 		af.Interfaces[i].Source = "declared"
 	}
 	b := newBench(t, af)
-	b.BootID = func() string { return formatBootID("0123456789abcdef") }
+	b.BootID = func() string { return enclavestate.FormatBootID("0123456789abcdef") }
 	if err := b.Up(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -115,10 +115,10 @@ func TestNewUUID(t *testing.T) {
 	if !enclavestate.ValidUUID(a) || a == b || !strings.HasPrefix(a, "019b59e8-2c41-7") {
 		t.Errorf("%s %s", a, b)
 	}
-	if got := formatBootID("0123456789abcde"); got != "30313233343536373839616263646500" {
+	if got := enclavestate.FormatBootID("0123456789abcde"); got != "30313233343536373839616263646500" {
 		t.Errorf("octet nul final : %q", got)
 	}
-	if formatBootID("") != "" {
+	if enclavestate.FormatBootID("") != "" {
 		t.Error("forme inattendue admise")
 	}
 }

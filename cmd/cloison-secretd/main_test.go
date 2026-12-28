@@ -5,10 +5,14 @@ package main
 import (
 	"errors"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
+	"time"
 
+	"github.com/Cloison-OS/cloisonos/internal/enclavestate"
 	"github.com/Cloison-OS/cloisonos/internal/flavor"
 	"github.com/Cloison-OS/cloisonos/internal/seal"
 )
@@ -59,5 +63,27 @@ func TestLookup(t *testing.T) {
 		if _, err := lookup(n); err == nil {
 			t.Errorf("%q accepté", n)
 		}
+	}
+}
+
+// Les adresses de mgmt s'ajoutent aux noms donnés ; sans état lisible, eux seuls.
+func TestCertNames(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "state.json")
+	if got := certNames("fw1, 10.0.3.15", p); !slices.Equal(got, []string{"fw1", "10.0.3.15"}) {
+		t.Errorf("sans état : %v", got)
+	}
+	st := &enclavestate.File{Version: enclavestate.Version, UpdatedAt: time.Now(), Enclaves: []enclavestate.Enclave{
+		{ID: 1, Name: enclavestate.Mgmt, Status: enclavestate.Up, Interfaces: []enclavestate.Interface{
+			{Name: "vtnet1", Addresses: []netip.Prefix{netip.MustParsePrefix("10.0.3.15/24"), netip.MustParsePrefix("fd00::5/64"), netip.MustParsePrefix("203.0.113.1/24")}},
+			{Name: "epair0a", Link: true, Addresses: []netip.Prefix{netip.MustParsePrefix("fd6b::2/126")}}}}}}
+	if err := enclavestate.Write(p, st); err != nil {
+		t.Fatal(err)
+	}
+	if got := certNames("fw1, 10.0.3.15", p); !slices.Equal(got, []string{"fw1", "10.0.3.15", "fd00::5"}) {
+		t.Errorf("avec état : %v", got)
+	}
+	_ = os.WriteFile(p, []byte("{"), 0o600)
+	if got := certNames("fw1", p); !slices.Equal(got, []string{"fw1"}) {
+		t.Errorf("état illisible : %v", got)
 	}
 }

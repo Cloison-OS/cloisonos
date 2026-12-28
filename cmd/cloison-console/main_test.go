@@ -8,12 +8,16 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Cloison-OS/cloisonos/internal/console"
+	"github.com/Cloison-OS/cloisonos/internal/enclavestate"
 )
 
 // La lecture s'arrête à la fin de ligne : le reste appartient au lecteur suivant
@@ -91,5 +95,30 @@ func TestRootFingerprint(t *testing.T) {
 	fp, ok := rootFingerprint(p)
 	if !ok || !strings.HasPrefix(fp, "AE:4B:32:80:") || len(fp) != 95 {
 		t.Errorf("empreinte %q", fp)
+	}
+}
+
+func TestEnclaves(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "state.json")
+	o := options{enclaves: p, mgmtIf: "absente0"}
+	if enclaveFailures(p) != nil || adminURLs(o) != nil {
+		t.Error("sans état : ni échec, ni adresse")
+	}
+	st := &enclavestate.File{Version: enclavestate.Version, UpdatedAt: time.Now(), Enclaves: []enclavestate.Enclave{
+		{ID: 1, Name: enclavestate.Mgmt, Status: enclavestate.Up, Interfaces: []enclavestate.Interface{{Name: "vtnet1",
+			Addresses: []netip.Prefix{netip.MustParsePrefix("10.0.3.15/24"), netip.MustParsePrefix("203.0.113.1/24"), netip.MustParsePrefix("fd00::5/64")}}}},
+		{ID: 2, Name: enclavestate.Edge, Status: enclavestate.Failed, Error: "cause\x1b[2J", Interfaces: []enclavestate.Interface{}}}}
+	if err := enclavestate.Write(p, st); err != nil {
+		t.Fatal(err)
+	}
+	if got := adminURLs(o); !slices.Equal(got, []string{"https://10.0.3.15/", "https://[fd00::5]/"}) {
+		t.Errorf("adresses : %v", got)
+	}
+	if got := enclaveFailures(p); len(got) != 1 || !strings.Contains(got[0], "edge : cause?[2J") {
+		t.Errorf("échecs : %q", got)
+	}
+	_ = os.WriteFile(p, []byte("{"), 0o600)
+	if adminURLs(o) != nil {
+		t.Error("état illisible : adresse affichée")
 	}
 }

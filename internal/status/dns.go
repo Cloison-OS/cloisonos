@@ -7,9 +7,10 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
-	"net"
 	"strings"
 	"time"
+
+	"github.com/Cloison-OS/cloisonos/internal/peerdns"
 )
 
 // DNSResult est l'état du résolveur local (ADR-0031).
@@ -72,7 +73,8 @@ func dnsVerdict(id uint16, resp []byte) string {
 	return "unvalidated"
 }
 
-// ProbeDNS interroge le résolveur local server (hôte:port) sur name. Un silence ne dit
+// ProbeDNS interroge le résolveur local server (hôte:port, ou unix:chemin par le
+// relais de mgmt) sur name. Un silence ne dit
 // pas d'où vient la panne : si l'amont est mort, la récursion reste elle aussi sans
 // réponse. Une seconde requête, sur localName et sans récursion, tranche alors.
 func ProbeDNS(ctx context.Context, server, name string) DNSResult {
@@ -97,22 +99,9 @@ func dnsAsk(ctx context.Context, server, name string, flags uint16, timeout time
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	var d net.Dialer
-	c, err := d.DialContext(ctx, "udp", server)
+	resp, err := peerdns.Exchange(ctx, "udp", server, q)
 	if err != nil {
 		return ""
 	}
-	defer c.Close()
-	if dl, ok := ctx.Deadline(); ok {
-		_ = c.SetDeadline(dl)
-	}
-	if _, err := c.Write(q); err != nil {
-		return ""
-	}
-	buf := make([]byte, 1232)
-	n, err := c.Read(buf)
-	if err != nil {
-		return ""
-	}
-	return dnsVerdict(id, buf[:n])
+	return dnsVerdict(id, resp)
 }

@@ -16,6 +16,7 @@ import (
 
 	"github.com/Cloison-OS/cloisonos/internal/audit"
 	"github.com/Cloison-OS/cloisonos/internal/flavor"
+	"github.com/Cloison-OS/cloisonos/internal/pki"
 	"github.com/Cloison-OS/cloisonos/internal/seal"
 	"github.com/Cloison-OS/cloisonos/internal/secretd"
 )
@@ -81,6 +82,9 @@ func TestVaultLifecycle(t *testing.T) {
 	leaf, err := x509.ParseCertificate(chain[0])
 	if err != nil || strings.Join(leaf.DNSNames, " ") != "flex0.example" || leaf.IsCA || strings.Contains(leaf.Subject.String(), "mechant") {
 		t.Fatalf("certificat : %v %v %v", leaf.DNSNames, leaf.Subject, err)
+	}
+	if d := leaf.NotAfter.Sub(leaf.NotBefore); d != pki.APIValidity {
+		t.Fatalf("durée : %v", d)
 	}
 	if c := v.APIChain(); !bytes.Equal(c[0], chain[1]) || !bytes.Equal(c[1], chain[2]) {
 		t.Fatal("chaîne publique différente de celle du certificat")

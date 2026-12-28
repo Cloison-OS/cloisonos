@@ -257,6 +257,23 @@ func TestServer(t *testing.T) {
 		t.Fatalf("CSR : %v", l2.DNSNames)
 	}
 
+	if d := l2.NotAfter.Sub(l2.NotBefore); d != ServerValidity {
+		t.Fatalf("durée d'un serveur : %v", d)
+	}
+
+	// API : même intermédiaire, 7 jours, noms de l'appelant.
+	chain, err = f.a.IssueAPICSR(csr(t, k, x509.ECDSAWithSHA384), []string{"flex0.example"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l3, _ := x509.ParseCertificate(chain[0])
+	if d := l3.NotAfter.Sub(l3.NotBefore); d != 7*24*time.Hour || strings.Join(l3.DNSNames, ",") != "flex0.example" {
+		t.Fatalf("API : durée %v, noms %v", d, l3.DNSNames)
+	}
+	if !strings.Contains(strings.Join(f.aud.Snapshot(), "\n"), "ca=services profile=api serial="+serialHex(l3.SerialNumber)) {
+		t.Fatal("émission pour l'API non journalisée")
+	}
+
 	// Déverrouillage : intermédiaire dédié, certificat court.
 	u, err := f.a.GenerateUnlock([]string{"flex0.example"})
 	if err != nil {

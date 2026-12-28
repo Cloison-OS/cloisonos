@@ -72,10 +72,19 @@ func (a *Authority) IssueServerCSR(csr []byte, names []string) ([][]byte, error)
 	return a.issueServer(caServices, ProfileServer, names, pub)
 }
 
+// IssueAPICSR fait de même pour l'API de l'appliance, pour APIValidity.
+func (a *Authority) IssueAPICSR(csr []byte, names []string) ([][]byte, error) {
+	pub, err := ParseCSR(csr)
+	if err != nil {
+		return nil, err
+	}
+	return a.issueServer(caServices, ProfileAPI, names, pub)
+}
+
 // issueServer émet un certificat serveur pour pub. issuer est "services" ou
 // "unlock". Renvoie la chaîne (feuille, intermédiaire) en DER.
 func (a *Authority) issueServer(issuer string, p Profile, names []string, pub *ecdsa.PublicKey) ([][]byte, error) {
-	validity := map[Profile]time.Duration{ProfileServer: ServerValidity, ProfileUnlock: UnlockValidity}[p]
+	validity := map[Profile]time.Duration{ProfileServer: ServerValidity, ProfileAPI: APIValidity, ProfileUnlock: UnlockValidity}[p]
 	if validity == 0 || (issuer != caServices && issuer != caUnlock) || (p == ProfileUnlock) != (issuer == caUnlock) {
 		return nil, fmt.Errorf("pki : profil %s par %s refusé", p, issuer)
 	}

@@ -48,8 +48,12 @@ import (
 
 // Durées de vie (A23 § 2 et § 5).
 const (
-	ServerValidity        = 90 * 24 * time.Hour
+	ServerValidity        = 90 * 24 * time.Hour // IKEv2, portail
 	AutomationMaxValidity = 24 * time.Hour
+	// APIValidity : certificat TLS de l'API. Court, car sa clé vit dans le processus
+	// exposé au réseau et rien ne le révoque ; son renouvellement est automatique
+	// (ADR-0026, révision du 2026-12-28, A45).
+	APIValidity = 7 * 24 * time.Hour
 	// UnlockValidity : point de déverrouillage en mode dégradé. Court, mais assez
 	// long pour couvrir un arrêt de l'appliance (proposé).
 	UnlockValidity = 30 * 24 * time.Hour
@@ -88,6 +92,7 @@ type Profile string
 
 const (
 	ProfileServer     Profile = "server"
+	ProfileAPI        Profile = "api"
 	ProfileUnlock     Profile = "unlock"
 	ProfileNomad      Profile = "nomad"
 	ProfileAutomation Profile = "automation"

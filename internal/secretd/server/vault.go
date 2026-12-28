@@ -201,7 +201,7 @@ func (v *Store) APIChain() [][]byte {
 // APICert émet le certificat TLS de l'API pour la clé de csr, sous les noms de
 // l'appliance : ni la demande ni l'appelant n'en choisissent.
 func (v *Store) APICert(csr []byte) ([][]byte, error) {
-	chain, err := v.ca.IssueServerCSR(csr, v.names)
+	chain, err := v.ca.IssueAPICSR(csr, v.names)
 	if err != nil {
 		return nil, err
 	}

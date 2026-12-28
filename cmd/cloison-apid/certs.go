@@ -53,6 +53,7 @@ type certSource struct {
 
 	down      bool // cloison-secretd en panne, vu d'ici
 	lastAlert time.Time
+	lastState string // état du certificat à la dernière alerte
 }
 
 func newCertSource(from issuer, rootPath string, aud audit.Logger) *certSource {
@@ -113,10 +114,13 @@ func (cs *certSource) step(ctx context.Context) error {
 	switch {
 	case err != nil && ctx.Err() != nil: // arrêt demandé
 	case err != nil:
-		if !cs.down || now.Sub(cs.lastAlert) >= alertPeriod {
-			audit.Alert(cs.aud, "tls.certificate.unavailable", "reason", err.Error(), "serving", fmt.Sprint(cs.cur.Load() != nil))
-			log.Printf("certificat de l'API : %v ; nouvel essai", err)
-			cs.lastAlert = now
+		// Dès le premier échec, puis à chaque rappel, et sans attendre le rappel si le
+		// certificat servi vient d'expirer : les clients le refusent alors.
+		state, notAfter := cs.serving(now)
+		if !cs.down || state != cs.lastState || now.Sub(cs.lastAlert) >= alertPeriod {
+			audit.Alert(cs.aud, "tls.certificate.unavailable", "reason", err.Error(), "serving", state, "not_after", notAfter)
+			log.Printf("certificat de l'API (%s, échéance %s) : %v ; nouvel essai", state, notAfter, err)
+			cs.lastAlert, cs.lastState = now, state
 		}
 		cs.down = true
 	case cs.down:
@@ -125,6 +129,20 @@ func (cs *certSource) step(ctx context.Context) error {
 		log.Print("cloison-secretd répond de nouveau")
 	}
 	return err
+}
+
+// serving dit ce que l'API présente : "none", "valid", ou "invalid" hors des dates du
+// certificat ; et son échéance ("-" sans certificat).
+func (cs *certSource) serving(now time.Time) (state, notAfter string) {
+	c := cs.cur.Load()
+	if c == nil {
+		return "none", "-"
+	}
+	state = "valid"
+	if now.Before(c.Leaf.NotBefore) || !now.Before(c.Leaf.NotAfter) {
+		state = "invalid"
+	}
+	return state, c.Leaf.NotAfter.UTC().Format(time.RFC3339)
 }
 
 // refresh demande un certificat s'il manque, s'il est entré dans le dernier tiers de sa

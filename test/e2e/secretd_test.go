@@ -160,6 +160,9 @@ func TestSecretd(t *testing.T) {
 	if len(first) != 3 || strings.Join(first[0].DNSNames, ",") != "localhost" {
 		t.Fatalf("chaîne servie : %d certificats", len(first))
 	}
+	if d := first[0].NotAfter.Sub(first[0].NotBefore); d != 7*24*time.Hour {
+		t.Fatalf("durée du certificat de l'API : %v", d)
+	}
 
 	t.Run("processus", func(t *testing.T) {
 		out := strings.Fields(run(t, "", "ps", "-o", "uid=", "-o", "svuid=", "-o", "gid=", "-o", "state=", "-p", strconv.Itoa(s.Process.Pid)))

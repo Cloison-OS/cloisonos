@@ -7,7 +7,9 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"net"
 	"os"
 	"os/exec"
@@ -30,6 +32,7 @@ type daemon struct {
 	dir  string
 	sock string
 	stop func()
+	now  func() time.Time // horloge du démon, si l'essai la règle
 }
 
 func (d *daemon) start(hosts ...string) {
@@ -46,7 +49,7 @@ func (d *daemon) start(hosts ...string) {
 		d.t.Fatal(err)
 	}
 	data, sealed := open(d.dir), open(filepath.Join(d.dir, "seal"))
-	v, err := server.Open(server.Config{Data: data, Seal: sealed, Factors: []seal.Factor{f}, OSVersion: "1", Hosts: hosts, Audit: &audit.Memory{}})
+	v, err := server.Open(server.Config{Data: data, Seal: sealed, Factors: []seal.Factor{f}, OSVersion: "1", Hosts: hosts, Audit: &audit.Memory{}, Now: d.now})
 	if err != nil {
 		d.t.Fatal(err)
 	}
@@ -184,6 +187,92 @@ func TestCertSource(t *testing.T) {
 	}
 	if after, _ := os.ReadFile(rootPath); string(after) != string(rootPEM) || count(aud, "tls.root.changed") != 0 {
 		t.Fatal("racine changée")
+	}
+}
+
+// Panne qui dure plus que le certificat (7 jours) : alerte au premier échec, rappels
+// jusqu'à l'échéance, alerte à l'échéance ; les clients refusent alors l'API, qui se
+// rétablit seule, sans relance, au retour de cloison-secretd.
+func TestCertExpiresDuringOutage(t *testing.T) {
+	ctx := context.Background()
+	start := time.Now()
+	now := start
+	clock := func() time.Time { return now }
+	d := &daemon{t: t, dir: filepath.Join(t.TempDir(), "secretd"), sock: filepath.Join(t.TempDir(), "s"), now: clock}
+	d.start("localhost")
+	defer func() { d.stop() }()
+	aud := &audit.Memory{}
+	cs := newCertSource(&secretd.Client{Socket: d.sock}, filepath.Join(t.TempDir(), "root.crt"), aud)
+	cs.now = clock
+	if err := cs.wait(ctx); err != nil {
+		t.Fatal(err)
+	}
+	c, _ := cs.getCertificate(nil)
+	if life := c.Leaf.NotAfter.Sub(c.Leaf.NotBefore); life != pki.APIValidity {
+		t.Fatalf("durée du certificat : %v", life)
+	}
+	roots := x509.NewCertPool()
+	root, _ := x509.ParseCertificate(c.Certificate[2])
+	roots.AddCert(root)
+	dial := func() error {
+		a, b := net.Pipe()
+		defer a.Close()
+		defer b.Close()
+		go func() { _ = tls.Server(b, &tls.Config{GetCertificate: cs.getCertificate}).Handshake() }()
+		return tls.Client(a, &tls.Config{RootCAs: roots, ServerName: "localhost", Time: clock}).Handshake()
+	}
+
+	// Panne juste avant le renouvellement : le pire cas, le dernier tiers de vie.
+	now = c.Leaf.NotBefore.Add(pki.APIValidity * 2 / 3)
+	if err := cs.step(ctx); err != nil {
+		t.Fatal(err)
+	}
+	d.stop()
+	now = now.Add(time.Minute)
+	if cs.step(ctx) == nil || count(aud, "tls.certificate.unavailable") != 1 {
+		t.Fatal("premier échec sans alerte")
+	}
+	for now = now.Add(10 * time.Minute); now.Before(c.Leaf.NotAfter); now = now.Add(10 * time.Minute) {
+		if cs.step(ctx) == nil {
+			t.Fatal("renouvelé sans cloison-secretd")
+		}
+	}
+	reminders := count(aud, "tls.certificate.unavailable")
+	if reminders < 50 {
+		t.Fatalf("%d alertes avant l'échéance", reminders)
+	}
+	if all := strings.Join(aud.Snapshot(), "\n"); strings.Contains(all, "serving=invalid") ||
+		!strings.Contains(all, "serving=valid not_after="+c.Leaf.NotAfter.UTC().Format(time.RFC3339)) {
+		t.Fatalf("alertes sans l'échéance : %s", all)
+	}
+
+	now = c.Leaf.NotAfter.Add(-time.Second)
+	if err := dial(); err != nil {
+		t.Fatalf("certificat encore valable refusé : %v", err)
+	}
+	_ = cs.step(ctx)
+	before := count(aud, "tls.certificate.unavailable")
+	now = c.Leaf.NotAfter.Add(time.Second)
+	_ = cs.step(ctx)
+	if n := count(aud, "tls.certificate.unavailable"); n != before+1 || !strings.Contains(strings.Join(aud.Snapshot(), "\n"), "serving=invalid") {
+		t.Fatalf("échéance non signalée aussitôt : %d puis %d", before, n)
+	}
+	var bad x509.CertificateInvalidError
+	if err := dial(); !errors.As(err, &bad) || bad.Reason != x509.Expired {
+		t.Fatalf("certificat expiré : %v", err)
+	}
+
+	// Retour après deux jours : même processus, nouveau certificat, même racine.
+	now = now.Add(48 * time.Hour)
+	d.start("localhost")
+	if err := cs.step(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := dial(); err != nil {
+		t.Fatalf("après le retour : %v", err)
+	}
+	if count(aud, "tls.certificate.recovered") != 1 || count(aud, "tls.root.changed") != 0 {
+		t.Fatal("reprise non journalisée, ou racine changée")
 	}
 }
 

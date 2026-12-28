@@ -613,4 +613,4 @@ ECDSA P-384 et SHA-384 seulement. Clés et état dans le cache scellé (`pki.sta
 
 ## Licence
 
-[BSD-2-Clause](LICENSE).
+[BSD-2-Clause](LICENSE). Le nom CloisonOS et ses logos en sont exclus : voir [MARQUES.md](MARQUES.md).

@@ -75,7 +75,7 @@ func TestCertNames(t *testing.T) {
 	st := &enclavestate.File{Version: enclavestate.Version, UpdatedAt: time.Now(), Enclaves: []enclavestate.Enclave{
 		{ID: 1, Name: enclavestate.Mgmt, Status: enclavestate.Up, Interfaces: []enclavestate.Interface{
 			{Name: "vtnet1", Addresses: []netip.Prefix{netip.MustParsePrefix("10.0.3.15/24"), netip.MustParsePrefix("fd00::5/64"), netip.MustParsePrefix("203.0.113.1/24")}},
-			{Name: "epair0a", Link: true, Addresses: []netip.Prefix{netip.MustParsePrefix("fd6b::2/126")}}}}}}
+			{Name: "epair0a", EnclaveLink: true, Addresses: []netip.Prefix{netip.MustParsePrefix("fd6b::2/126")}}}}}}
 	if err := enclavestate.Write(p, st); err != nil {
 		t.Fatal(err)
 	}

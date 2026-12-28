@@ -79,7 +79,7 @@ func parseProbe(b []byte, want []string, link string) ([]enclavestate.Interface,
 			return nil, errors.New("interface " + name + " absente de la jail")
 		}
 		p := list[at]
-		i := enclavestate.Interface{Name: name, Up: p.Up, Link: name == link, Addresses: []netip.Prefix{}}
+		i := enclavestate.Interface{Name: name, Up: p.Up, EnclaveLink: name == link, Addresses: []netip.Prefix{}}
 		if hw, err := net.ParseMAC(p.MAC); err == nil && len(hw) == 6 {
 			i.MAC = hw.String()
 		}

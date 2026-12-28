@@ -81,7 +81,7 @@ func (t *Tool) complete(st *enclavestate.File) {
 			for i := range e.Interfaces {
 				n := &e.Interfaces[i]
 				a, ok := by[n.Name]
-				if !ok || n.Link {
+				if !ok || n.EnclaveLink {
 					continue
 				}
 				if s := a.Selector; s.Validate() == nil {

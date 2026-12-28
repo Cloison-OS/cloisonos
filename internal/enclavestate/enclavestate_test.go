@@ -47,7 +47,7 @@ func TestOptional(t *testing.T) {
 		"sélecteur vide":    func(_ *File, i *Interface) { i.Selector = &ifsel.Selector{} },
 		"sélecteur":         func(_ *File, i *Interface) { i.Selector.Order = -1 },
 		"origine":           func(_ *File, i *Interface) { i.Source = "Défaut" },
-		"lien rattaché":     func(_ *File, i *Interface) { i.Link = true },
+		"lien rattaché":     func(_ *File, i *Interface) { i.EnclaveLink = true },
 	} {
 		f := full()
 		alter(f, &f.Enclaves[1].Interfaces[0])

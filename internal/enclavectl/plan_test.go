@@ -309,7 +309,7 @@ func TestParseProbe(t *testing.T) {
 		t.Fatal(err)
 	}
 	// L'interface qu'aucune attribution ne donne à cette Enclave est écartée.
-	if len(got) != 2 || !got[0].Link || got[0].MAC != "" || got[1].Link || len(got[1].Addresses) != 1 {
+	if len(got) != 2 || !got[0].EnclaveLink || got[0].MAC != "" || got[1].EnclaveLink || len(got[1].Addresses) != 1 {
 		t.Errorf("relevé : %+v", got)
 	}
 	if _, err := parseProbe([]byte(raw), []string{"epair0a", "vtnet9"}, "epair0a"); err == nil {

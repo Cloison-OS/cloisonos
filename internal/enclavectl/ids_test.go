@@ -55,7 +55,7 @@ func TestIdentities(t *testing.T) {
 			if err := naming.CheckName(i.Name); err != nil || len(i.Name) > 15 || i.Name == "lo0" {
 				t.Errorf("interface %q : %v", i.Name, err)
 			}
-			if i.Link != (i.Selector == nil) || i.Link != (i.Source == "") {
+			if i.EnclaveLink != (i.Selector == nil) || i.EnclaveLink != (i.Source == "") {
 				t.Errorf("%s : sélecteur %v, origine %q", i.Name, i.Selector, i.Source)
 			}
 		}

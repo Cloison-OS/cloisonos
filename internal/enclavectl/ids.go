@@ -170,15 +170,3 @@ func newUUID(now time.Time) string {
 	h := hex.EncodeToString(u[:])
 	return h[:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:]
 }
-
-// formatBootID met en forme kern.boot_id. syscall.Sysctl retire un dernier octet nul.
-func formatBootID(raw string) string {
-	b := []byte(raw)
-	if len(b) == 15 {
-		b = append(b, 0)
-	}
-	if len(b) != 16 {
-		return ""
-	}
-	return hex.EncodeToString(b)
-}

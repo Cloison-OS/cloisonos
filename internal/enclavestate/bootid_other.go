@@ -2,7 +2,7 @@
 
 //go:build !freebsd
 
-package enclavectl
+package enclavestate
 
 // KernelBootID : FreeBSD seulement.
 func KernelBootID() string { return "" }

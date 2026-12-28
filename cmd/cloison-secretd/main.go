@@ -237,12 +237,12 @@ func lookup(name string) (account, error) {
 	if err != nil {
 		return account{}, err
 	}
-	uid, err1 := strconv.ParseUint(u.Uid, 10, 32)
-	gid, err2 := strconv.Atoi(u.Gid)
-	if err1 != nil || err2 != nil || uid == 0 {
-		return account{}, errors.New("utilisateur invalide ou root : " + name)
+	uid, err1 := strconv.ParseUint(u.Uid, 10, 31)
+	gid, err2 := strconv.ParseUint(u.Gid, 10, 31)
+	if err1 != nil || err2 != nil || uid == 0 || gid == 0 {
+		return account{}, errors.New("utilisateur ou groupe invalide, ou root : " + name)
 	}
-	return account{uid: uint32(uid), gid: gid}, nil
+	return account{uid: uint32(uid), gid: int(int32(gid))}, nil
 }
 
 // become passe définitivement sous le compte, avec son seul groupe principal. Sous

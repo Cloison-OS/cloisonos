@@ -226,6 +226,36 @@ func TestUpRefused(t *testing.T) {
 	}
 }
 
+// Ce que mgmt écrit et que l'hôte peut parcourir : aucun lien suivi, ou aucun accès.
+func TestJailWritableDirs(t *testing.T) {
+	b := newBench(t, dual())
+	if err := b.Up(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	ntp := filepath.Join(b.Run, "ntp")
+	host := b.at(" tmpfs " + ntp)
+	if host < 0 || !strings.Contains(b.log[host], "nosymfollow") || !strings.Contains(b.log[host], "nosuid,noexec") {
+		t.Fatalf("répertoire partagé avec le démon de temps : %d", host)
+	}
+	if jail := b.at(" " + ntp + " " + filepath.Join(b.Run, "jails/mgmt/var/run/ntpd-rs")); jail < host {
+		t.Errorf("monté dans la jail (%d) avant sa protection (%d)", jail, host)
+	}
+	if fi, err := os.Stat(b.Anchors); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Errorf("ancres ouvertes à l'hôte : %v %v", fi, err)
+	}
+	if b.at(" "+filepath.Join(b.Anchors, "data")+" ") < 0 {
+		t.Error("ancres non montées")
+	}
+	b.log = nil
+	if err := b.Down(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	inner, outer := b.at("umount "+filepath.Join(b.Run, "jails/mgmt/var/run/ntpd-rs")), b.at("umount "+ntp)
+	if inner < 0 || outer < inner || len(b.mounts) != 0 {
+		t.Errorf("démontage : jail %d, hôte %d, restes %v", inner, outer, b.mounts)
+	}
+}
+
 func TestDownAndRefresh(t *testing.T) {
 	b := newBench(t, dual())
 	if err := b.Up(t.Context()); err != nil {

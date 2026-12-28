@@ -405,3 +405,39 @@ func TestStatusAnswers(t *testing.T) {
 		}
 	}
 }
+
+// Collections : toutes les pages sont suivies ; une API qui n'en finit pas, ou une
+// erreur en cours de route, rend une erreur, jamais une liste partielle.
+func TestListPages(t *testing.T) {
+	var endless, broken bool
+	srv := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cur := r.URL.Query().Get("cursor")
+		switch {
+		case broken && cur != "":
+			w.Header().Set("Content-Type", "application/problem+json")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"status":503,"code":"enclaves_unavailable","detail":"x"}`))
+		case cur == "" || endless:
+			_, _ = w.Write([]byte(`{"items":[{"id":0,"name":"system","status":{"state":"up"}}],"next_cursor":"a_-"}`))
+		default:
+			_, _ = w.Write([]byte(`{"items":[{"id":1,"name":"mgmt","status":{"state":"up"}}]}`))
+		}
+	}), 0, true)
+	c, _ := New(srv.addr, pinOnly(srv), 5*time.Second)
+	all, raw, err := c.Enclaves(context.Background(), "jeton")
+	if err != nil || len(all) != 2 || all[1].Name != "mgmt" || all[1].ID != 1 ||
+		string(raw) != `{"items":[{"id":0,"name":"system","status":{"state":"up"}},{"id":1,"name":"mgmt","status":{"state":"up"}}]}` {
+		t.Fatalf("%+v %s %v", all, raw, err)
+	}
+	broken = true
+	var ae *Error
+	if all, _, err = c.Enclaves(context.Background(), "jeton"); !errors.As(err, &ae) || ae.Kind != "enclaves_unavailable" || all != nil {
+		t.Fatalf("%+v %v", all, err)
+	}
+	broken, endless = false, true
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	if all, _, err = c.Enclaves(ctx, "jeton"); err == nil || all != nil {
+		t.Fatalf("%d éléments, %v", len(all), err)
+	}
+}

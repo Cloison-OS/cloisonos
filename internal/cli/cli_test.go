@@ -87,6 +87,7 @@ type bench struct {
 	audit     *audit.Memory
 	now       func() time.Time // horloge du poste (nil : time.Now)
 	dir       string           // répertoire des sessions du poste
+	enclaves  string           // fichier d'état des Enclaves de l'API, absent au départ
 	profile   string           // profil créé au premier login (nom du certificat)
 	tty       bool             // l'entrée est un terminal
 	bare      bool             // ni adresse ni ancre passées : profil seul
@@ -128,7 +129,8 @@ func newBench(t *testing.T, ttl time.Duration) *bench {
 		t.Fatal(err)
 	}
 	b := &bench{pin: fp, rootFile: filepath.Join(dir, "root.crt"), auth: &fakeAuth{}, store: store, audit: &audit.Memory{},
-		dir: filepath.Join(t.TempDir(), "cloison"), profile: "localhost", tty: true}
+		enclaves: filepath.Join(dir, "enclaves.json"),
+		dir:      filepath.Join(t.TempDir(), "cloison"), profile: "localhost", tty: true}
 	srv := &api.Server{
 		Auth: b.auth, Sessions: store,
 		PerOrigin: ratelimit.New(3, 5*time.Minute), PerUser: ratelimit.New(10, 5*time.Minute),
@@ -138,7 +140,7 @@ func newBench(t *testing.T, ttl time.Duration) *bench {
 			},
 			SyncFunc: func() (bool, bool) { return true, true },
 			HostFunc: func() (string, error) { return "gw1.exemple.internal", nil }},
-		Audit: b.audit,
+		Audit: b.audit, EnclavesFile: b.enclaves,
 	}
 	if err := os.WriteFile(filepath.Join(dir, "os-release"),
 		[]byte("NAME=CloisonOS\nVERSION_ID=0.0.1\nVARIANT=Flex\nFREEBSD_VERSION=15.2-RELEASE\n"), 0o644); err != nil {

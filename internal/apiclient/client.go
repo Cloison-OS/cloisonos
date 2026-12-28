@@ -39,8 +39,9 @@ import (
 	"github.com/Cloison-OS/cloisonos/internal/apiv0"
 )
 
-// MaxBody borne le corps des réponses lues.
-const MaxBody = 64 << 10
+// MaxBody borne le corps des réponses lues ; une page d'interfaces chargées
+// d'adresses peut dépasser 64 Kio.
+const MaxBody = 1 << 20
 
 // ErrPin signale une racine dont l'empreinte n'est pas celle épinglée, ou une
 // API qui ne présente pas de racine.
@@ -183,6 +184,34 @@ type Status struct {
 	} `json:"dns"`
 	MachineID string `json:"machine_id"`
 	VMUUID    string `json:"vm_uuid"`
+}
+
+// Enclave est un élément de GET /api/v0/enclaves.
+type Enclave struct {
+	ID     uint32 `json:"id"`
+	Name   string `json:"name"`
+	Status struct {
+		State      string    `json:"state"` // up, failed, unknown
+		Error      string    `json:"error"`
+		Interfaces []string  `json:"interfaces"`
+		ObservedAt time.Time `json:"observed_at"` // zéro : aucun constat
+	} `json:"status"`
+}
+
+// Interface est un élément de GET /api/v0/interfaces.
+type Interface struct {
+	Name    string `json:"name"`
+	Enclave struct {
+		ID   uint32 `json:"id"`
+		Name string `json:"name"`
+	} `json:"enclave"`
+	Status struct {
+		Up         bool      `json:"up"`
+		Link       bool      `json:"link"`
+		MAC        string    `json:"mac"`
+		Addresses  []string  `json:"addresses"`
+		ObservedAt time.Time `json:"observed_at"`
+	} `json:"status"`
 }
 
 // ErrStatusDisabled : état minimal désactivé par l'exploitant (status.public) ;
@@ -473,6 +502,70 @@ func (c *Client) Status(ctx context.Context, token string) (Status, []byte, erro
 	}
 	raw, err := c.get(ctx, apiv0.PathStatus, token, &s, others...)
 	return s, raw, err
+}
+
+// Enclaves rend toutes les Enclaves, et le JSON {"items": […]} de l'ensemble.
+func (c *Client) Enclaves(ctx context.Context, token string) ([]Enclave, []byte, error) {
+	return list[Enclave](ctx, c, apiv0.PathEnclaves, token)
+}
+
+// Enclave rend l'Enclave désignée par ref (nom, UUID ou identifiant).
+func (c *Client) Enclave(ctx context.Context, token, ref string) (Enclave, []byte, error) {
+	var e Enclave
+	raw, err := c.get(ctx, apiv0.PathEnclaves+"/"+url.PathEscape(ref), token, &e)
+	return e, raw, err
+}
+
+// Interfaces rend toutes les interfaces, et le JSON {"items": […]} de l'ensemble.
+func (c *Client) Interfaces(ctx context.Context, token string) ([]Interface, []byte, error) {
+	return list[Interface](ctx, c, apiv0.PathInterfaces, token)
+}
+
+// Interface rend l'interface désignée par ref.
+func (c *Client) Interface(ctx context.Context, token, ref string) (Interface, []byte, error) {
+	var i Interface
+	raw, err := c.get(ctx, apiv0.PathInterfaces+"/"+url.PathEscape(ref), token, &i)
+	return i, raw, err
+}
+
+// maxPages borne le parcours d'une collection : une API défaillante ne fait pas
+// tourner la CLI sans fin.
+const maxPages = 1000
+
+// list lit toutes les pages d'une collection (A32.19).
+func list[T any](ctx context.Context, c *Client, path, token string) ([]T, []byte, error) {
+	all := struct {
+		Items []json.RawMessage `json:"items"`
+	}{Items: []json.RawMessage{}}
+	next := ""
+	for range maxPages {
+		p := path
+		if next != "" {
+			p += "?cursor=" + url.QueryEscape(next)
+		}
+		var page struct {
+			Items      []json.RawMessage `json:"items"`
+			NextCursor string            `json:"next_cursor"`
+		}
+		if _, err := c.get(ctx, p, token, &page); err != nil {
+			return nil, nil, err
+		}
+		all.Items = append(all.Items, page.Items...)
+		if next = page.NextCursor; next == "" {
+			raw, err := json.Marshal(all)
+			if err != nil {
+				return nil, nil, err
+			}
+			out := make([]T, len(all.Items))
+			for i, it := range all.Items {
+				if err := json.Unmarshal(it, &out[i]); err != nil {
+					return nil, nil, fmt.Errorf("réponse de %s illisible", apiv0.Base+path)
+				}
+			}
+			return out, raw, nil
+		}
+	}
+	return nil, nil, fmt.Errorf("%s : trop de pages", apiv0.Base+path)
 }
 
 // get lit une ressource ; others : statuts admis en plus de 200.

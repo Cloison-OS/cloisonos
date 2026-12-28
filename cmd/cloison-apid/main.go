@@ -31,6 +31,7 @@ import (
 	"github.com/Cloison-OS/cloisonos/internal/api"
 	"github.com/Cloison-OS/cloisonos/internal/audit"
 	"github.com/Cloison-OS/cloisonos/internal/authd"
+	"github.com/Cloison-OS/cloisonos/internal/enclavestate"
 	"github.com/Cloison-OS/cloisonos/internal/flavor"
 	"github.com/Cloison-OS/cloisonos/internal/initstate"
 	"github.com/Cloison-OS/cloisonos/internal/listener"
@@ -66,6 +67,7 @@ func main() {
 		vmUUID     = flag.String("vm-uuid", "", "UUID SMBIOS du système (machine virtuelle), rendu par status avec une session ; lu par le script rc, l'utilisateur de l'API ne pouvant pas lire kenv")
 		stCode     = flag.String("status-unhealthy-code", "503", "status.unhealthy_code : statut HTTP de status quand l'état est unhealthy, 503 ou 200")
 		stPublic   = flag.String("status-public", "true", "status.public : état minimal rendu sans session, true ou false (204 sans corps)")
+		enclFile   = flag.String("enclaves", enclavestate.Path, "fichier d'état des Enclaves, écrit par l'outil qui les crée ; absent : image sans Enclaves")
 		initMarker = flag.String("initialized", initstate.DefaultMarker, "marqueur de l'appliance initialisée (compte initial créé sur la console) ; API fermée sans lui")
 		showVer    = flag.Bool("version", false, "affiche la version")
 	)
@@ -176,20 +178,29 @@ func main() {
 	}
 
 	state := &status.Source{OSRelease: *osRelease, Flavor: string(fl), DNSServer: *dnsServer, DNSProbe: *dnsProbe, NTPSocket: *ntpSocket,
-		MachineIDFile: *machineID, VMUUID: uuid,
-		Changed: func(from string, now status.Public) {
-			aud.Event("status.changed", "from", from, "to", now.Status, "dns", now.Components.DNS, "ntp", now.Components.NTP)
+		MachineIDFile: *machineID, VMUUID: uuid, EnclavesFile: *enclFile,
+		Changed: func(from string, now status.Status) {
+			kv := []string{"from", from, "to", now.Status, "dns", now.Components.DNS, "ntp", now.Components.NTP}
+			if now.Components.Enclaves != "" {
+				kv = append(kv, "enclaves", now.Components.Enclaves)
+			}
+			if now.EnclavesCause != "" {
+				kv = append(kv, "enclaves_cause", now.EnclavesCause)
+				log.Printf("Enclaves : %s", now.EnclavesCause) // l'audit tronque ses valeurs
+			}
+			aud.Event("status.changed", kv...)
 		}}
 
 	srv := &api.Server{
-		Auth:      &authd.Client{Socket: *authdSock, Timeout: 10 * time.Second},
-		Sessions:  store,
-		PerOrigin: ratelimit.New(10, 5*time.Minute),
-		PerUser:   ratelimit.New(10, 5*time.Minute),
-		Status:    state,
-		Audit:     aud,
-		Floor:     *floor,
-		Ready:     gate.Open,
+		Auth:         &authd.Client{Socket: *authdSock, Timeout: 10 * time.Second},
+		Sessions:     store,
+		PerOrigin:    ratelimit.New(10, 5*time.Minute),
+		PerUser:      ratelimit.New(10, 5*time.Minute),
+		Status:       state,
+		EnclavesFile: *enclFile,
+		Audit:        aud,
+		Floor:        *floor,
+		Ready:        gate.Open,
 		// Interface web embarquée dans le binaire (cloisonos#22) : aucun répertoire
 		// à servir, rien à activer ni à remplacer sur l'appliance.
 		Web:                 webui.Handler(),

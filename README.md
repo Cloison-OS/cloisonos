@@ -40,6 +40,8 @@ Toutes les routes sont sous **`/api/v0/`** (révision A32 de l'API, #46 ; [réf�
 | `DELETE /api/v0/session` | déconnexion |
 | `GET /api/v0/whoami` | compte, second facteur utilisé, expiration |
 | `GET /api/v0/status` | **publique** : état de santé minimal sans session ; avec une session, version, flavor, heure (synchronisation du noyau, ADR-0030), résolveur DNS (validation DNSSEC, ADR-0031), identifiant de machine et UUID de la machine virtuelle (voir « Route d'état ») |
+| `GET /api/v0/enclaves`, `GET /api/v0/enclaves/{enclave}` | Enclaves, en lecture seule (A46, voir « Enclaves et interfaces ») |
+| `GET /api/v0/interfaces`, `GET /api/v0/interfaces/{interface}` | interfaces, en lecture seule : Enclave d'attribution, état, adresses |
 | `GET /api/v0/enclaves/automatic` | objets automatiques (alias et règles en lecture seule), regroupés par parent (ADR-0034) |
 | `GET /api/v0/enclaves/{enclave}/automatic` | ceux d'une Enclave |
 | `GET /api/v0/enclaves/{enclave}/tunnels/{tunnel}/automatic` | ceux d'un tunnel |
@@ -55,14 +57,15 @@ go generate ./apispec
 
 - **Sans session** : `{"status":"healthy","name":"gw1","components":{"dns":"healthy","ntp":"healthy"}}` et rien d'autre ; `name` est le nom court, jamais le nom complet. **Avec une session** : le détail en plus. Une session présentée mais inconnue, expirée ou mal formée reçoit `401`, jamais l'état minimal.
 - **Codes** : `200` si `healthy` ou `degraded` ; `503` si `unhealthy`, avec le corps JSON de l'état (`application/json`) et `Retry-After: 30`. Le `503 not_initialized` s'en distingue par son type (`application/problem+json`) et son `code`.
-- **Composants**, tous deux clés. `unhealthy` désigne un défaut **du nœud lui-même** ; une panne extérieure (résolveurs DoT, serveurs NTS, réseau amont) donne au pire `degraded`, donc `200`, quelle que soit sa durée : elle ne sort pas tous les nœuds d'un pool en même temps.
+- **Composants**, tous clés ; `enclaves` ne figure que dans le détail, et seulement si l'appliance a un état des Enclaves, mais compte dans l'état global. `unhealthy` désigne un défaut **du nœud lui-même** ; une panne extérieure (résolveurs DoT, serveurs NTS, réseau amont) donne au pire `degraded`, donc `200`, quelle que soit sa durée : elle ne sort pas tous les nœuds d'un pool en même temps.
 
   | Composant | `healthy` | `degraded` | `unhealthy` |
   |---|---|---|---|
   | `dns` | réponse validée par DNSSEC | réponse non validée, `SERVFAIL`, résolution sans réponse ; résolveur local muet depuis moins de 2 min | résolveur local muet depuis 2 min |
   | `ntp` | horloge synchronisée (noyau) | non synchronisée ou état inconnu ; démon de temps arrêté depuis moins de 2 min | démon de temps arrêté depuis 2 min |
+  | `enclaves` | toutes en place | Enclave en échec depuis moins de 2 min ; fichier d'état invalide, incomplet ou disparu | au moins une Enclave en échec depuis 2 min |
 
-  État global : `unhealthy` si l'un l'est, `healthy` si les deux le sont, `degraded` sinon. Chaque changement est journalisé (`status.changed`).
+  État global : `unhealthy` si l'un l'est, `healthy` si tous le sont, `degraded` sinon. Chaque changement est journalisé (`status.changed`).
 - **Mesures** : le nom sondé (`-dns-probe`), puis, s'il reste sans réponse, `localhost` sans récursion, qu'unbound sert lui-même : seul ce second silence met le résolveur local en cause. Démon de temps : connexion au socket d'observation de ntpd-rs (`-ntp-socket`, défaut `/var/run/ntpd-rs/observe`, ouvert à tous en lecture) ; socket absent ou connexion refusée, il est arrêté ; tout autre échec ne prouve rien et ne compte pas.
 - **Coût borné** : les relevés se font en arrière-plan, toutes les 10 s ; une requête lit le dernier, sans sonde, sans `cloison-authd`, sans toucher à la limite des connexions.
 - **Réglages** (options du démon, posées par `rc.conf` ; toute autre valeur empêche le démarrage) :
@@ -73,6 +76,13 @@ go generate ./apispec
   | `status.public` | `-status-public` | `true` (défaut) ; `false` : `204` sans corps à toute requête sans session |
 
 - `-machine-id` (défaut `/etc/machine-id`) et `-vm-uuid` (UUID SMBIOS, lu par le script rc : l'utilisateur de l'API n'a pas accès à `kenv`) donnent les identifiants du détail.
+
+**Enclaves et interfaces** (ADR-0025, A46, #38, paquet `internal/enclaves`) : lecture seule, avec une session ; toute autre méthode reçoit `405`. Source : le fichier d'état qu'écrit l'outil de création (`-enclaves`, défaut `/var/run/cloison/enclaves/state.json`, paquet `internal/enclavestate`), relu à chaque requête et contrôlé en entier, une partie de son contenu venant des jails.
+
+- **Fichier absent** (image sans Enclaves, ou création pas encore passée) : `system`, `mgmt` et `edge` sont rendues à l'état `unknown` ; les interfaces ne sont pas connues, `503 enclaves_unavailable` plutôt qu'une liste vide. **Fichier illisible ou invalide** : `503 enclaves_unavailable` sur les quatre routes, cause au journal (`status.changed`, `enclaves_cause`).
+- **Ancienneté** : `observed_at` donne la date du constat ; l'API ne sait pas dire si elle est antérieure au démarrage en cours.
+- **Pagination** (A32.19) : `?limit=` (100 par défaut, 1 000 au plus), `?cursor=` (`next_cursor` de la page précédente). Ni filtre ni tri pour l'instant ; tout autre paramètre : `400 invalid_parameter`.
+- **Pas encore rendus** : UUID, sélecteur appliqué (absents du fichier d'état) et classes d'adresses (politique de l'ADR-0037, J3).
 
 **Désignation** (A32.1 à A32.4, paquet `internal/naming`) : un objet se désigne dans son parent par son **nom**, son **UUID** (forme longue de 36 caractères ou courte de 32, majuscules admises en entrée) ou son **identifiant numérique** (décimal sans zéro de tête, 0 à 65 535 pour les Enclaves et les tunnels, qui portent une ancre pf). `/api/v0/enclaves/edge/tunnels/paris/automatic`, `/api/v0/enclaves/2/tunnels/117/automatic` et `/api/v0/enclaves/<uuid court>/tunnels/<uuid>/automatic` peuvent désigner la même ressource ; les réponses rendent toujours l'UUID en forme longue, en minuscules, et l'audit porte identifiant et UUID. Un nom compte 1 à 31 caractères (minuscules, chiffres, `-`, `_`), commence par une lettre et n'est jamais un mot réservé (`automatic`, `status`, et les noms des collections : `enclaves`, `interfaces`, `tunnels`, `clients`, `perimeters`, `bindings`, `service-accounts`, `certificates`) : les trois formes ne se recouvrent jamais. Désignation illisible : `400 invalid_reference` ; mot réservé : `400 reserved_name` ; objet inconnu : `404`.
 
@@ -86,7 +96,7 @@ go generate ./apispec
 | 404, 405 | `not_found`, `method_not_allowed` |
 | 413, 415 | `payload_too_large` (avec `max_bytes`, la limite dépassée), `unsupported_media_type` (`application/json` exigé) |
 | 429 | `too_many_attempts` |
-| 503 | `not_initialized` (appliance non initialisée), `auth_unavailable` (`cloison-authd` indisponible) |
+| 503 | `not_initialized` (appliance non initialisée), `auth_unavailable` (`cloison-authd` indisponible), `enclaves_unavailable` (état des Enclaves absent ou invalide) |
 
 **Tailles des corps** (A32.20) : 4 Kio pour la session, 64 Kio pour un objet, 2 Mio pour une opération groupée ; au-delà, `413 payload_too_large`. Avant le routage et l'authentification, sur tout chemin (API et interface web) : **64 Kio au plus sans en-tête de groupe** ; seuls `CloisonOS-API-Force-Create: true` ou `CloisonOS-API-Force-Delete: true` (A32.13) ouvrent la limite, jusqu'au **plafond absolu compilé de 2 Mio**. Refus sur la seule longueur annoncée, sinon lecture coupée à la limite (`Content-Length` absent ou faux compris) ; ce contrôle passe avant le `503 not_initialized`. Un en-tête de groupe sur une route qui n'en admet pas n'ouvre rien : la limite de la route s'applique.
 
@@ -428,6 +438,7 @@ Racine de l'appliance enregistrée pour 10.0.3.15 (empreinte AA:BB:…) : -finge
 Profil demo0 créé et devenu le profil courant (API 10.0.3.15:443, nom vérifié 10.0.3.15, compte alice) : les commandes suivantes n'ont plus besoin d'options.
 $ cloison status                     # profil courant : ni -api, ni -fingerprint, ni -user
 $ cloison -public status             # état de santé seul, sans session ni identifiants
+$ cloison enclave list               # puis : enclave show mgmt, interface list, interface show vtnet1 ; -json admis
 $ cloison whoami
 $ cloison login                      # compte du profil, seules phrase et code sont demandés
 $ cloison logout                     # révoque le jeton côté API, puis supprime son fichier ; le profil reste

@@ -52,6 +52,7 @@ import (
 	"github.com/Cloison-OS/cloisonos/apispec"
 	"github.com/Cloison-OS/cloisonos/internal/apiv0"
 	"github.com/Cloison-OS/cloisonos/internal/certinfo"
+	"github.com/Cloison-OS/cloisonos/internal/enclavestate"
 	"github.com/Cloison-OS/cloisonos/internal/initstate"
 	"github.com/Cloison-OS/cloisonos/internal/proxyproto"
 )
@@ -77,6 +78,7 @@ type env struct {
 	recovery           map[string][]string
 	roots              *x509.CertPool // racine de l'appliance, seule ancre de confiance
 	root               *x509.Certificate
+	enclaves           string // fichier d'état des Enclaves
 	created            []func()
 }
 
@@ -257,7 +259,20 @@ func setup(t *testing.T) *env {
 		InitializedAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
-	apid := exec.Command(e.apid, "-socket", filepath.Join(runDir, "api.sock"), "-socket-group", relayer, "-authd", authdSock,
+	// État des Enclaves, écrit par root comme le fait l'outil de création, lisible par le
+	// groupe de l'API seulement : le code servi le lit sans privilège.
+	enclDir := filepath.Join(e.dir, "enclaves")
+	e.enclaves = filepath.Join(enclDir, "state.json")
+	_ = os.Mkdir(enclDir, 0o750)
+	_ = os.Chown(enclDir, 0, gid)
+	if err := enclavestate.Write(e.enclaves, &enclavestate.File{Version: enclavestate.Version, UpdatedAt: time.Now(),
+		Enclaves: []enclavestate.Enclave{{ID: 0, Name: enclavestate.System, Status: enclavestate.Up},
+			{ID: 1, Name: enclavestate.Mgmt, Status: enclavestate.Up, Interfaces: []enclavestate.Interface{{Name: "vtnet1",
+				MAC: "52:54:00:12:34:57", Up: true, Addresses: []netip.Prefix{netip.MustParsePrefix("10.0.3.15/24")}}}},
+			{ID: 2, Name: enclavestate.Edge, Status: enclavestate.Up}}}); err != nil {
+		t.Fatal(err)
+	}
+	apid := exec.Command(e.apid, "-enclaves", e.enclaves, "-socket", filepath.Join(runDir, "api.sock"), "-socket-group", relayer, "-authd", authdSock,
 		"-data", apiDir, "-flavor", flavorFile, "-initialized", marker,
 		"-secretd", e.secretSock(), "-os-release", "/var/run/os-release", "-vm-uuid", strings.ToUpper(e2eVMUUID))
 	apid.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid),
@@ -574,6 +589,53 @@ func TestEndToEnd(t *testing.T) {
 		if r.body["vm_uuid"] != e2eVMUUID {
 			t.Fatalf("vm_uuid %v", r.body["vm_uuid"])
 		}
+	})
+	t.Run("Enclaves et interfaces", func(t *testing.T) {
+		if fi, err := os.Stat(e.enclaves); err != nil || fi.Mode().Perm() != 0o640 {
+			t.Fatalf("fichier d'état : %v %v", fi, err)
+		}
+		r := e.call(t, c, "GET", "/enclaves", token, nil)
+		if items, _ := r.body["items"].([]any); r.code != 200 || len(items) != 3 {
+			t.Fatalf("%d %v", r.code, r.body)
+		}
+		r = e.call(t, c, "GET", "/enclaves/1", token, nil)
+		if st, _ := r.body["status"].(map[string]any); r.code != 200 || r.body["name"] != "mgmt" || st["state"] != "up" {
+			t.Fatalf("%d %v", r.code, r.body)
+		}
+		r = e.call(t, c, "GET", "/interfaces/vtnet1", token, nil)
+		if enc, _ := r.body["enclave"].(map[string]any); r.code != 200 || enc["name"] != "mgmt" {
+			t.Fatalf("%d %v", r.code, r.body)
+		}
+		for _, p := range []string{"/enclaves", "/enclaves/mgmt", "/interfaces", "/interfaces/vtnet1"} {
+			if r := e.call(t, c, "GET", p, "", nil); r.code != 401 {
+				t.Errorf("%s sans session : %d", p, r.code)
+			}
+			if r := e.call(t, c, "DELETE", p, token, nil); r.code != 405 || r.header.Get("Allow") != "GET, HEAD" {
+				t.Errorf("DELETE %s : %d %v", p, r.code, r.header)
+			}
+		}
+		r = e.call(t, c, "GET", "/status", token, nil)
+		if comp, _ := r.body["components"].(map[string]any); comp["enclaves"] != "healthy" {
+			t.Errorf("status : %v", r.body)
+		}
+		// Fichier retiré, puis invalide : jamais une liste d'interfaces vide.
+		good, err := os.ReadFile(e.enclaves)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Rename(e.enclaves, e.enclaves+".hors")
+		if r := e.call(t, c, "GET", "/interfaces", token, nil); r.code != 503 || r.body["code"] != apiv0.CodeEnclavesUnavailable {
+			t.Errorf("sans fichier : %d %v", r.code, r.body)
+		}
+		if r := e.call(t, c, "GET", "/enclaves", token, nil); r.code != 200 {
+			t.Errorf("sans fichier : %d %v", r.code, r.body)
+		}
+		_ = os.Rename(e.enclaves+".hors", e.enclaves)
+		_ = os.WriteFile(e.enclaves, []byte("{"), 0o640)
+		if r := e.call(t, c, "GET", "/enclaves", token, nil); r.code != 503 || r.body["code"] != apiv0.CodeEnclavesUnavailable {
+			t.Errorf("fichier invalide : %d %v", r.code, r.body)
+		}
+		_ = os.WriteFile(e.enclaves, good, 0o640)
 	})
 	t.Run("spécification OpenAPI", func(t *testing.T) {
 		if r := e.call(t, c, "GET", apiv0.PathOpenAPI, "", nil); r.code != 401 || r.body["code"] != apiv0.CodeUnauthenticated {

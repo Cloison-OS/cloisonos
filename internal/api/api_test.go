@@ -1137,7 +1137,7 @@ func TestProblemTypes(t *testing.T) {
 			t.Errorf("%s : %s", c, got)
 		}
 	}
-	if apiv0.ProblemBase != "https://cloison-os.fr/api/problemes/" || len(seen) != 17 {
+	if apiv0.ProblemBase != "https://cloison-os.fr/api/problemes/" || len(seen) != 18 {
 		t.Errorf("base %s, %d codes", apiv0.ProblemBase, len(seen))
 	}
 }

@@ -393,6 +393,13 @@ func TestCLIThroughRelay(t *testing.T) {
 			}
 		}
 
+		for cmd, want := range map[string]string{"enclave list": "1   mgmt    en place  vtnet1", "enclave show edge": "Identifiant : 2",
+			"interface list": "10.0.3.15/24", "interface show vtnet1": "Enclave   : mgmt (1)", "-json interface list": `{"items":[{"name":"vtnet1"`} {
+			if r = run(t, "", strings.Fields(cmd)...); r.code != 0 || r.errOut != "" || !strings.Contains(r.out, want) {
+				t.Errorf("%s : code %d\n%s", cmd, r.code, r.out)
+			}
+		}
+
 		// Profil seul, sans aucune option : même API, même session.
 		b.bare = true
 		for _, cmd := range []string{"whoami", "status"} {

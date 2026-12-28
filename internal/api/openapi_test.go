@@ -118,7 +118,8 @@ func TestRoutesMatchSpec(t *testing.T) {
 	// Garde-fou du test lui-même : toutes les routes du référentiel (§ 7).
 	for _, want := range []string{"POST /api/v0/session", "DELETE /api/v0/session", "GET /api/v0/whoami",
 		"GET /api/v0/status", "GET /api/v0/enclaves/automatic", "GET /api/v0/enclaves/{enclave}/automatic",
-		"GET /api/v0/enclaves/{enclave}/tunnels/{tunnel}/automatic", "GET /api/v0/openapi.json"} {
+		"GET /api/v0/enclaves/{enclave}/tunnels/{tunnel}/automatic", "GET /api/v0/openapi.json",
+		"GET /api/v0/enclaves", "GET /api/v0/enclaves/{enclave}", "GET /api/v0/interfaces", "GET /api/v0/interfaces/{interface}"} {
 		if !slices.Contains(registered, want) {
 			t.Errorf("route %s absente", want)
 		}
@@ -137,7 +138,7 @@ func TestSpecRoutesReachHandlers(t *testing.T) {
 		rel := strings.TrimPrefix(path, apiv0.Base)
 		op := get(d, "paths", rel, strings.ToLower(method))
 		sec, _ := get(op, "security").([]any)
-		concrete := strings.NewReplacer("{enclave}", "edge", "{tunnel}", "1").Replace(path)
+		concrete := strings.NewReplacer("{enclave}", "edge", "{tunnel}", "1", "{interface}", "vtnet1").Replace(path)
 		w := hz.do(method, concrete, "", "")
 		var p apiv0.Problem
 		_ = json.Unmarshal(w.Body.Bytes(), &p)

@@ -30,6 +30,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -163,8 +164,13 @@ type Whoami struct {
 	ExpiresAt         time.Time `json:"expires_at"`
 }
 
-// Status est la réponse de GET /api/v0/status.
+// Status est la réponse de GET /api/v0/status : état global (healthy, degraded,
+// unhealthy), nom court et composants ; le reste avec une session seulement.
 type Status struct {
+	Status     string            `json:"status"`
+	Name       string            `json:"name"`
+	Components map[string]string `json:"components"`
+
 	Product  string    `json:"product"`
 	Version  string    `json:"version"`
 	Flavor   string    `json:"flavor"`
@@ -175,7 +181,13 @@ type Status struct {
 		State string `json:"state"`
 		Probe string `json:"probe"`
 	} `json:"dns"`
+	MachineID string `json:"machine_id"`
+	VMUUID    string `json:"vm_uuid"`
 }
+
+// ErrStatusDisabled : état minimal désactivé par l'exploitant (status.public) ;
+// l'API répond, sans rien dire sans session.
+var ErrStatusDisabled = errors.New("l'API répond, mais ne rend pas son état sans session (status.public désactivé)")
 
 // Endpoint est une API désignée par l'administrateur : adresse et nom vérifié.
 type Endpoint struct {
@@ -352,8 +364,9 @@ func (c *Client) ensure(ctx context.Context) error {
 	return nil
 }
 
-// do envoie une requête ; le corps brut de la réponse est renvoyé si elle réussit.
-func (c *Client) do(ctx context.Context, method, path, token string, in any, want int) ([]byte, error) {
+// do envoie une requête ; le corps brut de la réponse est renvoyé si son statut est
+// l'un de want et si ce n'est pas une erreur RFC 9457.
+func (c *Client) do(ctx context.Context, method, path, token string, in any, want ...int) ([]byte, error) {
 	var body io.Reader
 	if in != nil {
 		b, err := json.Marshal(in)
@@ -393,12 +406,18 @@ func (c *Client) do(ctx context.Context, method, path, token string, in any, wan
 	if len(raw) > MaxBody {
 		return nil, errors.New("réponse de l'API trop longue")
 	}
-	if resp.StatusCode == want {
+	mt, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if resp.StatusCode == http.StatusNoContent && slices.Contains(want, resp.StatusCode) {
+		return nil, nil
+	}
+	// Un 503 de status porte l'état (application/json) ou une erreur (not_initialized,
+	// passerelle) : hors 2xx, seul un corps application/json est une réponse.
+	if slices.Contains(want, resp.StatusCode) && (resp.StatusCode < 300 || mt == "application/json") {
 		return raw, nil
 	}
 	e := &Error{Status: resp.StatusCode}
 	var p apiv0.Problem
-	if mt, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type")); mt == apiv0.ProblemType && json.Unmarshal(raw, &p) == nil {
+	if mt == apiv0.ProblemType && json.Unmarshal(raw, &p) == nil {
 		e.Kind, e.Message, e.Fields = p.Code, p.Detail, p.Errors
 		if e.Message == "" {
 			e.Message = p.Title
@@ -443,17 +462,27 @@ func (c *Client) Whoami(ctx context.Context, token string) (Whoami, []byte, erro
 	return w, raw, err
 }
 
-// Status renvoie la réponse décodée et son corps brut.
+// Status renvoie la réponse décodée et son corps brut : le détail avec un jeton,
+// l'état minimal sans (token vide). Un état unhealthy (503 avec l'état dans le corps)
+// est une réponse, pas une erreur.
 func (c *Client) Status(ctx context.Context, token string) (Status, []byte, error) {
 	var s Status
-	raw, err := c.get(ctx, apiv0.PathStatus, token, &s)
+	others := []int{http.StatusServiceUnavailable}
+	if token == "" {
+		others = append(others, http.StatusNoContent)
+	}
+	raw, err := c.get(ctx, apiv0.PathStatus, token, &s, others...)
 	return s, raw, err
 }
 
-func (c *Client) get(ctx context.Context, path, token string, out any) ([]byte, error) {
-	raw, err := c.do(ctx, http.MethodGet, path, token, nil, http.StatusOK)
+// get lit une ressource ; others : statuts admis en plus de 200.
+func (c *Client) get(ctx context.Context, path, token string, out any, others ...int) ([]byte, error) {
+	raw, err := c.do(ctx, http.MethodGet, path, token, nil, append(others, http.StatusOK)...)
 	if err != nil {
 		return nil, err
+	}
+	if raw == nil { // 204
+		return nil, ErrStatusDisabled
 	}
 	if err := json.Unmarshal(raw, out); err != nil {
 		return nil, fmt.Errorf("réponse de %s illisible", apiv0.Base+path)

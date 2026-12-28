@@ -131,7 +131,8 @@ func newBench(t *testing.T, ttl time.Duration) *bench {
 			ProbeFunc: func(context.Context, string, string) status.DNSResult {
 				return status.DNSResult{State: "validated", Probe: "fdn.fr"}
 			},
-			SyncFunc: func() (bool, bool) { return true, true }},
+			SyncFunc: func() (bool, bool) { return true, true },
+			HostFunc: func() (string, error) { return "gw1.exemple.internal", nil }},
 		Audit: b.audit,
 	}
 	if err := os.WriteFile(filepath.Join(dir, "os-release"),
@@ -293,7 +294,8 @@ func TestLoginReuseLogout(t *testing.T) {
 	if r.code != ExitOK || r.errOut != "" {
 		t.Fatalf("status : code %d\n%s", r.code, r.errOut)
 	}
-	for _, want := range []string{"Produit : CloisonOS 0.0.1 (Flex)", "FreeBSD : 15.2-RELEASE", ", synchronisée",
+	for _, want := range []string{"État    : sain (DNS : sain, heure : sain)", "Nom     : gw1\n", "Machine : ", "UUID VM : ",
+		"Produit : CloisonOS 0.0.1 (Flex)", "FreeBSD : 15.2-RELEASE", ", synchronisée",
 		"DNS     : réponse validée par DNSSEC (sonde : fdn.fr)"} {
 		if !strings.Contains(r.out, want) {
 			t.Errorf("status sans %q :\n%s", want, r.out)
@@ -328,6 +330,27 @@ func TestLoginReuseLogout(t *testing.T) {
 	}
 	if r = b.run("", "logout"); r.code != ExitOK || !strings.Contains(r.errOut, "Aucune session ouverte.") {
 		t.Fatalf("second logout : code %d\n%s", r.code, r.errOut)
+	}
+}
+
+// -public : état minimal, sans session, sans identifiants demandés, sans rien
+// garder ; refusé pour une autre commande.
+func TestPublicStatus(t *testing.T) {
+	b := newBench(t, session.DefaultTTL)
+	b.tty = false
+	r := b.run("", "-public", "status")
+	if r.code != ExitOK || r.out != "État    : sain (DNS : sain, heure : sain)\nNom     : gw1\n" {
+		t.Fatalf("code %d\n%s\n%s", r.code, r.out, r.errOut)
+	}
+	r = b.run("", "-public", "-json", "status")
+	if r.code != ExitOK || strings.TrimSpace(r.out) != `{"status":"healthy","name":"gw1","components":{"dns":"healthy","ntp":"healthy"}}` {
+		t.Fatalf("code %d\n%s", r.code, r.out)
+	}
+	if b.auth.calls.Load() != 0 || b.store.Len() != 0 {
+		t.Fatal("connexion pour un état public")
+	}
+	if r = b.run("", "-public", "whoami"); r.code != ExitUsage {
+		t.Fatalf("-public whoami : code %d", r.code)
 	}
 }
 

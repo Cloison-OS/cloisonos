@@ -4,7 +4,7 @@
     "title": "API CloisonOS",
     "version": "v0",
     "summary": "Administration de l'appliance CloisonOS (routeur et pare-feu FreeBSD durci).",
-    "description": "API de l'appliance CloisonOS, version v0 (instable jusqu'au MVP, ADR-0038). Cette spécification est produite depuis le code Go (types, déclarations de routes et de contraintes) et fait foi pour les schémas ; le référentiel des routes (dépôt docs, docs/architecture/api-routes.md) fait foi pour les statuts et les arbitrages.\n\nFrontière : toutes les routes sont sous /api/v0/. Tout chemin sous /api/ relève de l'API (erreurs RFC 9457, CSP fermée, Cache-Control: no-store) ; l'interface web (GET / et ses fichiers statiques) est servie à la racine, hors de cette spécification. Une route GET admet aussi HEAD. Une autre méthode sur un chemin connu reçoit 405 method_not_allowed avec Allow ; un chemin inconnu, 404 not_found.\n\nDésignation (A32.1 à A32.4) : un objet se désigne dans son parent par son nom, son UUID v7 (forme longue ou courte, casse indifférente en entrée ; rendu toujours en forme longue minuscule) ou son identifiant numérique.\n\nCorps (A32.20, ADR-0041) : application/json seulement, charset=utf-8 toléré (415 sinon). I-JSON strict (RFC 7493), 400 invalid_body sinon : UTF-8 valide sans BOM, aucun octet nul, clé en double refusée, racine objet, rien après elle, entiers décimaux de ±(2^53-1) sans exposant ni -0, aucun champ inconnu, clés au motif ^[a-z][a-z0-9_]{0,62}$ (jamais __proto__, constructor ni prototype), 16 niveaux, 64 clés par objet et 1 000 éléments par tableau au plus (opération groupée : tableau de premier niveau borné par la taille du corps). Valeur hors du schéma : 400 invalid_field ; null n'est admis nulle part. La longueur d'une chaîne reçue se compte en octets UTF-8 (x-cloison-max-bytes), maxLength en caractères : les deux sont tenus. Tailles : 4 Kio pour la session, 64 Kio pour un objet, 2 Mio pour une opération groupée ; aucun corps de plus de 64 Kio sans en-tête d'opération groupée (CloisonOS-API-Force-Create: true ou CloisonOS-API-Force-Delete: true, valeur insensible à la casse), plafond absolu compilé de 2 Mio ; contrôle avant le routage et l'authentification, 413 payload_too_large avec max_bytes. Un en-tête de groupe sur une route qui n'admet pas d'opération groupée n'ouvre rien. Aucune route v0 n'admet encore d'opération groupée (en-têtes déclarés dans components/parameters). Dates RFC 3339 UTC, durées ISO 8601, binaire en base64url.\n\nEn-têtes (A43) : standard quand une norme existe ; sinon CloisonOS-<DOMAINE>-<Nom>, jamais X- (RFC 6648). Noms insensibles à la casse (RFC 9110), forme canonique donnée ici. Seuls CloisonOS-API-Force-Create, CloisonOS-API-Force-Delete et CloisonOS-API-CSRF-Token viennent d'un client ; tout autre en-tête CloisonOS-* (CloisonOS-HTTP-* et CloisonOS-ALLOY-*, réservés à nos services, compris ; CloisonOS-API-Version tant que les révisions ne sont pas servies), ou l'un d'eux répété, reçoit 400 invalid_header (son nom dans errors[].parameter), sur tout chemin, après le contrôle des tailles et avant le routage et l'authentification. Les anciens noms X-Force-Create, X-Force-Delete et X-CSRF-Token n'ont aucun effet. CORS jamais ouvert : aucun en-tête Access-Control-*, jamais Vary: Origin. Compression : jamais sur une réponse authentifiée qui porte un secret (BREACH) ; aucune réponse n'est compressée aujourd'hui.\n\nErreurs (RFC 9457) : application/problem+json, code stable (seul lu par les clients), type propre à chaque code (lien vers sa page de la base de connaissances ; about:blank pour not_found et method_not_allowed). Appliance non initialisée : toute route reçoit 503 not_initialized (Retry-After: 30), sauf un corps annoncé au-delà de sa limite (413 d'abord) ou un en-tête CloisonOS-* non admis (400 invalid_header d'abord).\n\nAuthentification : jeton Bearer (POST /session, transport bearer), ou cookie de session __Host-cloison-session avec CloisonOS-API-CSRF-Token sur toute méthode non sûre (transport cookie, interface web, A33) ; Authorization l'emporte sur le cookie. Certificat client mTLS des automates : DÉCIDÉ, pas encore accepté.",
+    "description": "API de l'appliance CloisonOS, version v0 (instable jusqu'au MVP, ADR-0038). Cette spécification est produite depuis le code Go (types, déclarations de routes et de contraintes) et fait foi pour les schémas ; le référentiel des routes (dépôt docs, docs/architecture/api-routes.md) fait foi pour les statuts et les arbitrages.\n\nFrontière : toutes les routes sont sous /api/v0/. Tout chemin sous /api/ relève de l'API (erreurs RFC 9457, CSP fermée, Cache-Control: no-store) ; l'interface web (GET / et ses fichiers statiques) est servie à la racine, hors de cette spécification. Une route GET admet aussi HEAD. Une autre méthode sur un chemin connu reçoit 405 method_not_allowed avec Allow ; un chemin inconnu, 404 not_found.\n\nDésignation (A32.1 à A32.4) : un objet se désigne dans son parent par son nom, son UUID v7 (forme longue ou courte, casse indifférente en entrée ; rendu toujours en forme longue minuscule) ou son identifiant numérique.\n\nCorps (A32.20, ADR-0041) : application/json seulement, charset=utf-8 toléré (415 sinon). I-JSON strict (RFC 7493), 400 invalid_body sinon : UTF-8 valide sans BOM, aucun octet nul, clé en double refusée, racine objet, rien après elle, entiers décimaux de ±(2^53-1) sans exposant ni -0, aucun champ inconnu, clés au motif ^[a-z][a-z0-9_]{0,62}$ (jamais __proto__, constructor ni prototype), 16 niveaux, 64 clés par objet et 1 000 éléments par tableau au plus (opération groupée : tableau de premier niveau borné par la taille du corps). Valeur hors du schéma : 400 invalid_field ; null n'est admis nulle part. La longueur d'une chaîne reçue se compte en octets UTF-8 (x-cloison-max-bytes), maxLength en caractères : les deux sont tenus. Tailles : 4 Kio pour la session, 64 Kio pour un objet, 2 Mio pour une opération groupée ; aucun corps de plus de 64 Kio sans en-tête d'opération groupée (CloisonOS-API-Force-Create: true ou CloisonOS-API-Force-Delete: true, valeur insensible à la casse), plafond absolu compilé de 2 Mio ; contrôle avant le routage et l'authentification, 413 payload_too_large avec max_bytes. Un en-tête de groupe sur une route qui n'admet pas d'opération groupée n'ouvre rien. Aucune route v0 n'admet encore d'opération groupée (en-têtes déclarés dans components/parameters). Dates RFC 3339 UTC, durées ISO 8601, binaire en base64url.\n\nEn-têtes (A43) : standard quand une norme existe ; sinon CloisonOS-<DOMAINE>-<Nom>, jamais X- (RFC 6648). Noms insensibles à la casse (RFC 9110), forme canonique donnée ici. Seuls CloisonOS-API-Force-Create, CloisonOS-API-Force-Delete et CloisonOS-API-CSRF-Token viennent d'un client ; tout autre en-tête CloisonOS-* (CloisonOS-HTTP-* et CloisonOS-ALLOY-*, réservés à nos services, compris ; CloisonOS-API-Version tant que les révisions ne sont pas servies), ou l'un d'eux répété, reçoit 400 invalid_header (son nom dans errors[].parameter), sur tout chemin, après le contrôle des tailles et avant le routage et l'authentification. Les anciens noms X-Force-Create, X-Force-Delete et X-CSRF-Token n'ont aucun effet. CORS jamais ouvert : aucun en-tête Access-Control-*, jamais Vary: Origin. Compression : jamais sur une réponse authentifiée qui porte un secret (BREACH) ; aucune réponse n'est compressée aujourd'hui.\n\nErreurs (RFC 9457) : application/problem+json, code stable (seul lu par les clients), type propre à chaque code (lien vers sa page de la base de connaissances ; about:blank pour not_found et method_not_allowed). Appliance non initialisée : toute route reçoit 503 not_initialized (Retry-After: 30), sauf un corps annoncé au-delà de sa limite (413 d'abord) ou un en-tête CloisonOS-* non admis (400 invalid_header d'abord). GET /status a un autre 503, en application/json : l'état unhealthy, avec son corps.\n\nAuthentification : jeton Bearer (POST /session, transport bearer), ou cookie de session __Host-cloison-session avec CloisonOS-API-CSRF-Token sur toute méthode non sûre (transport cookie, interface web, A33) ; Authorization l'emporte sur le cookie. Certificat client mTLS des automates : DÉCIDÉ, pas encore accepté.",
     "license": {
       "name": "BSD-2-Clause",
       "identifier": "BSD-2-Clause"
@@ -743,20 +743,30 @@
       "get": {
         "operationId": "getStatus",
         "summary": "État de l'appliance",
-        "description": "Produit, version, flavor, FreeBSD, heure et DNS. Forme revue par A38.2 (route d'état publique minimale et détail authentifié, cloisonos#57) : cette spécification décrit la forme actuelle.",
+        "description": "Route publique (A38.2), pour les sondes des passerelles et des répartiteurs de charge. Sans session : état minimal (StatusPublic : état global, nom court, état de chaque composant). Avec une session : le détail (Status). Une session présentée mais inconnue, expirée ou mal formée reçoit 401, jamais l'état minimal. État relevé en arrière-plan toutes les 10 s : une requête ne déclenche aucune sonde. État unhealthy : 503 avec le corps JSON de l'état (application/json) et Retry-After: 30, distinct de 503 not_initialized (application/problem+json, code). Réglages de l'exploitant : status.unhealthy_code (503 par défaut, ou 200) et status.public (true par défaut ; false : 204 sans corps à toute requête sans session).",
         "tags": [
           "status"
         ],
         "responses": {
           "200": {
-            "description": "État courant.",
+            "description": "État healthy ou degraded ; état unhealthy aussi si status.unhealthy_code vaut 200.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Status"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/StatusPublic"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Status"
+                    }
+                  ]
                 }
               }
             }
+          },
+          "204": {
+            "description": "Requête sans session, état minimal désactivé (status.public à false)."
           },
           "400": {
             "description": "invalid_header : En-tête CloisonOS-* qu'un client n'a pas à envoyer, ou répété (errors[].parameter : son nom, jamais sa valeur).",
@@ -812,14 +822,25 @@
             }
           },
           "503": {
-            "description": "not_initialized : Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After).",
+            "description": "application/json : état unhealthy, corps de l'état. application/problem+json : not_initialized : Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After).",
             "headers": {
               "Retry-After": {
-                "$ref": "#/components/headers/Retry-After",
-                "description": "Avec not_initialized."
+                "$ref": "#/components/headers/Retry-After"
               }
             },
             "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/StatusPublic"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Status"
+                    }
+                  ]
+                }
+              },
               "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/Problem.not_initialized"
@@ -829,6 +850,7 @@
           }
         },
         "security": [
+          {},
           {
             "bearer": []
           },
@@ -1746,8 +1768,12 @@
       },
       "Status": {
         "type": "object",
-        "description": "État de l'appliance, en lecture seule. Forme revue par A38.2 (référentiel des routes, § 7 ; cloisonos#57).",
+        "description": "État de l'appliance, en lecture seule, rendu avec une session (A38.2).",
         "properties": {
+          "components": {
+            "$ref": "#/components/schemas/StatusComponents",
+            "description": "État de chaque composant."
+          },
           "dns": {
             "$ref": "#/components/schemas/StatusDNS",
             "description": "Sonde du résolveur local (ADR-0031)."
@@ -1760,9 +1786,29 @@
             "type": "string",
             "description": "Version de FreeBSD (os-release FREEBSD_VERSION)."
           },
+          "machine_id": {
+            "type": "string",
+            "description": "Identifiant de machine (/etc/machine-id), tiré au premier démarrage ; absent s'il est illisible.",
+            "pattern": "^[0-9a-f]{32}$"
+          },
+          "name": {
+            "type": "string",
+            "description": "Nom court de l'appliance, jamais le nom complet ; vide si l'hôte n'a pas de nom valide.",
+            "pattern": "^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)?$",
+            "maxLength": 63
+          },
           "product": {
             "type": "string",
             "description": "Nom du produit (os-release NAME) ; vide s'il est illisible."
+          },
+          "status": {
+            "type": "string",
+            "description": "État global : unhealthy si un composant clé l'est, healthy si tous le sont, degraded sinon. unhealthy : réponse 503, ou 200 selon le réglage status.unhealthy_code.",
+            "enum": [
+              "healthy",
+              "degraded",
+              "unhealthy"
+            ]
           },
           "time": {
             "type": "string",
@@ -1781,16 +1827,54 @@
           "version": {
             "type": "string",
             "description": "Version de l'image (os-release VERSION_ID)."
+          },
+          "vm_uuid": {
+            "type": "string",
+            "description": "UUID SMBIOS du système : celui de la machine virtuelle chez un hyperviseur ; absent s'il n'est pas attribué.",
+            "format": "uuid",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          }
+        },
+        "required": [
+          "components",
+          "dns",
+          "flavor",
+          "freebsd",
+          "name",
+          "product",
+          "status",
+          "time",
+          "time_sync",
+          "version"
+        ],
+        "additionalProperties": false
+      },
+      "StatusComponents": {
+        "type": "object",
+        "description": "Composants mesurés, tous clés. unhealthy : défaut du nœud lui-même, qui dure depuis 2 min. Une panne extérieure (résolveurs ou serveurs de temps amont, réseau) donne au pire degraded, quelle que soit sa durée.",
+        "properties": {
+          "dns": {
+            "type": "string",
+            "description": "Résolveur local : healthy, réponse validée par DNSSEC ; degraded, réponse non validée, résolution en échec ou résolveur muet depuis peu ; unhealthy, résolveur local muet, même sur un nom local, depuis 2 min.",
+            "enum": [
+              "healthy",
+              "degraded",
+              "unhealthy"
+            ]
+          },
+          "ntp": {
+            "type": "string",
+            "description": "Heure : healthy, horloge synchronisée ; degraded, synchronisation absente ou inconnue, ou démon de temps arrêté depuis peu ; unhealthy, démon de temps local arrêté depuis 2 min.",
+            "enum": [
+              "healthy",
+              "degraded",
+              "unhealthy"
+            ]
           }
         },
         "required": [
           "dns",
-          "flavor",
-          "freebsd",
-          "product",
-          "time",
-          "time_sync",
-          "version"
+          "ntp"
         ],
         "additionalProperties": false
       },
@@ -1804,7 +1888,7 @@
           },
           "state": {
             "type": "string",
-            "description": "validated : réponse authentifiée DNSSEC ; unvalidated : sans bit AD ; failing : SERVFAIL ou refus ; unreachable : aucune réponse.",
+            "description": "validated : réponse authentifiée DNSSEC ; unvalidated : sans bit AD ; failing : résolution en échec (SERVFAIL, refus ou silence), le résolveur local répond ; unreachable : le résolveur local ne répond pas.",
             "enum": [
               "validated",
               "unvalidated",
@@ -1816,6 +1900,37 @@
         "required": [
           "probe",
           "state"
+        ],
+        "additionalProperties": false
+      },
+      "StatusPublic": {
+        "type": "object",
+        "description": "État de santé minimal, rendu sans session (A38.2).",
+        "properties": {
+          "components": {
+            "$ref": "#/components/schemas/StatusComponents",
+            "description": "État de chaque composant."
+          },
+          "name": {
+            "type": "string",
+            "description": "Nom court de l'appliance, jamais le nom complet ; vide si l'hôte n'a pas de nom valide.",
+            "pattern": "^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)?$",
+            "maxLength": 63
+          },
+          "status": {
+            "type": "string",
+            "description": "État global : unhealthy si un composant clé l'est, healthy si tous le sont, degraded sinon. unhealthy : réponse 503, ou 200 selon le réglage status.unhealthy_code.",
+            "enum": [
+              "healthy",
+              "degraded",
+              "unhealthy"
+            ]
+          }
+        },
+        "required": [
+          "components",
+          "name",
+          "status"
         ],
         "additionalProperties": false
       },
@@ -1931,7 +2046,7 @@
         }
       },
       "Retry-After": {
-        "description": "Délai avant un nouvel essai, en secondes (429 too_many_attempts ; 503 not_initialized : 30).",
+        "description": "Délai avant un nouvel essai, en secondes (429 too_many_attempts ; 503 not_initialized et 503 d'un état unhealthy : 30).",
         "schema": {
           "type": "integer",
           "minimum": 1,

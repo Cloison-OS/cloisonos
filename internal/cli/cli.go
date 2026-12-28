@@ -78,7 +78,8 @@ const usage = `Usage : cloison [options] <commande>
 Commandes :
   login     ouvre une session (compte, phrase de passe, TOTP ou code de secours)
   whoami    compte, second facteur et expiration de la session
-  status    état de l'appliance, en lecture seule
+  status    état de l'appliance, en lecture seule ; « cloison -public status » :
+            état de santé seul, sans session
   logout    révoque la session et supprime son jeton
   forget-root
             oublie la racine enregistrée pour cette API (et sa session locale)
@@ -128,6 +129,7 @@ type app struct {
 	rootKey [sha256.Size]byte // adresse et nom de l'API : sa racine enregistrée
 	user    string
 	json    bool
+	public  bool // status sans session
 	stdin   bool
 	timeout time.Duration
 
@@ -162,6 +164,7 @@ func Run(e Env) int {
 		server  = fs.String("server-name", e.Getenv("CLOISON_SERVER_NAME"), "nom vérifié dans le certificat de l'API, si -api n'en est pas un (ou CLOISON_SERVER_NAME)")
 		user    = fs.String("user", e.Getenv("CLOISON_USER"), "compte local (ou CLOISON_USER ; à défaut, le compte du profil ; demandé sinon)")
 		asJSON  = fs.Bool("json", false, "réponses de whoami, status, profile list et profile show en JSON")
+		public  = fs.Bool("public", false, "status : état de santé minimal, sans session ni identifiants")
 		timeout = fs.Duration("timeout", 30*time.Second, "délai d'une requête")
 	)
 	if stdinCompiled {
@@ -173,7 +176,7 @@ func Run(e Env) int {
 		}
 		return ExitUsage
 	}
-	a.json, a.timeout, a.user = *asJSON, *timeout, *user
+	a.json, a.public, a.timeout, a.user = *asJSON, *public, *timeout, *user
 	if fs.NArg() == 0 || (fs.Arg(0) != "profile" && fs.NArg() != 1) {
 		fs.Usage()
 		return ExitUsage
@@ -190,6 +193,10 @@ func Run(e Env) int {
 	default:
 		fmt.Fprintf(e.Stderr, "cloison : commande inconnue : %s\n\n", clean(cmd))
 		fs.Usage()
+		return ExitUsage
+	}
+	if a.public && cmd != "status" {
+		fmt.Fprintln(e.Stderr, "cloison : -public ne vaut que pour status")
 		return ExitUsage
 	}
 	if *timeout <= 0 || *timeout > 5*time.Minute {
@@ -340,8 +347,8 @@ func Run(e Env) int {
 		code = a.cmdRead(cmd)
 	}
 	// Session rangée par adresse, d'avant les profils, reprise avec succès : le
-	// profil de l'appliance est créé, et la reprend.
-	if a.name == "" && code == ExitOK && cmd != "logout" && a.client.Verified() {
+	// profil de l'appliance est créé, et la reprend. Une sonde (-public) n'en crée pas.
+	if a.name == "" && code == ExitOK && cmd != "logout" && !a.public && a.client.Verified() {
 		if err := a.ensureProfile(""); err != nil {
 			code = a.fail(err)
 		}
@@ -663,6 +670,12 @@ func (a *app) cmdLogin() int {
 // cmdRead : whoami ou status, avec la session gardée ; les identifiants ne sont
 // demandés que si elle manque, a expiré ou est refusée par l'API.
 func (a *app) cmdRead(cmd string) int {
+	if a.public {
+		if err := a.exec(cmd, ""); err != nil {
+			return a.fail(err)
+		}
+		return ExitOK
+	}
 	sess, ok, err := a.stored()
 	if err != nil {
 		return a.fail(err)
@@ -755,10 +768,16 @@ func (a *app) exec(cmd, token string) error {
 		if a.json {
 			return a.raw(raw)
 		}
+		fmt.Fprintf(a.Stdout, "État    : %s (DNS : %s, heure : %s)\nNom     : %s\n", label(health, s.Status),
+			label(health, s.Components["dns"]), label(health, s.Components["ntp"]), orDash(s.Name))
+		if token == "" {
+			return nil
+		}
 		fmt.Fprintf(a.Stdout, "Produit : %s %s (%s)\nFreeBSD : %s\nHeure   : %s, %s\nDNS     : %s (sonde : %s)\n",
 			orDash(s.Product), orDash(s.Version), orDash(s.Flavor), orDash(s.FreeBSD),
 			s.Time.UTC().Format(time.RFC3339), label(timeSync, s.TimeSync),
 			label(dnsState, s.DNS.State), orDash(s.DNS.Probe))
+		fmt.Fprintf(a.Stdout, "Machine : %s\nUUID VM : %s\n", orDash(s.MachineID), orDash(s.VMUUID))
 	}
 	return nil
 }
@@ -769,10 +788,11 @@ func (a *app) raw(b []byte) error {
 }
 
 var (
+	health   = map[string]string{"healthy": "sain", "degraded": "dégradé", "unhealthy": "en défaut"}
 	timeSync = map[string]string{"synchronized": "synchronisée", "unsynchronized": "non synchronisée",
 		"unknown": "synchronisation inconnue"}
 	dnsState = map[string]string{"validated": "réponse validée par DNSSEC", "unvalidated": "réponse non validée",
-		"failing": "résolveur en échec", "unreachable": "résolveur injoignable"}
+		"failing": "résolution en échec", "unreachable": "résolveur local injoignable"}
 )
 
 func label(m map[string]string, v string) string {

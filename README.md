@@ -39,7 +39,7 @@ Toutes les routes sont sous **`/api/v0/`** (révision A32 de l'API, #46 ; [réf�
 | `POST /api/v0/session` | `{user, password, code}` (TOTP ou code de secours) → jeton de 15 min (60 au plus), non renouvelable ; `transport: "cookie"` pour l'interface web (voir plus bas) |
 | `DELETE /api/v0/session` | déconnexion |
 | `GET /api/v0/whoami` | compte, second facteur utilisé, expiration |
-| `GET /api/v0/status` | version, flavor, heure (synchronisation du noyau, ADR-0030), résolveur DNS (validation DNSSEC, ADR-0031) |
+| `GET /api/v0/status` | **publique** : état de santé minimal sans session ; avec une session, version, flavor, heure (synchronisation du noyau, ADR-0030), résolveur DNS (validation DNSSEC, ADR-0031), identifiant de machine et UUID de la machine virtuelle (voir « Route d'état ») |
 | `GET /api/v0/enclaves/automatic` | objets automatiques (alias et règles en lecture seule), regroupés par parent (ADR-0034) |
 | `GET /api/v0/enclaves/{enclave}/automatic` | ceux d'une Enclave |
 | `GET /api/v0/enclaves/{enclave}/tunnels/{tunnel}/automatic` | ceux d'un tunnel |
@@ -50,6 +50,29 @@ Toutes les routes sont sous **`/api/v0/`** (révision A32 de l'API, #46 ; [réf�
 ```sh
 go generate ./apispec
 ```
+
+**Route d'état** (A38.2, #57, paquet `internal/status`) : sonde des passerelles et des répartiteurs de charge.
+
+- **Sans session** : `{"status":"healthy","name":"gw1","components":{"dns":"healthy","ntp":"healthy"}}` et rien d'autre ; `name` est le nom court, jamais le nom complet. **Avec une session** : le détail en plus. Une session présentée mais inconnue, expirée ou mal formée reçoit `401`, jamais l'état minimal.
+- **Codes** : `200` si `healthy` ou `degraded` ; `503` si `unhealthy`, avec le corps JSON de l'état (`application/json`) et `Retry-After: 30`. Le `503 not_initialized` s'en distingue par son type (`application/problem+json`) et son `code`.
+- **Composants**, tous deux clés. `unhealthy` désigne un défaut **du nœud lui-même** ; une panne extérieure (résolveurs DoT, serveurs NTS, réseau amont) donne au pire `degraded`, donc `200`, quelle que soit sa durée : elle ne sort pas tous les nœuds d'un pool en même temps.
+
+  | Composant | `healthy` | `degraded` | `unhealthy` |
+  |---|---|---|---|
+  | `dns` | réponse validée par DNSSEC | réponse non validée, `SERVFAIL`, résolution sans réponse ; résolveur local muet depuis moins de 2 min | résolveur local muet depuis 2 min |
+  | `ntp` | horloge synchronisée (noyau) | non synchronisée ou état inconnu ; démon de temps arrêté depuis moins de 2 min | démon de temps arrêté depuis 2 min |
+
+  État global : `unhealthy` si l'un l'est, `healthy` si les deux le sont, `degraded` sinon. Chaque changement est journalisé (`status.changed`).
+- **Mesures** : le nom sondé (`-dns-probe`), puis, s'il reste sans réponse, `localhost` sans récursion, qu'unbound sert lui-même : seul ce second silence met le résolveur local en cause. Démon de temps : connexion au socket d'observation de ntpd-rs (`-ntp-socket`, défaut `/var/run/ntpd-rs/observe`, ouvert à tous en lecture) ; socket absent ou connexion refusée, il est arrêté ; tout autre échec ne prouve rien et ne compte pas.
+- **Coût borné** : les relevés se font en arrière-plan, toutes les 10 s ; une requête lit le dernier, sans sonde, sans `cloison-authd`, sans toucher à la limite des connexions.
+- **Réglages** (options du démon, posées par `rc.conf` ; toute autre valeur empêche le démarrage) :
+
+  | Réglage | Option | Valeurs |
+  |---|---|---|
+  | `status.unhealthy_code` | `-status-unhealthy-code` | `503` (défaut), `200` |
+  | `status.public` | `-status-public` | `true` (défaut) ; `false` : `204` sans corps à toute requête sans session |
+
+- `-machine-id` (défaut `/etc/machine-id`) et `-vm-uuid` (UUID SMBIOS, lu par le script rc : l'utilisateur de l'API n'a pas accès à `kenv`) donnent les identifiants du détail.
 
 **Désignation** (A32.1 à A32.4, paquet `internal/naming`) : un objet se désigne dans son parent par son **nom**, son **UUID** (forme longue de 36 caractères ou courte de 32, majuscules admises en entrée) ou son **identifiant numérique** (décimal sans zéro de tête, 0 à 65 535 pour les Enclaves et les tunnels, qui portent une ancre pf). `/api/v0/enclaves/edge/tunnels/paris/automatic`, `/api/v0/enclaves/2/tunnels/117/automatic` et `/api/v0/enclaves/<uuid court>/tunnels/<uuid>/automatic` peuvent désigner la même ressource ; les réponses rendent toujours l'UUID en forme longue, en minuscules, et l'audit porte identifiant et UUID. Un nom compte 1 à 31 caractères (minuscules, chiffres, `-`, `_`), commence par une lettre et n'est jamais un mot réservé (`automatic`, `status`, et les noms des collections : `enclaves`, `interfaces`, `tunnels`, `clients`, `perimeters`, `bindings`, `service-accounts`, `certificates`) : les trois formes ne se recouvrent jamais. Désignation illisible : `400 invalid_reference` ; mot réservé : `400 reserved_name` ; objet inconnu : `404`.
 
@@ -105,7 +128,7 @@ Squelette v0, hors MVP Flex : connexion, écran « appliance non initialisée »
   | `js/status.js` | état de l'appliance (`status`) et session (`whoami`) |
   | `img/` | icônes du kit de marque (dépôt docs, `docs/brand`) |
 
-- **Mise en page** (ADR-0039) : navigation latérale groupée (Supervision, Réseau, Système ; les sections dont les routes n'existent pas encore sont annoncées « à venir », sans lien), barre d'état permanente (hôte, flavor et version, heure, DNS, fin de session), contenu en cartes. Densité au choix, 16 px ou 14 px, gardée par le navigateur (`localStorage`, clé `cloison.densite`). Le mobile est une cible : sous 48 rem, la navigation devient un tiroir (bouton Menu, fermeture par Fermer, Échap ou le voile) et l'état tient sur une ligne à faire défiler ; aucune prise de focus ne fait défiler la page.
+- **Mise en page** (ADR-0039) : navigation latérale groupée (Supervision, Réseau, Système ; les sections dont les routes n'existent pas encore sont annoncées « à venir », sans lien), barre d'état permanente (nom court de l'appliance, flavor et version, heure, DNS, fin de session), contenu en cartes. Densité au choix, 16 px ou 14 px, gardée par le navigateur (`localStorage`, clé `cloison.densite`). Le mobile est une cible : sous 48 rem, la navigation devient un tiroir (bouton Menu, fermeture par Fermer, Échap ou le voile) et l'état tient sur une ligne à faire défiler ; aucune prise de focus ne fait défiler la page.
 - **Appliance non initialisée** : tant que le compte initial n'est pas créé sur la console, les routes de l'API répondent `503 not_initialized`, mais les fichiers statiques de l'interface restent servis ; elle affiche alors « Appliance non initialisée », distinct de l'API indisponible, et revérifie toutes les 30 s.
 - **Session** : `POST /api/v0/session` avec `transport: "cookie"` pose le cookie `__Host-cloison-session` (`Secure`, `HttpOnly`, `SameSite=Strict`, durée de la session, non renouvelable) et rend un jeton anti-CSRF (`csrf_token`) à la place du jeton de session, qu'aucun script ne peut lire. `GET /api/v0/whoami` rend ce jeton anti-CSRF à une page rechargée. Avec le cookie, toute méthode autre que `GET` et `HEAD` exige l'en-tête `CloisonOS-API-CSRF-Token`, sinon `403`. Le jeton Bearer reste le transport par défaut : rien ne change pour la CLI, et l'en-tête `Authorization` l'emporte sur le cookie.
 - **Compte initial** : refusé comme par la CLI (console seulement), puisque `cloison-authd` écarte tout compte hors de `cloison-admin`.
@@ -382,6 +405,7 @@ Session ouverte pour alice jusqu'à 10:15:00 (15 min). Second facteur : TOTP.
 Racine de l'appliance enregistrée pour 10.0.3.15 (empreinte AA:BB:…) : -fingerprint n'est plus nécessaire.
 Profil demo0 créé et devenu le profil courant (API 10.0.3.15:443, nom vérifié 10.0.3.15, compte alice) : les commandes suivantes n'ont plus besoin d'options.
 $ cloison status                     # profil courant : ni -api, ni -fingerprint, ni -user
+$ cloison -public status             # état de santé seul, sans session ni identifiants
 $ cloison whoami
 $ cloison login                      # compte du profil, seules phrase et code sont demandés
 $ cloison logout                     # révoque le jeton côté API, puis supprime son fichier ; le profil reste

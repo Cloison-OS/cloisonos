@@ -47,7 +47,15 @@ async function readError(resp) {
   return new ApiError(resp.status, code, message || `Erreur ${resp.status}.`, retryAfter);
 }
 
-async function call(method, path, body) {
+// Un 503 qui porte un corps application/json est
+// un état unhealthy (route d'état), pas une erreur. L'appliance non initialisée ou une
+// passerelle répondent 503 sous un autre type.
+function isState(resp) {
+  const type = (resp.headers.get('Content-Type') || '').split(';')[0].trim();
+  return resp.status === 503 && type === 'application/json';
+}
+
+async function call(method, path, body, accepted = () => false) {
   const headers = { Accept: 'application/json, application/problem+json' };
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json';
@@ -69,7 +77,7 @@ async function call(method, path, body) {
   } catch {
     throw new ApiError(0, 'network', "L'API ne répond pas.");
   }
-  if (!resp.ok) {
+  if (!resp.ok && !accepted(resp)) {
     throw await readError(resp);
   }
   return resp.status === 204 ? null : resp.json();
@@ -99,7 +107,7 @@ export async function whoami() {
   return who;
 }
 
-// État de l'appliance.
+// État de l'appliance : le détail, la session étant jointe par le cookie.
 export function status() {
-  return call('GET', '/status');
+  return call('GET', '/status', undefined, isState);
 }

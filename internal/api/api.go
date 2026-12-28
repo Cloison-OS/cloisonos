@@ -3,7 +3,7 @@
 // Package api porte les routes de l'API v0 minimale (squelette v0, cloisonos#19),
 // toutes sous /api/v0/ (révision A32, cloisonos#46) : ouverture et fermeture de
 // session (compte local + TOTP ou code de secours, A15), whoami et status en
-// lecture seule, et lecture des objets automatiques par parent (ADR-0034, section
+// lecture seule (status : état minimal sans session, détail avec, A38.2), et lecture des objets automatiques par parent (ADR-0034, section
 // « Automatiques »). Aucune écriture de configuration.
 //
 // La session se transporte de deux façons, au choix du client à l'ouverture :
@@ -91,7 +91,13 @@ type Server struct {
 	PerOrigin *ratelimit.Limiter // échecs par adresse du client
 	PerUser   *ratelimit.Limiter // échecs par compte saisi
 	Status    *status.Source
-	Audit     audit.Logger
+	// StatusUnhealthyCode : statut HTTP de GET /api/v0/status quand l'état est
+	// unhealthy (réglage status.unhealthy_code) : 503, ou 200. 0 : 503.
+	StatusUnhealthyCode int
+	// StatusPrivate : état minimal désactivé (réglage status.public à false) : 204
+	// sans corps à toute requête sans session.
+	StatusPrivate bool
+	Audit         audit.Logger
 	// Automatic : objets automatiques, en lecture seule ; nil : aucun.
 	Automatic AutomaticSource
 	// Floor : durée minimale d'une réponse à POST /api/v0/session, succès ou échec.
@@ -512,42 +518,75 @@ type authed struct {
 	cookie bool // session portée par le cookie (interface web)
 }
 
-// withSession exige une session valide : jeton Bearer, sinon cookie de session.
+// presented dit si la requête présente une session, valable ou non : en-tête
+// Authorization (même vide ou mal formé) ou cookie de session.
+func presented(r *http.Request) bool {
+	if len(r.Header.Values("Authorization")) > 0 {
+		return true
+	}
+	_, err := r.Cookie(SessionCookie)
+	return err == nil
+}
+
+// session rend la session présentée : jeton Bearer, sinon cookie de session.
 // L'en-tête Authorization, s'il est présent, l'emporte et le cookie est ignoré.
-// Avec le cookie, que le navigateur joint de lui-même, toute méthode qui n'est pas
-// sûre (RFC 9110 § 9.2.1) exige en plus le jeton anti-CSRF.
+// Session absente, inconnue ou expirée : la réponse 401 est écrite et ok est faux.
+func (s *Server) session(w http.ResponseWriter, r *http.Request) (a authed, ok bool) {
+	auth := r.Header.Values("Authorization")
+	if len(auth) > 0 {
+		a.token, ok = strings.CutPrefix(auth[0], "Bearer ")
+	} else if c, err := r.Cookie(SessionCookie); err == nil {
+		a.token, ok, a.cookie = c.Value, true, true
+	}
+	if !ok {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="cloisonos"`)
+		writeProblem(w, apiv0.CodeUnauthenticated, "Session requise.")
+		return authed{}, false
+	}
+	if a.sess, ok = s.Sessions.Get(a.token); !ok {
+		if a.cookie {
+			setSessionCookie(w, "", -1)
+		}
+		w.Header().Set("WWW-Authenticate", `Bearer realm="cloisonos", error="invalid_token"`)
+		writeProblem(w, apiv0.CodeInvalidToken, "Session inconnue ou expirée.")
+		return authed{}, false
+	}
+	return a, true
+}
+
+// withSession exige une session valide. Avec le cookie, que le navigateur joint de
+// lui-même, toute méthode qui n'est pas sûre (RFC 9110 § 9.2.1) exige en plus le
+// jeton anti-CSRF.
 func (s *Server) withSession(h func(http.ResponseWriter, *http.Request, authed)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		a := authed{}
-		tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if !ok && r.Header.Get("Authorization") == "" {
-			if c, err := r.Cookie(SessionCookie); err == nil {
-				tok, ok, a.cookie = c.Value, true, true
-			}
-		}
+		a, ok := s.session(w, r)
 		if !ok {
-			w.Header().Set("WWW-Authenticate", `Bearer realm="cloisonos"`)
-			writeProblem(w, apiv0.CodeUnauthenticated, "Session requise.")
 			return
 		}
-		sess, ok := s.Sessions.Get(tok)
-		if !ok {
-			if a.cookie {
-				setSessionCookie(w, "", -1)
-			}
-			w.Header().Set("WWW-Authenticate", `Bearer realm="cloisonos", error="invalid_token"`)
-			writeProblem(w, apiv0.CodeInvalidToken, "Session inconnue ou expirée.")
-			return
-		}
-		safe := r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions
-		if a.cookie && !safe && !session.Equal(r.Header.Get(CSRFHeader), session.CSRFToken(tok)) {
-			s.Audit.Event("session.csrf_refused", "user", sess.User, "origin", origin(r),
+		if a.cookie && !safeMethod(r.Method) && !session.Equal(r.Header.Get(CSRFHeader), session.CSRFToken(a.token)) {
+			s.Audit.Event("session.csrf_refused", "user", a.sess.User, "origin", origin(r),
 				"method", r.Method, "path", r.URL.Path)
 			writeProblem(w, apiv0.CodeCSRFFailed, "Jeton anti-CSRF absent ou invalide.")
 			return
 		}
-		a.token, a.sess = tok, sess
 		h(w, r, a)
+	}
+}
+
+// withOptionalSession sert une route publique dont la réponse change avec une
+// session. Une session présentée doit être valable : inconnue, expirée ou mal
+// formée, elle reçoit 401, jamais la réponse publique. Un client qui croit être
+// authentifié ne prend ainsi pas l'état minimal pour le détail. Méthodes sûres
+// seulement : aucun jeton anti-CSRF n'y est contrôlé.
+func (s *Server) withOptionalSession(h func(http.ResponseWriter, *http.Request, *authed)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !presented(r) {
+			h(w, r, nil)
+			return
+		}
+		if a, ok := s.session(w, r); ok {
+			h(w, r, &a)
+		}
 	}
 }
 
@@ -583,8 +622,33 @@ func (s *Server) whoami(w http.ResponseWriter, r *http.Request, a authed) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (s *Server) status(w http.ResponseWriter, r *http.Request, a authed) {
-	writeJSON(w, http.StatusOK, s.Status.Get(r.Context()))
+// statusRetryAfter : délai, en secondes, annoncé avec le 503 d'un état unhealthy.
+const statusRetryAfter = "30"
+
+// status rend l'état de l'appliance (A38.2) : état minimal sans session, détail
+// avec. Tout vient du dernier relevé fait en arrière-plan (paquet status) : une
+// requête ne déclenche aucune sonde, n'atteint pas cloison-authd et ne touche
+// pas aux compteurs des échecs de connexion.
+//
+// 503 si l'état est unhealthy (ou StatusUnhealthyCode), avec le corps JSON de
+// l'état : application/json et components le distinguent de 503 not_initialized
+// (application/problem+json et code) comme du 503 d'une passerelle.
+func (s *Server) status(w http.ResponseWriter, r *http.Request, a *authed) {
+	if a == nil && s.StatusPrivate {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	var body any
+	d := s.Status.Get()
+	if body = d; a == nil {
+		body = d.Public()
+	}
+	code := http.StatusOK
+	if d.Status == status.Unhealthy && s.StatusUnhealthyCode != http.StatusOK {
+		code = http.StatusServiceUnavailable
+		w.Header().Set("Retry-After", statusRetryAfter)
+	}
+	writeJSON(w, code, body)
 }
 
 type automaticResponse struct {

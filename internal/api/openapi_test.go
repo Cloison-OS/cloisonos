@@ -144,7 +144,12 @@ func TestSpecRoutesReachHandlers(t *testing.T) {
 		if p.Code == apiv0.CodeNotFound || p.Code == apiv0.CodeMethodNotAllowed {
 			t.Errorf("%s : aucun gestionnaire (%d %s)", r, w.Code, p.Code)
 		}
-		if len(sec) > 0 && p.Code != apiv0.CodeUnauthenticated {
+		// Exigence vide : session facultative (GET /status), réponse sans session.
+		optional := slices.ContainsFunc(sec, func(v any) bool { m, _ := v.(map[string]any); return len(m) == 0 })
+		if optional && w.Code >= 400 {
+			t.Errorf("%s : session déclarée facultative, réponse %d %s", r, w.Code, p.Code)
+		}
+		if len(sec) > 0 && !optional && p.Code != apiv0.CodeUnauthenticated {
 			t.Errorf("%s : session déclarée exigée, réponse %d %s", r, w.Code, p.Code)
 		}
 		if len(sec) == 0 && p.Code == apiv0.CodeUnauthenticated {

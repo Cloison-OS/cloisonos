@@ -62,6 +62,11 @@ func main() {
 		flavorFile = flag.String("flavor", flavor.DefaultFile, "fichier de flavor (Flex ou Locked ; Locked s'il est absent ou douteux)")
 		dnsServer  = flag.String("dns-server", "127.0.0.1:53", "résolveur local sondé par status")
 		dnsProbe   = flag.String("dns-probe", "fdn.fr", "nom résolu par la sonde DNS")
+		ntpSocket  = flag.String("ntp-socket", status.NTPSocket, "socket d'observation du démon de temps, sondé par status ; vide : démon non sondé")
+		machineID  = flag.String("machine-id", "/etc/machine-id", "fichier de l'identifiant de machine, rendu par status avec une session")
+		vmUUID     = flag.String("vm-uuid", "", "UUID SMBIOS du système (machine virtuelle), rendu par status avec une session ; lu par le script rc, l'utilisateur de l'API ne pouvant pas lire kenv")
+		stCode     = flag.String("status-unhealthy-code", "503", "status.unhealthy_code : statut HTTP de status quand l'état est unhealthy, 503 ou 200")
+		stPublic   = flag.String("status-public", "true", "status.public : état minimal rendu sans session, true ou false (204 sans corps)")
 		initMarker = flag.String("initialized", initstate.DefaultMarker, "marqueur de l'appliance initialisée (compte initial créé sur la console) ; API fermée sans lui")
 		showVer    = flag.Bool("version", false, "affiche la version")
 	)
@@ -82,6 +87,16 @@ func main() {
 	// Le code exposé au réseau ne tourne jamais en root (ADR-0016).
 	if os.Geteuid() == 0 {
 		log.Fatal("refus de tourner en root : lancer sous l'utilisateur de l'API (daemon -u)")
+	}
+
+	settings, err := parseStatusSettings(*stCode, *stPublic)
+	if err != nil {
+		log.Fatal(err)
+	}
+	// Donnée de l'hyperviseur, pas un réglage : mal formée, elle est signalée et tue.
+	uuid, err := status.ParseVMUUID(*vmUUID)
+	if err != nil {
+		log.Printf("-vm-uuid ignoré : %v", err)
 	}
 
 	store, err := session.New(*ttl)
@@ -179,18 +194,26 @@ func main() {
 		log.Printf("appliance non initialisée (marqueur %s : %s) : API fermée jusqu'à la création du compte initial sur la console", *initMarker, reason)
 	}
 
+	state := &status.Source{OSRelease: *osRelease, Flavor: string(fl), DNSServer: *dnsServer, DNSProbe: *dnsProbe, NTPSocket: *ntpSocket,
+		MachineIDFile: *machineID, VMUUID: uuid,
+		Changed: func(from string, now status.Public) {
+			aud.Event("status.changed", "from", from, "to", now.Status, "dns", now.Components.DNS, "ntp", now.Components.NTP)
+		}}
+
 	srv := &api.Server{
 		Auth:      &authd.Client{Socket: *authdSock, Timeout: 10 * time.Second},
 		Sessions:  store,
 		PerOrigin: ratelimit.New(10, 5*time.Minute),
 		PerUser:   ratelimit.New(10, 5*time.Minute),
-		Status:    &status.Source{OSRelease: *osRelease, Flavor: string(fl), DNSServer: *dnsServer, DNSProbe: *dnsProbe},
+		Status:    state,
 		Audit:     aud,
 		Floor:     *floor,
 		Ready:     gate.Open,
 		// Interface web embarquée dans le binaire (cloisonos#22) : aucun répertoire
 		// à servir, rien à activer ni à remplacer sur l'appliance.
-		Web: webui.Handler(),
+		Web:                 webui.Handler(),
+		StatusUnhealthyCode: settings.unhealthyCode,
+		StatusPrivate:       !settings.public,
 	}
 
 	// Le listener livre des connexions TLS établies (*tls.Conn) : Serve, sans
@@ -207,6 +230,10 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
+	// Premier relevé de l'état avant de servir (3 s au plus : délai de la sonde DNS),
+	// puis en arrière-plan : aucune requête n'en déclenche.
+	state.Refresh(ctx)
+	go state.Run(ctx)
 	// Ouverture journalisée dès la pose du marqueur, sans attendre une requête.
 	go func() {
 		t := time.NewTicker(5 * time.Second)
@@ -255,7 +282,8 @@ func main() {
 		_ = hs.Shutdown(sctx)
 	}()
 
-	aud.Event("api.started", "version", version, "socket", *sock, "session_ttl", ttl.String())
+	aud.Event("api.started", "version", version, "socket", *sock, "session_ttl", ttl.String(),
+		"status_unhealthy_code", *stCode, "status_public", *stPublic)
 	log.Printf("à l'écoute sur %s (version %s)", *sock, version)
 	if err := hs.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)

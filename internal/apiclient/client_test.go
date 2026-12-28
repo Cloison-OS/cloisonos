@@ -359,3 +359,44 @@ func TestPlainTextRefused(t *testing.T) {
 		t.Fatal("serveur en clair accepté")
 	}
 }
+
+// status : un état unhealthy (503, application/json) est une réponse ; les autres
+// 503 sont des erreurs ; 204 sans session : état minimal désactivé.
+func TestStatusAnswers(t *testing.T) {
+	const state = `{"status":"unhealthy","name":"gw1","components":{"dns":"unhealthy","ntp":"healthy"}}`
+	for _, c := range []struct {
+		name, token, ctype, body string
+		code                     int
+		check                    func(Status, error) bool
+	}{
+		{"unhealthy", "", "application/json; charset=utf-8", state, 503, func(s Status, err error) bool {
+			return err == nil && s.Status == "unhealthy" && s.Name == "gw1" && s.Components["dns"] == "unhealthy"
+		}},
+		{"non initialisée", "", "application/problem+json", `{"status":503,"code":"not_initialized","detail":"x"}`, 503,
+			func(_ Status, err error) bool { var ae *Error; return errors.As(err, &ae) && ae.NotInitialized() }},
+		{"passerelle", "", "text/html", "<h1>503</h1>", 503,
+			func(_ Status, err error) bool {
+				var ae *Error
+				return errors.As(err, &ae) && ae.Status == 503 && ae.Kind == ""
+			}},
+		{"désactivé", "", "", "", 204, func(_ Status, err error) bool { return errors.Is(err, ErrStatusDisabled) }},
+		{"204 avec jeton", "jeton", "", "", 204, func(_ Status, err error) bool { var ae *Error; return errors.As(err, &ae) }},
+		{"200 vide", "", "application/json", "", 200,
+			func(_ Status, err error) bool { return err != nil && !errors.Is(err, ErrStatusDisabled) }},
+	} {
+		srv := serve(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if (r.Header.Get("Authorization") != "") != (c.token != "") {
+				t.Errorf("%s : Authorization %q", c.name, r.Header.Get("Authorization"))
+			}
+			if c.ctype != "" {
+				w.Header().Set("Content-Type", c.ctype)
+			}
+			w.WriteHeader(c.code)
+			_, _ = w.Write([]byte(c.body))
+		}), 0, true)
+		cl, _ := New(srv.addr, pinOnly(srv), 5*time.Second)
+		if s, _, err := cl.Status(context.Background(), c.token); !c.check(s, err) {
+			t.Errorf("%s : %+v %v", c.name, s, err)
+		}
+	}
+}

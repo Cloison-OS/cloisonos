@@ -55,7 +55,7 @@ Corps (A32.20, ADR-0041) : application/json seulement, charset=utf-8 toléré (4
 
 En-têtes (A43) : standard quand une norme existe ; sinon CloisonOS-<DOMAINE>-<Nom>, jamais X- (RFC 6648). Noms insensibles à la casse (RFC 9110), forme canonique donnée ici. Seuls ` + ForceCreateHeader + `, ` + ForceDeleteHeader + ` et ` + CSRFHeader + ` viennent d'un client ; tout autre en-tête CloisonOS-* (CloisonOS-HTTP-* et CloisonOS-ALLOY-*, réservés à nos services, compris ; ` + VersionHeader + ` tant que les révisions ne sont pas servies), ou l'un d'eux répété, reçoit 400 invalid_header (son nom dans errors[].parameter), sur tout chemin, après le contrôle des tailles et avant le routage et l'authentification. Les anciens noms X-Force-Create, X-Force-Delete et X-CSRF-Token n'ont aucun effet. CORS jamais ouvert : aucun en-tête Access-Control-*, jamais Vary: Origin. Compression : jamais sur une réponse authentifiée qui porte un secret (BREACH) ; aucune réponse n'est compressée aujourd'hui.
 
-Erreurs (RFC 9457) : application/problem+json, code stable (seul lu par les clients), type propre à chaque code (lien vers sa page de la base de connaissances ; about:blank pour not_found et method_not_allowed). Appliance non initialisée : toute route reçoit 503 not_initialized (Retry-After: 30), sauf un corps annoncé au-delà de sa limite (413 d'abord) ou un en-tête CloisonOS-* non admis (400 invalid_header d'abord).
+Erreurs (RFC 9457) : application/problem+json, code stable (seul lu par les clients), type propre à chaque code (lien vers sa page de la base de connaissances ; about:blank pour not_found et method_not_allowed). Appliance non initialisée : toute route reçoit 503 not_initialized (Retry-After: 30), sauf un corps annoncé au-delà de sa limite (413 d'abord) ou un en-tête CloisonOS-* non admis (400 invalid_header d'abord). GET /status a un autre 503, en application/json : l'état unhealthy, avec son corps.
 
 Authentification : jeton Bearer (POST /session, transport bearer), ou cookie de session ` + SessionCookie + ` avec ` + CSRFHeader + ` sur toute méthode non sûre (transport cookie, interface web, A33) ; Authorization l'emporte sur le cookie. Certificat client mTLS des automates : DÉCIDÉ, pas encore accepté.`
 
@@ -152,8 +152,17 @@ func document() (*openapi.Document, error) {
 }
 
 func operation(rt route, set *schema.Set) (*openapi.Operation, error) {
-	if (rt.public == nil) == (rt.session == nil) {
-		return nil, fmt.Errorf("un gestionnaire, public ou de session")
+	handlers := 0
+	for _, set := range []bool{rt.public != nil, rt.session != nil, rt.optional != nil} {
+		if set {
+			handlers++
+		}
+	}
+	if handlers != 1 {
+		return nil, fmt.Errorf("un gestionnaire : public, de session ou à session facultative")
+	}
+	if (rt.optional != nil) != (rt.anonymous != nil) || (rt.optional != nil && !safeMethod(rt.method)) {
+		return nil, fmt.Errorf("session facultative : corps sans session exigé, méthode sûre seulement")
 	}
 	op := &openapi.Operation{OperationID: rt.id, Summary: rt.summary, Description: rt.description,
 		Tags: []string{rt.tag}, Responses: map[string]*openapi.Response{}, Security: []openapi.SecurityRequirement{}}
@@ -162,6 +171,10 @@ func operation(rt route, set *schema.Set) (*openapi.Operation, error) {
 		if !safeMethod(rt.method) {
 			op.Security[1] = openapi.SecurityRequirement{secCookie: {}, secCSRF: {}}
 		}
+	}
+	if rt.optional != nil {
+		// Exigence vide : la route répond aussi sans session (OpenAPI 3.1, § 4.8.30).
+		op.Security = []openapi.SecurityRequirement{{}, {secBearer: {}}, {secCookie: {}}}
 	}
 	for _, p := range rt.params() {
 		if pathParams[p] == "" {
@@ -179,21 +192,22 @@ func operation(rt route, set *schema.Set) (*openapi.Operation, error) {
 			Description: "Objet JSON, " + strconv.FormatInt(rt.maxBody, 10) + " octets au plus (413 au-delà).",
 			Content:     map[string]*openapi.MediaType{"application/json": {Schema: sc}}}
 	}
-	ok := &openapi.Response{Description: rt.okDesc}
+	var body *schema.Schema
 	if rt.response != nil {
 		sc, err := set.Of(rt.response, schema.Response)
 		if err != nil {
 			return nil, err
 		}
-		ok.Content = map[string]*openapi.MediaType{"application/json": {Schema: sc}}
-	}
-	for _, h := range rt.headers {
-		if ok.Headers == nil {
-			ok.Headers = map[string]*openapi.Header{}
+		body = sc
+		if rt.anonymous != nil {
+			an, err := set.Of(rt.anonymous, schema.Response)
+			if err != nil {
+				return nil, err
+			}
+			body = &schema.Schema{OneOf: []*schema.Schema{an, sc}}
 		}
-		ok.Headers[h] = &openapi.Header{Ref: "#/components/headers/" + h}
 	}
-	op.Responses[strconv.Itoa(rt.status)] = ok
+	op.Responses[strconv.Itoa(rt.status)] = response(rt.okDesc, body, rt.headers)
 	// Erreurs, regroupées par statut.
 	byStatus := map[int][]string{}
 	for _, c := range rt.codes() {
@@ -202,7 +216,43 @@ func operation(rt route, set *schema.Set) (*openapi.Operation, error) {
 	for st, codes := range byStatus {
 		op.Responses[strconv.Itoa(st)] = problemResponse(codes)
 	}
+	// Autres réponses ; un statut partagé avec une erreur porte les deux types de
+	// contenu (GET /status : 503 en application/json ou en application/problem+json).
+	for _, o := range rt.others {
+		var sc *schema.Schema
+		if o.body {
+			sc = body
+		}
+		r := response(o.desc, sc, o.headers)
+		if e := op.Responses[strconv.Itoa(o.status)]; e != nil {
+			r.Description += " " + apiv0.ProblemType + " : " + e.Description
+			for mt, c := range e.Content {
+				r.Content[mt] = c
+			}
+			for h, v := range e.Headers {
+				if r.Headers[h] == nil {
+					r.Headers[h] = v
+				}
+			}
+		}
+		op.Responses[strconv.Itoa(o.status)] = r
+	}
 	return op, nil
+}
+
+// response : réponse qui n'est pas une erreur ; body nil : aucun corps.
+func response(desc string, body *schema.Schema, hdrs []string) *openapi.Response {
+	r := &openapi.Response{Description: desc}
+	if body != nil {
+		r.Content = map[string]*openapi.MediaType{"application/json": {Schema: body}}
+	}
+	for _, h := range hdrs {
+		if r.Headers == nil {
+			r.Headers = map[string]*openapi.Header{}
+		}
+		r.Headers[h] = &openapi.Header{Ref: "#/components/headers/" + h}
+	}
+	return r
 }
 
 // problemResponse : réponse d'erreur d'un statut, pour les codes donnés.
@@ -235,7 +285,7 @@ func problemResponse(codes []string) *openapi.Response {
 
 func headers() map[string]*openapi.Header {
 	return map[string]*openapi.Header{
-		hdrRetryAfter: {Description: "Délai avant un nouvel essai, en secondes (429 too_many_attempts ; 503 not_initialized : 30).",
+		hdrRetryAfter: {Description: "Délai avant un nouvel essai, en secondes (429 too_many_attempts ; 503 not_initialized et 503 d'un état unhealthy : 30).",
 			Schema: &schema.Schema{Type: "integer", Minimum: schema.Int(1), Maximum: schema.Int(schema.MaxSafeInt)}},
 		hdrWWWAuthenticate: {Description: `Défi Bearer (RFC 6750) : Bearer realm="cloisonos", avec error="invalid_token" pour une session inconnue ou expirée.`,
 			Schema: &schema.Schema{Type: "string"}},

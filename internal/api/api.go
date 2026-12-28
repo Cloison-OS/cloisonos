@@ -64,21 +64,15 @@ type AutomaticSource interface {
 const (
 	MaxSessionBody = 4 << 10  // POST /api/v0/session
 	MaxObjectBody  = 64 << 10 // objet ; plafond de toute requête sans en-tête de groupe
-	MaxBulkBody    = 2 << 20  // opération groupée (X-Force-Create, X-Force-Delete)
+	MaxBulkBody    = 2 << 20  // opération groupée (CloisonOS-API-Force-Create, -Delete)
 	// MaxRequestBody : plafond absolu, compilé, de toute requête du service web
 	// (API et interface), quel que soit le chemin ; aucun réglage ne le relève.
 	MaxRequestBody = MaxBulkBody
 )
 
-// En-têtes des opérations groupées (A32.13) : seuls à ouvrir la limite des corps
-// au-delà de MaxObjectBody, jusqu'à MaxRequestBody.
-const (
-	ForceCreateHeader = "X-Force-Create"
-	ForceDeleteHeader = "X-Force-Delete"
-)
-
-// bulk dit si la requête se déclare opération groupée (valeur « true », casse
-// indifférente).
+// bulk dit si la requête se déclare opération groupée (ForceCreateHeader ou
+// ForceDeleteHeader, headers.go), valeur « true », casse indifférente. Les
+// anciens noms (X-Force-Create, X-Force-Delete) n'ont plus aucun effet (A43).
 func bulk(r *http.Request) bool {
 	return strings.EqualFold(r.Header.Get(ForceCreateHeader), "true") ||
 		strings.EqualFold(r.Header.Get(ForceDeleteHeader), "true")
@@ -140,7 +134,10 @@ func (s *Server) Handler() http.Handler {
 			writeProblem(w, apiv0.CodeNotFound, "Ressource inconnue.")
 		})
 	}
-	return apiHeaders(limitBody(s.initialized(root)), s.Web != nil)
+	// Contrôles de sécurité avant tout le reste, sur tout chemin : taille des
+	// corps (413), puis en-têtes CloisonOS-* (400 invalid_header), avant
+	// l'appliance non initialisée (503), le routage et l'authentification.
+	return apiHeaders(limitBody(checkHeaders(s.initialized(root))), s.Web != nil)
 }
 
 // apiMux enregistre les routes de la table dans un ServeMux ; record, s'il n'est
@@ -395,9 +392,6 @@ const (
 // SessionCookie : cookie de session de l'interface web. Le préfixe __Host- impose
 // au navigateur Secure, Path=/ et l'absence de Domain.
 const SessionCookie = "__Host-cloison-session"
-
-// CSRFHeader porte le jeton anti-CSRF des requêtes authentifiées par cookie.
-const CSRFHeader = "X-CSRF-Token"
 
 type loginRequest struct {
 	User      string `json:"user"`

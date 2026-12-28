@@ -57,7 +57,7 @@ go generate ./apispec
 
 | Statut | `code` |
 |---|---|
-| 400 | `invalid_body` (JSON illisible, champ inconnu, second objet), `invalid_field`, `invalid_parameter`, `invalid_reference`, `reserved_name` |
+| 400 | `invalid_body` (JSON illisible, champ inconnu, second objet), `invalid_field`, `invalid_parameter`, `invalid_header` (en-tête `CloisonOS-*` non admis), `invalid_reference`, `reserved_name` |
 | 401 | `unauthenticated`, `invalid_token`, `authentication_failed` |
 | 403 | `csrf_failed` |
 | 404, 405 | `not_found`, `method_not_allowed` |
@@ -65,7 +65,7 @@ go generate ./apispec
 | 429 | `too_many_attempts` |
 | 503 | `not_initialized` (appliance non initialisée), `auth_unavailable` (`cloison-authd` indisponible) |
 
-**Tailles des corps** (A32.20) : 4 Kio pour la session, 64 Kio pour un objet, 2 Mio pour une opération groupée ; au-delà, `413 payload_too_large`. Avant le routage et l'authentification, sur tout chemin (API et interface web) : **64 Kio au plus sans en-tête de groupe** ; seuls `X-Force-Create: true` ou `X-Force-Delete: true` (A32.13) ouvrent la limite, jusqu'au **plafond absolu compilé de 2 Mio**. Refus sur la seule longueur annoncée, sinon lecture coupée à la limite (`Content-Length` absent ou faux compris) ; ce contrôle passe avant le `503 not_initialized`. Un en-tête de groupe sur une route qui n'en admet pas n'ouvre rien : la limite de la route s'applique. Tout corps JSON passe par une seule fonction (`decodeBody` : taille, `application/json`, champs inconnus et données après la valeur refusés), point d'accroche du validateur strict à venir (I-JSON, RFC 7493).
+**Tailles des corps** (A32.20) : 4 Kio pour la session, 64 Kio pour un objet, 2 Mio pour une opération groupée ; au-delà, `413 payload_too_large`. Avant le routage et l'authentification, sur tout chemin (API et interface web) : **64 Kio au plus sans en-tête de groupe** ; seuls `CloisonOS-API-Force-Create: true` ou `CloisonOS-API-Force-Delete: true` (A32.13) ouvrent la limite, jusqu'au **plafond absolu compilé de 2 Mio**. Refus sur la seule longueur annoncée, sinon lecture coupée à la limite (`Content-Length` absent ou faux compris) ; ce contrôle passe avant le `503 not_initialized`. Un en-tête de groupe sur une route qui n'en admet pas n'ouvre rien : la limite de la route s'applique. Tout corps JSON passe par une seule fonction (`decodeBody` : taille, `application/json`, champs inconnus et données après la valeur refusés), point d'accroche du validateur strict à venir (I-JSON, RFC 7493).
 
 **Règles de connexion** :
 - Les échecs reçoivent tous la même réponse (401), avec un délai plancher de 1,5 s : on ne peut savoir ni le motif ni si le compte existe. Le motif réel va à l'audit.
@@ -74,6 +74,8 @@ go generate ./apispec
 **Audit** : journal `LOG_AUTH`, au format `event=… clé=valeur`. Il ne contient jamais de phrase de passe, de code ni de jeton. Côté serveur, seule l'empreinte SHA-256 des jetons est gardée.
 
 **En-têtes** : HSTS, CSP fermée (`default-src 'none'`), `no-store`, `nosniff`, `no-referrer`, sur tout chemin sous `/api/`.
+
+**En-têtes propres à CloisonOS** (A43) : standard quand une norme existe, sinon `CloisonOS-<DOMAINE>-<Nom>`, jamais `X-` (RFC 6648) ; noms insensibles à la casse. Un client n'envoie que `CloisonOS-API-Force-Create`, `CloisonOS-API-Force-Delete` (opérations groupées) et `CloisonOS-API-CSRF-Token` (session par cookie). Tout autre en-tête `CloisonOS-*` (ou `CloisonOS_*`), `CloisonOS-HTTP-*` et `CloisonOS-ALLOY-*` réservés à nos services compris, ou l'un des trois répété, reçoit `400 invalid_header` (son nom dans `errors[].parameter`, jamais sa valeur), sur tout chemin, après le contrôle des tailles et avant le `503 not_initialized`, le routage et l'authentification. `CloisonOS-API-Version` reste refusé tant que les révisions ne sont pas servies (#72). Les anciens noms `X-Force-Create`, `X-Force-Delete` et `X-CSRF-Token` n'ont plus aucun effet (sans alias). CORS jamais ouvert (aucun `Access-Control-*`, jamais `Vary: Origin`) et aucune réponse compressée : vérifiés par les tests.
 
 ### Interface web (#22)
 
@@ -94,7 +96,7 @@ Squelette v0, hors MVP Flex : connexion, écran « appliance non initialisée »
 
 - **Mise en page** (ADR-0039) : navigation latérale groupée (Supervision, Réseau, Système ; les sections dont les routes n'existent pas encore sont annoncées « à venir », sans lien), barre d'état permanente (hôte, flavor et version, heure, DNS, fin de session), contenu en cartes. Densité au choix, 16 px ou 14 px, gardée par le navigateur (`localStorage`, clé `cloison.densite`). Le mobile est une cible : sous 48 rem, la navigation devient un tiroir (bouton Menu, fermeture par Fermer, Échap ou le voile) et l'état tient sur une ligne à faire défiler ; aucune prise de focus ne fait défiler la page.
 - **Appliance non initialisée** : tant que le compte initial n'est pas créé sur la console, les routes de l'API répondent `503 not_initialized`, mais les fichiers statiques de l'interface restent servis ; elle affiche alors « Appliance non initialisée », distinct de l'API indisponible, et revérifie toutes les 30 s.
-- **Session** : `POST /api/v0/session` avec `transport: "cookie"` pose le cookie `__Host-cloison-session` (`Secure`, `HttpOnly`, `SameSite=Strict`, durée de la session, non renouvelable) et rend un jeton anti-CSRF (`csrf_token`) à la place du jeton de session, qu'aucun script ne peut lire. `GET /api/v0/whoami` rend ce jeton anti-CSRF à une page rechargée. Avec le cookie, toute méthode autre que `GET` et `HEAD` exige l'en-tête `X-CSRF-Token`, sinon `403`. Le jeton Bearer reste le transport par défaut : rien ne change pour la CLI, et l'en-tête `Authorization` l'emporte sur le cookie.
+- **Session** : `POST /api/v0/session` avec `transport: "cookie"` pose le cookie `__Host-cloison-session` (`Secure`, `HttpOnly`, `SameSite=Strict`, durée de la session, non renouvelable) et rend un jeton anti-CSRF (`csrf_token`) à la place du jeton de session, qu'aucun script ne peut lire. `GET /api/v0/whoami` rend ce jeton anti-CSRF à une page rechargée. Avec le cookie, toute méthode autre que `GET` et `HEAD` exige l'en-tête `CloisonOS-API-CSRF-Token`, sinon `403`. Le jeton Bearer reste le transport par défaut : rien ne change pour la CLI, et l'en-tête `Authorization` l'emporte sur le cookie.
 - **Compte initial** : refusé comme par la CLI (console seulement), puisque `cloison-authd` écarte tout compte hors de `cloison-admin`.
 - **En-têtes** : CSP sans `unsafe-inline` ni `unsafe-eval` (`default-src 'none'`, scripts, styles et images de l'origine seulement, `form-action 'none'`, `frame-ancestors 'none'`, `require-trusted-types-for 'script'`), `X-Frame-Options: DENY`, `Permissions-Policy`, en plus des en-têtes communs. Fichiers en `no-cache` avec `ETag`.
 - **Tests** : `internal/webui` (service des fichiers, sources conformes à la CSP, accessibilité de base, chemins de l'API dans un seul module, garde-fous du mobile) et `internal/api` (cookie, anti-CSRF, compte refusé, en-têtes, fichiers servis avant l'initialisation).

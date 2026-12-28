@@ -405,6 +405,72 @@ func TestEndToEnd(t *testing.T) {
 			}
 		}
 	})
+	t.Run("en-têtes CloisonOS-* (A43)", func(t *testing.T) {
+		// Expect: 100-continue avec un corps : le client attend la réponse avant
+		// d'envoyer le corps, qu'un 413 ne lit jamais (pas d'écriture coupée).
+		tr := c.Transport.(*http.Transport).Clone()
+		tr.ExpectContinueTimeout = 10 * time.Second
+		c := &http.Client{Transport: tr, Timeout: c.Timeout}
+		raw := func(method, path string, body []byte, hdr ...string) (*http.Response, map[string]any) {
+			t.Helper()
+			req, _ := http.NewRequest(method, "https://cloisonos"+path, bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			if len(body) > 0 {
+				req.Header.Set("Expect", "100-continue")
+			}
+			for i := 0; i+1 < len(hdr); i += 2 {
+				req.Header[hdr[i]] = append(req.Header[hdr[i]], hdr[i+1]) // nom tel quel sur le fil
+			}
+			resp, err := c.Do(req)
+			if err != nil {
+				t.Fatalf("%s %s : %v", method, path, err)
+			}
+			defer resp.Body.Close()
+			var m map[string]any
+			_ = json.NewDecoder(resp.Body).Decode(&m)
+			return resp, m
+		}
+		for _, h := range [][]string{{"CloisonOS-Inconnu", "1"}, {"cloisonos-api-inconnu", "1"},
+			{"CloisonOS-ALLOY-Test", "1"}, {"CloisonOS-HTTP-Test", "1"}, {"CloisonOS-API-Version", "2026-12"},
+			{"CloisonOS_API_Force_Create", "true"}} {
+			for _, path := range []string{apiv0.Base + apiv0.PathStatus, "/"} {
+				resp, m := raw("GET", path, nil, h...)
+				errs, _ := m["errors"].([]any)
+				if resp.StatusCode != 400 || m["code"] != apiv0.CodeInvalidHeader || len(errs) != 1 {
+					t.Errorf("%s sur %s : %d %v", h[0], path, resp.StatusCode, m)
+				}
+			}
+		}
+		big := []byte(`{"x":"` + strings.Repeat("a", 64<<10) + `"}`)
+		// Ancien nom : sans effet, la limite reste 64 Kio ; nouveau nom, casse
+		// indifférente : limite ouverte (chemin inconnu ensuite : 404).
+		for _, h := range [][]string{{"X-Force-Create", "true"}, {"X-Force-Delete", "true"}} {
+			if resp, m := raw("PUT", "/api/inconnu", big, h...); resp.StatusCode != 413 || m["max_bytes"] != float64(64<<10) {
+				t.Errorf("%s : %d %v", h[0], resp.StatusCode, m["code"])
+			}
+		}
+		if resp, m := raw("PUT", "/api/inconnu", big, "cloisonos-api-force-create", "TRUE"); resp.StatusCode != 404 {
+			t.Errorf("nouveau nom : %d %v", resp.StatusCode, m["code"])
+		}
+		// CORS jamais ouvert, jamais Vary: Origin, aucune compression (le client
+		// demande gzip de lui-même).
+		for _, rq := range [][2]string{{"OPTIONS", apiv0.Base + apiv0.PathSession}, {"GET", apiv0.Base + apiv0.PathStatus},
+			{"GET", "/"}, {"OPTIONS", "/"}} {
+			resp, _ := raw(rq[0], rq[1], nil, "Origin", "https://attaquant.example", "Access-Control-Request-Method", "POST")
+			for k := range resp.Header {
+				if strings.HasPrefix(strings.ToLower(k), "access-control-") {
+					t.Errorf("%s %s : %s", rq[0], rq[1], k)
+				}
+			}
+			if v := strings.ToLower(strings.Join(resp.Header.Values("Vary"), ",")); strings.Contains(v, "origin") ||
+				resp.Uncompressed || resp.Header.Get("Content-Encoding") != "" {
+				t.Errorf("%s %s : Vary %q, compressé %v", rq[0], rq[1], v, resp.Uncompressed)
+			}
+			if rq[0] == "OPTIONS" && resp.StatusCode < 400 {
+				t.Errorf("préflight %s : %d", rq[1], resp.StatusCode)
+			}
+		}
+	})
 	t.Run("TLS 1.2 refusé", func(t *testing.T) {
 		_, err := e.client("10.20.30.40", tls.VersionTLS12, tls.VersionTLS12).Get("https://cloisonos" + apiv0.Base + apiv0.PathStatus)
 		if err == nil {

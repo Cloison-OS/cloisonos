@@ -187,6 +187,7 @@ Outil lancé en root par rc, une fois, après `cloison-init` et avant tout rése
 - **Lien** : `epair0`, `192.0.0.0/29` et un réseau ULA. Sans interface dans `edge` (une seule carte), les mêmes flux sortent par la passerelle de `mgmt`.
 - **DHCP** : `dhclient` tourne dans la jail. Un bail hors des plages d'administration est refusé sur `mgmt`. Une absence de bail n'est pas un échec.
 - **État** (`internal/enclavestate`, `/var/run/cloison/enclaves/state.json`, `root:cloisonapi` 0640) : ce qui est constaté dans chaque jail, pour les services de `system`. Le relevé vient d'un processus de l'outil qui entre dans la jail et abandonne root ; aucun binaire de la jail n'est exécuté par l'hôte, et ce qu'elle rend est borné et contrôlé. pf inactif : les interfaces de l'Enclave sont coupées.
+- **Répertoires écrits par `mgmt`** : l'hôte n'y suit jamais un lien (ADR-0030). `/var/run/cloison/ntp`, que l'API parcourt pour joindre le démon de temps, est un tmpfs à lui, monté `nosymfollow` ; les ancres DNSSEC (`/var/db/cloison-unbound/data`) sont sous un répertoire que seul root traverse, et aucun processus de l'hôte ne les lit.
 - **UUID** (v7) des Enclaves et de leurs interfaces : tirés une fois, gardés dans `/var/db/cloison-init/enclave-ids.json` avec l'identifiant de l'instance ; une autre instance en tire de nouveaux. La généralisation de l'image doit effacer ce fichier (rôle `finalize` du dépôt build), comme le reste de l'état de `cloison-init`.
 
 ## cloison-relayd : relais L4 de mgmt (#20)

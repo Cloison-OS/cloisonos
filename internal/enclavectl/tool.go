@@ -34,7 +34,7 @@ const (
 	DefaultRoots = "/usr/local/share/cloison/enclaves"
 	// DefaultRun : répertoire de l'hôte où vivent les sockets de CloisonOS.
 	DefaultRun = "/var/run/cloison"
-	// DefaultAnchors : ancres DNSSEC tenues à jour par unbound (RFC 5011).
+	// DefaultAnchors : ancres DNSSEC tenues à jour par unbound (RFC 5011), dans data.
 	DefaultAnchors = "/var/db/cloison-unbound"
 	// DefaultGroup : lecteurs de l'état.
 	DefaultGroup = "cloisonapi"
@@ -364,6 +364,25 @@ func (t *Tool) mount(ctx context.Context, fs, opts, from, to string) error {
 	return t.run(ctx, "/sbin/mount", "-t", fs, "-o", opts, from, to)
 }
 
+// ntpDir : répertoire du socket d'observation du démon de temps, écrit par mgmt et
+// parcouru par l'API.
+func (t *Tool) ntpDir() string { return filepath.Join(t.Run, "ntp") }
+
+// anchorsData est le répertoire monté dans mgmt, sous celui de root.
+func (t *Tool) anchorsData() string { return filepath.Join(t.Anchors, "data") }
+
+// shareNTP monte ce répertoire sur un tmpfs à lui. L'hôte n'y suit aucun lien
+// symbolique (nosymfollow, contrôlé par le noyau à chaque résolution, donc sans
+// course), et mgmt ne peut ni l'enlever, ni viser un fichier d'un autre système de
+// fichiers par un lien dur. Le répertoire caché dessous reste à root.
+func (t *Tool) shareNTP(ctx context.Context) error {
+	if err := t.mkdir(t.ntpDir(), 0o755, 0); err != nil {
+		return err
+	}
+	return t.mount(ctx, "tmpfs", fmt.Sprintf("size=1m,inodes=64,mode=755,uid=%d,gid=%d,nosuid,noexec,nosymfollow", uidNTP, uidNTP),
+		"tmpfs", t.ntpDir())
+}
+
 // createJail monte la racine d'une Enclave et crée sa jail, sans interface.
 //
 // Tous les points de montage sont dans la racine de l'image (lecture seule) ou dans un
@@ -416,10 +435,15 @@ func (t *Tool) createJail(ctx context.Context, p *plan, e *enclave) error {
 		if err := os.MkdirAll(filepath.Join(t.Run, "api"), 0o755); err != nil {
 			return err
 		}
-		if err := t.mkdir(filepath.Join(t.Run, "ntp"), 0o755, uidNTP); err != nil {
+		if err := t.shareNTP(ctx); err != nil {
 			return err
 		}
-		if err := t.mkdir(t.Anchors, 0o755, uidUnbound); err != nil {
+		// Aucun processus de l'hôte ne lit ce qu'unbound y écrit : seul root traverse le
+		// répertoire parent.
+		if err := t.mkdir(t.Anchors, 0o700, 0); err != nil {
+			return err
+		}
+		if err := t.mkdir(t.anchorsData(), 0o755, uidUnbound); err != nil {
 			return err
 		}
 	}
@@ -464,7 +488,7 @@ func (t *Tool) createJail(ctx context.Context, p *plan, e *enclave) error {
 		}
 	}
 	if e.Name == enclavestate.Mgmt {
-		if err := t.mount(ctx, "nullfs", "rw,nosuid,noexec", t.Anchors, filepath.Join(root, "var/db/unbound")); err != nil {
+		if err := t.mount(ctx, "nullfs", "rw,nosuid,noexec", t.anchorsData(), filepath.Join(root, "var/db/unbound")); err != nil {
 			return err
 		}
 	}
@@ -817,7 +841,7 @@ func (t *Tool) teardown(ctx context.Context) error {
 }
 
 // unmount démonte tout ce qui est sous les racines des jails, du plus profond au moins
-// profond.
+// profond, et le répertoire partagé avec le démon de temps.
 func (t *Tool) unmount(ctx context.Context) error {
 	base := filepath.Join(t.Run, "jails") + "/"
 	out, err := t.Exec(ctx, Command{Args: []string{"/sbin/mount", "-p"}})
@@ -826,7 +850,7 @@ func (t *Tool) unmount(ctx context.Context) error {
 	}
 	var points []string
 	for l := range strings.Lines(string(out)) {
-		if f := strings.Fields(l); len(f) >= 2 && strings.HasPrefix(f[1], base) {
+		if f := strings.Fields(l); len(f) >= 2 && (strings.HasPrefix(f[1], base) || f[1] == t.ntpDir()) {
 			points = append(points, f[1])
 		}
 	}

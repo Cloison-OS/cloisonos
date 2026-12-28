@@ -60,6 +60,10 @@ type Runner struct {
 	FlavorFile string
 	// OutputLog : sortie des commandes bootcmd et runcmd (0600).
 	OutputLog string
+	// Enclaves : le réseau est porté par les jails que crée cloison-enclave. L'hôte
+	// ne reçoit alors ni adresse ni route ; interfaces.json dit le reste. Faux :
+	// chemin de compatibilité, réseau configuré sur l'hôte.
+	Enclaves bool
 
 	Source     source.Source
 	Parse      func(ctx context.Context, in plan.Input) (*plan.Plan, error)
@@ -128,6 +132,16 @@ func (r *Runner) Local(ctx context.Context) error {
 	}
 	j.Event("init.started", started...)
 	st := loadState(r.StateDir)
+	if r.Enclaves {
+		// À chaque démarrage, et avant tout : une appliance initialisée sans les
+		// Enclaves garderait sinon un réseau sur l'hôte.
+		for name, content := range map[string]string{"network": hostOnlyNetwork, "routing": hostOnlyRouting} {
+			if err := r.writeRc(name, content); err != nil {
+				j.Alert("network.failed", "file", name, "reason", "write_failed")
+				return err
+			}
+		}
+	}
 
 	var p *plan.Plan
 	datasource := plan.KindNone
@@ -212,12 +226,14 @@ func (r *Runner) refuseDatasource(j *Journal, st State) error {
 		j.Event("instance.unchanged", "instance", st.InstanceID, "datasource", "refused")
 		return ErrRefused
 	}
-	files := renderNetwork("aucune", &plan.Network{}, nil, nil, j)
-	if err := r.writeRc("network", files.network); err != nil {
-		j.Alert("network.failed", "reason", "write_failed")
-	}
-	if err := r.writeRc("routing", files.routing); err != nil {
-		j.Alert("network.failed", "reason", "write_failed")
+	if !r.Enclaves {
+		files := renderNetwork("aucune", &plan.Network{}, nil, nil, j)
+		if err := r.writeRc("network", files.network); err != nil {
+			j.Alert("network.failed", "reason", "write_failed")
+		}
+		if err := r.writeRc("routing", files.routing); err != nil {
+			j.Alert("network.failed", "reason", "write_failed")
+		}
 	}
 	j.Alert("init.completed", "stage", "local", "result", "refused")
 	return ErrRefused
@@ -306,8 +322,10 @@ func (r *Runner) applyLocal(ctx context.Context, j *Journal, p *plan.Plan, flavo
 		j.Alert("interfaces.no_mgmt", "mode", af.Mode)
 	}
 
-	// 2. Réseau de l'hôte, puis route par défaut de chaque Enclave.
+	// 2. Adressage et route par défaut de chaque Enclave ; réseau de l'hôte si les
+	// Enclaves ne le portent pas.
 	var hosts []*hostInterface
+	af.Network = []InterfaceNetwork{}
 	switch {
 	case p.Network != nil && p.Network.Disabled:
 		j.Event("network.unmanaged")
@@ -317,8 +335,13 @@ func (r *Runner) applyLocal(ctx context.Context, j *Journal, p *plan.Plan, flavo
 			// Configuration fournie mais refusée : aucune interface configurée.
 			nw, ok = &plan.Network{}, false
 		}
-		files := renderNetwork(p.InstanceID, nw, af.Interfaces, all, j)
-		hosts = files.hosts
+		var global []plan.Route
+		hosts, global = resolveHosts(nw, af.Interfaces, all, j)
+		af.Network = interfaceNetworks(hosts, global, j)
+		if r.Enclaves {
+			break
+		}
+		files := renderHost(p.InstanceID, hosts, global, j)
 		for name, content := range map[string]string{"network": files.network, "routing": files.routing} {
 			if err := r.writeRc(name, content); err != nil {
 				j.Alert("network.failed", "file", name, "reason", "write_failed")

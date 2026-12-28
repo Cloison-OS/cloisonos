@@ -47,6 +47,10 @@ func TestValidate(t *testing.T) {
 		"plafond trop haut":      &Server{Upstream: "/x", MaxConns: 5000, MaxPerOrigin: 5, Idle: time.Minute, Lifetime: time.Minute},
 		"par origine > global":   &Server{Upstream: "/x", MaxConns: 4, MaxPerOrigin: 5, Idle: time.Minute, Lifetime: time.Minute},
 		"inactivité trop longue": &Server{Upstream: "/x", MaxConns: 10, MaxPerOrigin: 5, Idle: time.Hour, Lifetime: time.Minute},
+		"premier octet > inactivité": &Server{Upstream: "/x", MaxConns: 10, MaxPerOrigin: 5, Idle: time.Minute,
+			Start: 2 * time.Minute, Lifetime: time.Minute},
+		"premier octet négatif": &Server{Upstream: "/x", MaxConns: 10, MaxPerOrigin: 5, Idle: time.Minute,
+			Start: -time.Second, Lifetime: time.Minute},
 	} {
 		if s.Validate() == nil {
 			t.Errorf("%s : accepté", name)
@@ -227,5 +231,44 @@ func TestUpstreamDown(t *testing.T) {
 	_, _ = c.Read(make([]byte, 1))
 	if r := s.Rejections(); r[RejectUpstream] != 1 {
 		t.Fatalf("refus : %v", r)
+	}
+}
+
+// Connexion muette : fermée au délai du premier octet (Start), bien avant
+// l'inactivité ; une fois entamée, seule l'inactivité compte.
+func TestStartTimeout(t *testing.T) {
+	if StartTimeout != 5*time.Second {
+		t.Fatalf("StartTimeout %v, 5 s décidées", StartTimeout)
+	}
+	sock, headers := fakeAPI(t)
+	s := newServer(sock)
+	s.Idle, s.Start = 3*time.Second, 300*time.Millisecond
+	addr := start(t, s, "10.0.3.2:51000")
+	c, _ := net.Dial("tcp", addr)
+	defer c.Close()
+	<-headers
+	_ = c.SetReadDeadline(time.Now().Add(5 * time.Second))
+	t0 := time.Now()
+	_, err := c.Read(make([]byte, 1))
+	if err == nil || time.Since(t0) > 2*time.Second {
+		t.Fatalf("connexion muette non fermée au premier octet : %v après %v", err, time.Since(t0))
+	}
+	// Entamée : un silence plus long que Start ne coupe rien.
+	c2, _ := net.Dial("tcp", addr)
+	defer c2.Close()
+	<-headers
+	_, _ = c2.Write([]byte("a"))
+	time.Sleep(time.Second)
+	_, _ = c2.Write([]byte("b\n"))
+	_ = c2.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if line, err := bufio.NewReader(c2).ReadString('\n'); err != nil || line != "ab\n" {
+		t.Fatalf("connexion entamée coupée : %q %v", line, err)
+	}
+	// Défaut : StartTimeout, borné par Idle.
+	if d := (&Server{Idle: time.Second}).startTimeout(); d != time.Second {
+		t.Fatalf("défaut borné : %v", d)
+	}
+	if d := (&Server{Idle: time.Minute}).startTimeout(); d != StartTimeout {
+		t.Fatalf("défaut : %v", d)
 	}
 }

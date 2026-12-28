@@ -103,7 +103,9 @@ var routes = []route{
 		summary: "Ouvrir une session",
 		description: "Compte local membre de cloison-admin, phrase de passe, puis code TOTP ou code de secours (A15). " +
 			"Échecs indistincts, quel que soit le motif, avec un délai plancher commun (1,5 s) ; 10 échecs par 5 min " +
-			"par origine et par compte, puis 429. Le compte initial est toujours refusé (ADR-0018). " +
+			"par origine et par compte, puis 429 avec Retry-After ; chaque essai est réservé avant sa vérification, " +
+			"si bien qu'en rafale simultanée aucun essai au-delà de la limite n'est vérifié (429 aussitôt, cloisonos#70). " +
+			"Le compte initial est toujours refusé (ADR-0018). " +
 			"Transport bearer (défaut) : jeton dans le corps. Transport cookie (interface web, A33) : cookie " +
 			SessionCookie + " et csrf_token dans le corps, aucun jeton.",
 		public: (*Server).login, request: loginRequest{}, maxBody: MaxSessionBody,

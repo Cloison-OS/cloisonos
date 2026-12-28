@@ -14,3 +14,6 @@ func Enter() error { return nil }
 
 // NoTrace : sans effet hors FreeBSD.
 func NoTrace() error { return nil }
+
+// NoTraceAll : sans effet hors FreeBSD.
+func NoTraceAll() error { return nil }

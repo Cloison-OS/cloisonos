@@ -85,6 +85,8 @@ type Tool struct {
 	JailID     func(name string) (int, error)
 	HasIface   func(name string) bool
 	Now        func() time.Time
+	// BootID rend kern.boot_id en hexadécimal, ou une chaîne vide.
+	BootID func() string
 	// Chown vaut faux dans les essais sans root.
 	NoChown bool
 }
@@ -882,6 +884,7 @@ func (t *Tool) writeFailed(causes map[string]string) error {
 
 // write écrit l'état dans son répertoire, root:cloisonapi 0750.
 func (t *Tool) write(st *enclavestate.File) error {
+	t.complete(st)
 	dir := filepath.Dir(t.StateFile)
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return err

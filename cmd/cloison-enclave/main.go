@@ -104,7 +104,7 @@ func run(args []string) int {
 	}
 	t := &enclavectl.Tool{StateDir: *stateDir, StateFile: *out, Roots: *roots, Run: *runDir, Anchors: *anchors,
 		Group: *group, Audit: j, Restart: services, Exec: enclavectl.SystemExec, Interfaces: ifsel.SystemInterfaces,
-		JailID: jail.ID, HasIface: func(n string) bool { _, err := net.InterfaceByName(n); return err == nil }}
+		JailID: jail.ID, BootID: enclavectl.KernelBootID, HasIface: func(n string) bool { _, err := net.InterfaceByName(n); return err == nil }}
 	// Un arrêt pendant la création ne laisse rien d'à moitié fait : l'échec est défait
 	// avec un contexte neuf.
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)

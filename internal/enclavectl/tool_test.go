@@ -1,0 +1,331 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package enclavectl
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Cloison-OS/cloisonos/internal/audit"
+	"github.com/Cloison-OS/cloisonos/internal/cinit"
+	"github.com/Cloison-OS/cloisonos/internal/cinit/ifsel"
+	"github.com/Cloison-OS/cloisonos/internal/enclavestate"
+)
+
+// bench simule l'hôte : il garde les commandes et l'existence des jails.
+type bench struct {
+	*Tool
+	t      *testing.T
+	log    []string
+	jails  map[string]bool
+	mounts []string
+	pfOff  map[string]bool
+	admin  string            // adresse de l'interface de mgmt
+	fail   func(string) bool // commande à faire échouer
+	dhcp   bool              // dhclient en cours
+}
+
+func newBench(t *testing.T, af *cinit.AssignmentFile) *bench {
+	t.Helper()
+	dir := t.TempDir()
+	b := &bench{t: t, jails: map[string]bool{}, pfOff: map[string]bool{}, admin: "10.0.3.15/24", dhcp: true}
+	b.Tool = &Tool{StateDir: filepath.Join(dir, "state"), StateFile: filepath.Join(dir, "run/enclaves/state.json"),
+		Roots: filepath.Join(dir, "roots"), Run: filepath.Join(dir, "run"), Anchors: filepath.Join(dir, "anchors"),
+		Audit: &audit.Memory{}, NoChown: true, Exec: b.exec,
+		Interfaces: func() ([]ifsel.Interface, error) { return both, nil },
+		JailID: func(n string) (int, error) {
+			if b.jails[n] {
+				return map[string]int{"mgmt": 1, "edge": 2}[n], nil
+			}
+			return 0, errors.New("absente")
+		},
+		HasIface: func(string) bool { return true },
+		Now:      func() time.Time { return time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC) }}
+	for _, e := range []string{"mgmt", "edge"} {
+		for _, d := range []string{"dev", "var/run", "var/empty", "var/db/unbound", "sbin", "bin"} {
+			if err := os.MkdirAll(filepath.Join(b.Roots, e, d), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, f := range []string{"sbin/pfctl", "sbin/dhclient", "sbin/dhclient-script", "bin/sh"} {
+			if err := os.WriteFile(filepath.Join(b.Roots, e, f), nil, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := os.MkdirAll(b.StateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if af != nil {
+		j, _ := json.Marshal(af)
+		if err := os.WriteFile(filepath.Join(b.StateDir, "interfaces.json"), j, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return b
+}
+
+func (b *bench) exec(_ context.Context, c Command) ([]byte, error) {
+	l := strings.Join(c.Args, " ")
+	b.log = append(b.log, l)
+	if b.fail != nil && b.fail(l) {
+		return nil, errors.New("échec simulé")
+	}
+	a := c.Args
+	has := func(s string) bool { return strings.Contains(l, s) }
+	switch {
+	case has("/mount -p"):
+		return []byte(strings.Join(b.mounts, "\n")), nil
+	case has("/mount -t"):
+		b.mounts = append(b.mounts, "x "+a[len(a)-1]+" t o 0 0")
+	case has("/umount"):
+		_ = os.RemoveAll(a[len(a)-1]) // le tmpfs disparaît avec son contenu
+		b.mounts = slices.DeleteFunc(b.mounts, func(m string) bool { return strings.Fields(m)[1] == a[len(a)-1] })
+	case has("/jail -c"):
+		b.jails[strings.TrimPrefix(a[2], "name=")] = true
+	case has("/jail -r"):
+		delete(b.jails, a[2])
+	case has("-s info"):
+		if b.pfOff[a[1]] {
+			return []byte("Status: Disabled"), nil
+		}
+		return []byte("Status: Enabled for 0 days"), nil
+	case has("-s rules"):
+		return []byte("block drop all\npass ...\n"), nil
+	case has("pgrep") && !b.dhcp:
+		return nil, errors.New("aucun")
+	case has(" " + ProbeArg + " 1"):
+		return []byte(`[{"name":"epair0a","up":true,"addrs":[]},{"name":"vtnet0","up":true,"addrs":["` + b.admin + `"]},{"name":"vtnet1","up":true,"addrs":["` + b.admin + `"]}]`), nil
+	case has(" " + ProbeArg + " 2"):
+		return []byte(`[{"name":"epair0b","up":true,"addrs":[]},{"name":"vtnet0","up":true,"addrs":["203.0.113.10/24"]}]`), nil
+	case has("ifconfig -j mgmt -l"):
+		return []byte("lo0 epair0a vtnet1"), nil
+	case has("ifconfig -j edge -l"):
+		return []byte("lo0 epair0b vtnet0"), nil
+	}
+	return nil, nil
+}
+
+func (b *bench) at(part string) int {
+	return slices.IndexFunc(b.log, func(l string) bool { return strings.Contains(l, part) })
+}
+
+func (b *bench) state() *enclavestate.File {
+	b.t.Helper()
+	st, err := enclavestate.Load(b.StateFile)
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	return st
+}
+
+func (b *bench) statuses() string {
+	var s []string
+	for _, e := range b.state().Enclaves {
+		s = append(s, e.Name+"="+e.Status)
+	}
+	return strings.Join(s, " ")
+}
+
+func TestUpOrder(t *testing.T) {
+	b := newBench(t, dual())
+	if err := b.Up(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if s := b.statuses(); s != "system=up mgmt=up edge=up" {
+		t.Errorf("état : %s", s)
+	}
+	// pf actif partout avant la première interface montée ; dhclient, qui monte celle de
+	// mgmt, en dernier.
+	pf := max(b.at("jexec mgmt /sbin/pfctl -q -p /dev/stdin -e"), b.at("jexec edge /sbin/pfctl -q -p /dev/stdin -e"))
+	if pf < 0 {
+		t.Fatal("pf jamais activé")
+	}
+	for i, l := range b.log {
+		if strings.HasSuffix(l, " up") && !strings.Contains(l, " lo0 ") && i < pf {
+			t.Errorf("interface montée avant pf : %s", l)
+		}
+	}
+	if d := b.at("/sbin/dhclient"); d < b.at("-inet6 default fe80::1%vtnet0") || d < 0 {
+		t.Errorf("dhclient lancé trop tôt (%d)", d)
+	}
+	// Privilèges horaires : mgmt seule ; bpf : seulement l'Enclave en DHCP.
+	for _, l := range b.log {
+		if strings.Contains(l, "/jail -c") {
+			mgmt := strings.Contains(l, "name=mgmt")
+			if strings.Contains(l, "allow.settime") != mgmt || strings.Contains(l, "devfs_ruleset="+rulesetDHCP) != mgmt {
+				t.Errorf("jail : %s", l)
+			}
+		}
+		// L'hôte n'adresse et ne monte aucune interface.
+		if strings.HasPrefix(l, "/sbin/ifconfig ") && !strings.Contains(l, " -j ") && (strings.HasSuffix(l, " up") || strings.Contains(l, "inet")) {
+			t.Errorf("interface configurée sur l'hôte : %s", l)
+		}
+	}
+	// Relancé : rien n'est refait.
+	b.log = nil
+	if err := b.Up(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if b.at("jail -c") >= 0 || b.at("jail -r") >= 0 {
+		t.Errorf("relance : Enclaves refaites\n%s", strings.Join(b.log, "\n"))
+	}
+}
+
+// Un échec à n'importe quelle commande ne laisse rien d'ouvert : ni jail, ni montage,
+// et un état en échec, avec sa cause.
+func TestUpFailsClosed(t *testing.T) {
+	ref := newBench(t, dual())
+	if err := ref.Up(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	created := ref.at("devfs rule")
+	last := ref.at("/sbin/dhclient")
+	for n := created; n < last; n++ {
+		b := newBench(t, dual())
+		b.fail = func(string) bool { return len(b.log) == n+1 }
+		err := b.Up(t.Context())
+		if !errors.Is(err, ErrFailed) {
+			t.Fatalf("échec de %q : %v", ref.log[n], err)
+		}
+		if len(b.jails) != 0 || len(b.mounts) != 0 {
+			t.Errorf("échec de %q : jails %v, montages %v", ref.log[n], b.jails, b.mounts)
+		}
+		if s := b.statuses(); s != "system=up mgmt=failed edge=failed" {
+			t.Errorf("échec de %q : %s", ref.log[n], s)
+		}
+	}
+}
+
+func TestUpRefused(t *testing.T) {
+	af := dual()
+	af.Mode, af.Refused = cinit.ModeRefused, "ambiguous"
+	for name, b := range map[string]*bench{"refus": newBench(t, af), "sans attribution": newBench(t, nil)} {
+		if err := b.Up(t.Context()); !errors.Is(err, ErrFailed) {
+			t.Errorf("%s : %v", name, err)
+		}
+		if b.at("jail -c") >= 0 || b.at(" vnet ") >= 0 {
+			t.Errorf("%s : jail ou interface touchée", name)
+		}
+		if f := b.state().Failures(); len(f) != 2 {
+			t.Errorf("%s : causes %v", name, f)
+		}
+	}
+	// Racine de jail incomplète.
+	b := newBench(t, dual())
+	os.Remove(filepath.Join(b.Roots, "mgmt/sbin/dhclient"))
+	if err := b.Up(t.Context()); err == nil || !strings.Contains(err.Error(), "racine incomplète") {
+		t.Errorf("racine incomplète : %v", err)
+	}
+}
+
+func TestDownAndRefresh(t *testing.T) {
+	b := newBench(t, dual())
+	if err := b.Up(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Down(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(b.jails) != 0 || len(b.mounts) != 0 {
+		t.Errorf("restes : %v %v", b.jails, b.mounts)
+	}
+	if b.at("ifconfig vtnet1 -vnet mgmt") > b.at("jail -r mgmt") {
+		t.Error("interface non reprise avant l'arrêt de la jail")
+	}
+	// Le relevé garde la cause connue tant que la jail manque.
+	if err := b.Refresh(t.Context()); !errors.Is(err, ErrFailed) {
+		t.Fatal(err)
+	}
+	if f := b.state().Failures(); len(f) != 2 || f[0] != "mgmt : Enclave arrêtée" {
+		t.Errorf("causes : %v", f)
+	}
+}
+
+func TestRefreshRestartsOnAddressChange(t *testing.T) {
+	b := newBench(t, dual())
+	b.Restart = []string{"cloison_secretd", "cloison_relayd"}
+	if err := b.Up(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		admin   string
+		restart bool
+	}{{"10.0.3.15/24", false}, {"10.0.3.99/24", true}, {"10.0.3.99/24", false},
+		{"203.0.113.9/24", true}, {"198.51.100.1/24", false}} { // hors plages : plus aucune adresse, puis rien de neuf
+		b.log, b.admin = nil, c.admin
+		if err := b.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if got := b.at("service cloison_secretd restart") >= 0 && b.at("service cloison_relayd restart") >= 0; got != c.restart {
+			t.Errorf("%s : relance %v", c.admin, got)
+		}
+	}
+}
+
+func TestRefreshRevivesDHCP(t *testing.T) {
+	b := newBench(t, dual())
+	if err := b.Up(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	b.log = nil
+	if err := b.Refresh(t.Context()); err != nil || b.at("/sbin/dhclient") >= 0 {
+		t.Errorf("dhclient relancé sans raison : %v", err)
+	}
+	b.dhcp = false
+	if err := b.Refresh(t.Context()); err != nil || b.at("jexec mgmt /sbin/dhclient") < 0 || b.at("jexec edge /sbin/dhclient") >= 0 {
+		t.Errorf("dhclient de mgmt non relancé : %v\n%s", err, strings.Join(b.log, "\n"))
+	}
+}
+
+// Une Enclave dont pf ne filtre plus est coupée, puis recréée par Up.
+func TestRefreshClosesUnfiltered(t *testing.T) {
+	b := newBench(t, dual())
+	if err := b.Up(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	b.pfOff["mgmt"], b.log = true, nil
+	if err := b.Refresh(t.Context()); !errors.Is(err, ErrFailed) {
+		t.Fatal(err)
+	}
+	if b.at("ifconfig -j mgmt vtnet1 down") < 0 || b.statuses() != "system=up mgmt=failed edge=up" {
+		t.Errorf("Enclave sans filtre laissée ouverte : %s\n%s", b.statuses(), strings.Join(b.log, "\n"))
+	}
+	b.pfOff["mgmt"] = false
+	if err := b.Up(t.Context()); err != nil || b.at("jail -c name=mgmt") < 0 {
+		t.Errorf("non recréée : %v", err)
+	}
+}
+
+func TestLockExcludes(t *testing.T) {
+	b := newBench(t, nil)
+	unlock, ok, err := b.Lock(true)
+	if err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	if _, ok, err := b.Lock(false); ok || err != nil {
+		t.Errorf("second verrou : %v %v", ok, err)
+	}
+	unlock()
+	if u, ok, _ := b.Lock(false); !ok {
+		t.Error("verrou non rendu")
+	} else {
+		u()
+	}
+}
+
+func TestClip(t *testing.T) {
+	if got := clip("é\né é", 4); got != "é " && got != "é é" {
+		t.Errorf("%q", got)
+	}
+	if got := clip("ab\xffc", 10); got != "ab?c" {
+		t.Errorf("%q", got)
+	}
+}

@@ -1,0 +1,918 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package enclavectl
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"os/user"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+	"unicode/utf8"
+
+	"github.com/Cloison-OS/cloisonos/internal/audit"
+	"github.com/Cloison-OS/cloisonos/internal/cinit"
+	"github.com/Cloison-OS/cloisonos/internal/cinit/ifsel"
+	"github.com/Cloison-OS/cloisonos/internal/enclavestate"
+)
+
+// Emplacements par défaut.
+const (
+	// DefaultRoots : racines minimales des jails, une par Enclave, construites avec
+	// l'image et montées en lecture seule.
+	DefaultRoots = "/usr/local/share/cloison/enclaves"
+	// DefaultRun : répertoire de l'hôte où vivent les sockets de CloisonOS.
+	DefaultRun = "/var/run/cloison"
+	// DefaultAnchors : ancres DNSSEC tenues à jour par unbound (RFC 5011).
+	DefaultAnchors = "/var/db/cloison-unbound"
+	// DefaultGroup : lecteurs de l'état.
+	DefaultGroup = "cloisonapi"
+)
+
+// inJail : répertoire de l'outil dans chaque jail, en lecture seule.
+const inJail = "/var/run/cloison"
+
+// Jeux de règles devfs : périphériques de base, et les mêmes avec bpf (DHCP).
+const (
+	rulesetBase = "20"
+	rulesetDHCP = "21"
+)
+
+var devices = []string{"null", "zero", "random", "urandom", "stdin", "stdout", "stderr", "fd", "fd/*"}
+
+// Comptes de la base FreeBSD.
+const (
+	uidUnbound = 59
+	uidNTP     = 123
+)
+
+const (
+	cmdTimeout  = 30 * time.Second
+	dhcpTimeout = 45 * time.Second
+	devdPipe    = "devd.seqpacket.pipe"
+)
+
+// ErrFailed : une Enclave n'est pas en place ; la cause est dans l'état.
+var ErrFailed = errors.New("Enclaves non créées : administration fermée")
+
+// Tool crée, relève et défait les Enclaves.
+type Tool struct {
+	StateDir  string // répertoire d'état de cloison-init (interfaces.json)
+	StateFile string // enclavestate.Path
+	Roots     string
+	Run       string
+	Anchors   string
+	Group     string
+	Audit     audit.Logger
+	// Restart : services rc relancés par Refresh quand les adresses d'administration
+	// changent (certificat, écoute du relais).
+	Restart []string
+
+	// Remplaçables dans les essais.
+	Exec       func(ctx context.Context, c Command) ([]byte, error)
+	Interfaces func() ([]ifsel.Interface, error)
+	JailID     func(name string) (int, error)
+	HasIface   func(name string) bool
+	Now        func() time.Time
+	// Chown vaut faux dans les essais sans root.
+	NoChown bool
+}
+
+// Command est une commande de la base à lancer.
+type Command struct {
+	Stdin   string // fichier ouvert en lecture et écriture sur l'entrée standard
+	Timeout time.Duration
+	Args    []string
+}
+
+// SystemExec lance la commande, sans environnement hérité. L'erreur porte la fin de
+// sa sortie d'erreur.
+func SystemExec(ctx context.Context, c Command) ([]byte, error) {
+	if c.Timeout == 0 {
+		c.Timeout = cmdTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.Timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, c.Args[0], c.Args[1:]...)
+	cmd.Env = []string{"PATH=/sbin:/bin:/usr/sbin:/usr/bin", "LC_ALL=C"}
+	cmd.Dir = "/"
+	// Un démon lancé par la commande garde ses sorties ouvertes : ne pas l'attendre.
+	cmd.WaitDelay = 2 * time.Second
+	if c.Stdin != "" {
+		f, err := os.OpenFile(c.Stdin, os.O_RDWR, 0)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		cmd.Stdin = f
+	}
+	var out, errb limited
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	err := cmd.Run()
+	if errors.Is(err, exec.ErrWaitDelay) {
+		err = nil
+	}
+	if err != nil {
+		msg := strings.TrimSpace(errb.String())
+		if i := strings.LastIndexByte(msg, '\n'); i >= 0 {
+			msg = msg[i+1:]
+		}
+		return out.Bytes(), fmt.Errorf("%s : %w (%s)", filepath.Base(c.Args[0]), err, clip(msg, 200))
+	}
+	return out.Bytes(), nil
+}
+
+// limited garde au plus maxProbe octets et un de plus, puis jette la suite.
+type limited struct{ bytes.Buffer }
+
+func (l *limited) Write(p []byte) (int, error) {
+	if room := maxProbe + 1 - l.Len(); room > 0 {
+		l.Buffer.Write(p[:min(room, len(p))])
+	}
+	return len(p), nil
+}
+
+// clip coupe un texte à n octets, sur une frontière de caractère, et sur une ligne.
+func clip(s string, n int) string {
+	s = strings.ToValidUTF8(strings.Join(strings.Fields(s), " "), "?")
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+func (t *Tool) run(ctx context.Context, args ...string) error {
+	_, err := t.Exec(ctx, Command{Args: args})
+	return err
+}
+
+func (t *Tool) now() time.Time {
+	if t.Now != nil {
+		return t.Now()
+	}
+	return time.Now()
+}
+
+func (t *Tool) root(name string) string { return filepath.Join(t.Run, "jails", name) }
+
+// Lock prend le verrou de l'outil : une opération à la fois. wait faux : rend faux si
+// une autre est en cours.
+func (t *Tool) Lock(wait bool) (unlock func(), ok bool, err error) {
+	if err := os.MkdirAll(t.Run, 0o755); err != nil {
+		return nil, false, err
+	}
+	f, err := os.OpenFile(filepath.Join(t.Run, "enclave.lock"), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return nil, false, err
+	}
+	how := syscall.LOCK_EX
+	if !wait {
+		how |= syscall.LOCK_NB
+	}
+	if err := syscall.Flock(int(f.Fd()), how); err != nil {
+		f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	return func() { f.Close() }, true, nil
+}
+
+// failure est l'échec d'une Enclave ; Enclave vide : refus d'ensemble.
+type failure struct {
+	Enclave string
+	Err     error
+}
+
+func (f *failure) Error() string { return f.Err.Error() }
+func (f *failure) Unwrap() error { return f.Err }
+
+// Up crée les Enclaves. Déjà en place, il ne fait que relever leur état.
+func (t *Tool) Up(ctx context.Context) error {
+	if t.inPlace() {
+		t.Audit.Event("enclaves.unchanged")
+		return t.Refresh(ctx)
+	}
+	err := t.create(ctx)
+	if err == nil {
+		return t.observe(ctx, nil)
+	}
+	// Tout ou rien : ce qui a été créé est défait avant d'écrire l'état, même si
+	// l'outil est interrompu.
+	if derr := t.teardown(context.WithoutCancel(ctx)); derr != nil {
+		audit.Alert(t.Audit, "enclaves.cleanup.failed", "reason", derr.Error())
+	}
+	var f *failure
+	where := ""
+	if errors.As(err, &f) {
+		where = f.Enclave
+	}
+	audit.Alert(t.Audit, "enclaves.failed", "enclave", where, "reason", clip(err.Error(), 200))
+	causes := map[string]string{}
+	for _, n := range []string{enclavestate.Mgmt, enclavestate.Edge} {
+		if where == "" || where == n {
+			causes[n] = err.Error()
+		} else {
+			causes[n] = "non créée : échec de l'Enclave " + where
+		}
+	}
+	if werr := t.writeFailed(causes); werr != nil {
+		return fmt.Errorf("%w ; %v ; état non écrit : %v", ErrFailed, err, werr)
+	}
+	return fmt.Errorf("%w ; %v", ErrFailed, err)
+}
+
+// inPlace dit si les deux jails existent et si le dernier état les donne en place.
+func (t *Tool) inPlace() bool {
+	st, err := enclavestate.Load(t.StateFile)
+	if err != nil {
+		return false
+	}
+	for _, n := range []string{enclavestate.Mgmt, enclavestate.Edge} {
+		e, ok := st.Find(n)
+		if _, jerr := t.JailID(n); !ok || e.Status != enclavestate.Up || jerr != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// load lit l'attribution et calcule le plan.
+func (t *Tool) load() (*plan, error) {
+	af, err := cinit.LoadAssignments(t.StateDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, errNoAssignment
+	}
+	if err != nil {
+		return nil, err
+	}
+	present, err := t.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+	return newPlan(af, present)
+}
+
+func (t *Tool) create(ctx context.Context) error {
+	// Restes d'un essai interrompu : les interfaces reviennent d'abord à l'hôte.
+	if err := t.teardown(ctx); err != nil {
+		return fmt.Errorf("nettoyage : %w", err)
+	}
+	p, err := t.load()
+	if err != nil {
+		return err
+	}
+	for _, n := range p.Notes {
+		audit.Alert(t.Audit, n[0], n[1:]...)
+	}
+	// Présents dans le noyau ou déjà chargés, ils ne sont pas rechargés : securelevel 1
+	// l'interdit, même sans effet.
+	for _, m := range []string{"pf", "if_epair", "nullfs", "tmpfs"} {
+		if t.run(ctx, "/sbin/kldstat", "-q", "-m", m) == nil {
+			continue
+		}
+		if err := t.run(ctx, "/sbin/kldload", "-n", m); err != nil {
+			return err
+		}
+	}
+	if err := t.devfsRules(ctx); err != nil {
+		return err
+	}
+	for _, e := range p.enclaves() {
+		if err := t.createJail(ctx, p, e); err != nil {
+			return &failure{e.Name, err}
+		}
+	}
+	if err := t.run(ctx, "/sbin/ifconfig", linkPair, "create"); err != nil {
+		return err
+	}
+	// pf est actif dans les deux jails avant qu'une seule interface y soit montée.
+	for _, e := range p.enclaves() {
+		if err := t.moveInterfaces(ctx, e); err != nil {
+			return &failure{e.Name, err}
+		}
+		if err := t.loadPF(ctx, e); err != nil {
+			return &failure{e.Name, err}
+		}
+	}
+	for _, e := range p.enclaves() {
+		if err := t.linkUp(ctx, e); err != nil {
+			return &failure{e.Name, err}
+		}
+	}
+	// edge d'abord ; l'interface de mgmt n'est montée que si tout le reste a réussi.
+	for _, e := range p.enclaves() {
+		if err := t.address(ctx, p, e); err != nil {
+			return &failure{e.Name, err}
+		}
+	}
+	t.startDHCP(ctx, p)
+	return nil
+}
+
+// devfsRules écrit les deux jeux de règles devfs, sans dépendre de /etc/devfs.rules.
+func (t *Tool) devfsRules(ctx context.Context) error {
+	for _, rs := range []string{rulesetBase, rulesetDHCP} {
+		devs := devices
+		if rs == rulesetDHCP {
+			devs = append(slices.Clone(devices), "bpf", "bpf*")
+		}
+		rules := [][]string{{"delset"}, {"add", "hide"}}
+		for _, d := range devs {
+			rules = append(rules, []string{"add", "path", d, "unhide"})
+		}
+		for _, r := range rules {
+			if err := t.run(ctx, append([]string{"/sbin/devfs", "rule", "-s", rs}, r...)...); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (t *Tool) mkdir(path string, mode os.FileMode, uid int) error {
+	if err := os.MkdirAll(path, mode); err != nil {
+		return err
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		return err
+	}
+	if t.NoChown {
+		return nil
+	}
+	return os.Lchown(path, uid, uid)
+}
+
+func (t *Tool) mount(ctx context.Context, fs, opts, from, to string) error {
+	return t.run(ctx, "/sbin/mount", "-t", fs, "-o", opts, from, to)
+}
+
+// createJail monte la racine d'une Enclave et crée sa jail, sans interface.
+//
+// Tous les points de montage sont dans la racine de l'image (lecture seule) ou dans un
+// tmpfs que l'outil remplit puis passe en lecture seule, avant que quoi que ce soit
+// tourne dans la jail : l'hôte n'y suit jamais un chemin que la jail contrôle.
+func (t *Tool) createJail(ctx context.Context, p *plan, e *enclave) error {
+	src, root := filepath.Join(t.Roots, e.Name), t.root(e.Name)
+	need := []string{"dev", "var/run", "var/empty", "sbin/pfctl"}
+	if e.Name == enclavestate.Mgmt {
+		need = append(need, "var/db/unbound")
+	}
+	if e.dhcp() {
+		need = append(need, "sbin/dhclient", "sbin/dhclient-script", "bin/sh")
+	}
+	for _, n := range need {
+		if _, err := os.Lstat(filepath.Join(src, n)); err != nil {
+			return fmt.Errorf("racine incomplète : %w", err)
+		}
+	}
+	if err := t.mkdir(filepath.Dir(root), 0o700, 0); err != nil {
+		return err
+	}
+	if err := t.mkdir(root, 0o755, 0); err != nil {
+		return err
+	}
+	ruleset := rulesetBase
+	if e.dhcp() {
+		ruleset = rulesetDHCP
+	}
+	run := filepath.Join(root, "var/run")
+	if err := t.mount(ctx, "nullfs", "ro,nosuid", src, root); err != nil {
+		return err
+	}
+	if err := t.mount(ctx, "devfs", "ruleset="+ruleset, "devfs", filepath.Join(root, "dev")); err != nil {
+		return err
+	}
+	if err := t.mount(ctx, "tmpfs", "size=1m,mode=755,nosuid", "tmpfs", run); err != nil {
+		return err
+	}
+	type sub struct{ fs, opts, from, to string }
+	var subs []sub
+	files := map[string]string{"pf.conf": p.pfRules(e)}
+	if e.Name == enclavestate.Mgmt {
+		subs = []sub{
+			{"nullfs", "ro,nosuid", filepath.Join(t.Run, "api"), "cloison/api"},
+			{"nullfs", "rw,nosuid,noexec", filepath.Join(t.Run, "ntp"), "ntpd-rs"},
+			{"tmpfs", fmt.Sprintf("size=1m,mode=755,uid=%d,gid=%d,nosuid,noexec", uidUnbound, uidUnbound), "tmpfs", "unbound"},
+		}
+		// Le répertoire du socket de l'API reste à son service, qui en fixe les droits.
+		if err := os.MkdirAll(filepath.Join(t.Run, "api"), 0o755); err != nil {
+			return err
+		}
+		if err := t.mkdir(filepath.Join(t.Run, "ntp"), 0o755, uidNTP); err != nil {
+			return err
+		}
+		if err := t.mkdir(t.Anchors, 0o755, uidUnbound); err != nil {
+			return err
+		}
+	}
+	if e.dhcp() {
+		subs = append(subs, sub{"tmpfs", "size=1m,mode=755,nosuid,noexec", "tmpfs", "dhclient"})
+		for _, pt := range e.Ports {
+			if pt.DHCP4 {
+				files["dhclient.conf."+pt.Name] = dhclientConf(pt.Name)
+				files["dhclient-script."+pt.Name] = dhclientScript(e, pt.Name)
+			}
+		}
+	}
+	for _, s := range subs {
+		if err := os.MkdirAll(filepath.Join(run, s.to), 0o755); err != nil {
+			return err
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(run, "cloison"), 0o755); err != nil {
+		return err
+	}
+	for n, content := range files {
+		mode := os.FileMode(0o444)
+		if strings.HasPrefix(n, "dhclient-script.") {
+			mode = 0o555
+		}
+		if err := os.WriteFile(filepath.Join(run, "cloison", n), []byte(content), mode); err != nil {
+			return err
+		}
+	}
+	if e.Name == enclavestate.Mgmt {
+		// Point de montage du socket de devd (MountDevd) : lui-même un socket.
+		if err := placeholder(filepath.Join(run, devdPipe)); err != nil {
+			return err
+		}
+	}
+	if err := t.run(ctx, "/sbin/mount", "-u", "-o", "ro", run); err != nil {
+		return err
+	}
+	for _, s := range subs {
+		if err := t.mount(ctx, s.fs, s.opts, s.from, filepath.Join(run, s.to)); err != nil {
+			return err
+		}
+	}
+	if e.Name == enclavestate.Mgmt {
+		if err := t.mount(ctx, "nullfs", "rw,nosuid,noexec", t.Anchors, filepath.Join(root, "var/db/unbound")); err != nil {
+			return err
+		}
+	}
+
+	args := []string{"/usr/sbin/jail", "-c", "name=" + e.Name, "path=" + root, "host.hostname=" + e.Name,
+		"vnet", "persist", "children.max=0", "securelevel=1", "enforce_statfs=2", "devfs_ruleset=" + ruleset,
+		"allow.noset_hostname", "allow.nosysvipc", "allow.noraw_sockets", "allow.nochflags", "allow.nomount",
+		"allow.noread_msgbuf", "allow.nosocket_af"}
+	if e.Name == enclavestate.Mgmt {
+		// Privilèges horaires : à mgmt seule (ADR-0030).
+		args = append(args, "allow.adjtime", "allow.settime")
+	}
+	if err := t.run(ctx, args...); err != nil {
+		return err
+	}
+	if err := t.run(ctx, append([]string{"/sbin/sysctl", "-j", e.Name}, e.sysctls()...)...); err != nil {
+		return err
+	}
+	return t.run(ctx, "/sbin/ifconfig", "-j", e.Name, "lo0", "inet", "127.0.0.1/8", "up")
+}
+
+// placeholder crée un socket que personne n'écoute.
+func placeholder(path string) error {
+	l, err := net.ListenUnix("unixpacket", &net.UnixAddr{Name: path, Net: "unixpacket"})
+	if err != nil {
+		return err
+	}
+	l.SetUnlinkOnClose(false)
+	return l.Close()
+}
+
+// moveInterfaces donne à la jail son bout du lien et ses interfaces, non montées.
+func (t *Tool) moveInterfaces(ctx context.Context, e *enclave) error {
+	for _, n := range e.names() {
+		if err := t.run(ctx, "/sbin/ifconfig", n, "down"); err != nil {
+			return err
+		}
+		if err := t.run(ctx, "/sbin/ifconfig", n, "vnet", e.Name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// pfctl lance le pfctl de la racine de la jail. /dev/pf n'est pas visible dans la
+// jail : l'hôte l'ouvre et le passe sur l'entrée standard.
+func (t *Tool) pfctl(ctx context.Context, name string, args ...string) ([]byte, error) {
+	return t.Exec(ctx, Command{Stdin: "/dev/pf",
+		Args: append([]string{"/usr/sbin/jexec", name, "/sbin/pfctl", "-q", "-p", "/dev/stdin"}, args...)})
+}
+
+func (t *Tool) loadPF(ctx context.Context, e *enclave) error {
+	if _, err := t.pfctl(ctx, e.Name, "-f", inJail+"/pf.conf"); err != nil {
+		return err
+	}
+	if _, err := t.pfctl(ctx, e.Name, "-e"); err != nil {
+		return err
+	}
+	return t.checkPF(ctx, e.Name)
+}
+
+// errUnfiltered : pf ne filtre plus dans la jail, sans doute possible.
+var errUnfiltered = errors.New("pf ne filtre pas la jail")
+
+// checkPF vérifie que pf filtre bien : actif, et refus par défaut en tête.
+func (t *Tool) checkPF(ctx context.Context, name string) error {
+	info, err := t.pfctl(ctx, name, "-s", "info")
+	if err != nil {
+		return err
+	}
+	if !bytes.Contains(info, []byte("Status: Enabled")) {
+		return fmt.Errorf("%w : inactif", errUnfiltered)
+	}
+	rules, err := t.pfctl(ctx, name, "-s", "rules")
+	if err != nil {
+		return err
+	}
+	if !bytes.HasPrefix(rules, []byte("block drop all\n")) {
+		return fmt.Errorf("%w : règles inattendues", errUnfiltered)
+	}
+	return nil
+}
+
+func (t *Tool) linkUp(ctx context.Context, e *enclave) error {
+	a4, a6 := linkEdge4, linkEdge6
+	if e.Name == enclavestate.Mgmt {
+		a4, a6 = linkMgmt4, linkMgmt6
+	}
+	ifc := []string{"/sbin/ifconfig", "-j", e.Name, e.link()}
+	if err := t.run(ctx, append(ifc, "inet", a4.String())...); err != nil {
+		return err
+	}
+	// Deux voisins, aux adresses connues : la recherche de doublons n'a pas d'objet.
+	// no_dad d'abord : l'adresse de lien local naît dès que -ifdisabled est posé.
+	if err := t.run(ctx, append(ifc, "inet6", "no_dad", "-ifdisabled")...); err != nil {
+		return err
+	}
+	return t.run(ctx, append(ifc, "inet6", a6.String(), "up")...)
+}
+
+// address pose les adresses statiques, monte les interfaces et pose les routes.
+func (t *Tool) address(ctx context.Context, p *plan, e *enclave) error {
+	for _, pt := range e.Ports {
+		ifc := []string{"/sbin/ifconfig", "-j", e.Name, pt.Name}
+		if pt.MTU != 0 {
+			if err := t.run(ctx, append(ifc, "mtu", strconv.Itoa(pt.MTU))...); err != nil {
+				return err
+			}
+		}
+		if pt.v6() {
+			if err := t.run(ctx, append(ifc, "inet6", "-ifdisabled", "auto_linklocal")...); err != nil {
+				return err
+			}
+		}
+		n4 := 0
+		for _, a := range pt.Addrs {
+			args := append(ifc, "inet", a.String())
+			if a.Addr().Is6() {
+				args = append(ifc, "inet6", a.String(), "alias")
+			} else if n4++; n4 > 1 {
+				args = append(args, "alias")
+			}
+			if err := t.run(ctx, args...); err != nil {
+				return err
+			}
+		}
+		if pt.DHCP4 || len(pt.Addrs) > 0 {
+			if err := t.run(ctx, append(ifc, "up")...); err != nil {
+				return err
+			}
+		}
+	}
+	for _, r := range p.routes(e) {
+		af := "-inet"
+		if r.v6 {
+			af = "-inet6"
+		}
+		if err := t.run(ctx, "/sbin/route", "-j", e.Name, "-n", "add", af, r.to, r.via); err != nil {
+			return fmt.Errorf("route %s par %s : %w", r.to, r.via, err)
+		}
+	}
+	return nil
+}
+
+// startDHCP lance dhclient sur chaque interface en DHCP, et attend les baux. Sans
+// serveur DHCP, l'Enclave reste en place, sans adresse : dhclient continue seul, ou
+// Refresh le relance.
+func (t *Tool) startDHCP(ctx context.Context, p *plan) {
+	var wg sync.WaitGroup
+	for _, e := range p.enclaves() {
+		for _, pt := range e.Ports {
+			if pt.DHCP4 {
+				wg.Go(func() { t.dhclient(ctx, e.Name, pt.Name) })
+			}
+		}
+	}
+	wg.Wait()
+}
+
+func (t *Tool) dhclient(ctx context.Context, encl, name string) {
+	_, err := t.Exec(ctx, Command{Timeout: dhcpTimeout, Args: []string{"/usr/sbin/jexec", encl, "/sbin/dhclient",
+		"-c", inJail + "/dhclient.conf." + name, "-l", "/var/run/dhclient/leases." + name,
+		"-p", "/var/run/dhclient/pid." + name, name}})
+	if err != nil {
+		audit.Alert(t.Audit, "enclave.dhcp.failed", "enclave", encl, "interface", name, "reason", clip(err.Error(), 200))
+	}
+}
+
+// probe relève les interfaces d'une jail par un processus à part, sans privilège.
+func (t *Tool) probe(ctx context.Context, name string, want []string, link string) ([]enclavestate.Interface, error) {
+	jid, err := t.JailID(name)
+	if err != nil {
+		return nil, errors.New("jail absente")
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	out, err := t.Exec(ctx, Command{Timeout: 10 * time.Second, Args: []string{exe, ProbeArg, strconv.Itoa(jid)}})
+	if err != nil {
+		return nil, err
+	}
+	return parseProbe(out, want, link)
+}
+
+// observe relève l'état des Enclaves et l'écrit. old : état précédent, dont la cause
+// d'échec est gardée tant que la jail manque.
+func (t *Tool) observe(ctx context.Context, old *enclavestate.File) error {
+	af, err := cinit.LoadAssignments(t.StateDir)
+	if err != nil {
+		af = &cinit.AssignmentFile{}
+	}
+	st := t.state()
+	var bad error
+	for _, e := range []*enclave{{ID: 1, Name: enclavestate.Mgmt}, {ID: 2, Name: enclavestate.Edge}} {
+		for _, a := range af.Interfaces {
+			if a.Enclave == e.Name {
+				e.Ports = append(e.Ports, port{Name: a.Name})
+			}
+		}
+		s := enclavestate.Enclave{ID: e.ID, Name: e.Name, Status: enclavestate.Up, Interfaces: []enclavestate.Interface{}}
+		ifs, err := t.probe(ctx, e.Name, e.names(), e.link())
+		if err == nil {
+			s.Interfaces = ifs
+			err = t.checkPF(ctx, e.Name)
+		}
+		if errors.Is(err, errUnfiltered) {
+			// Sans filtre, l'Enclave est fermée : ses interfaces sont coupées. Up la recrée.
+			for _, n := range e.names() {
+				if derr := t.run(ctx, "/sbin/ifconfig", "-j", e.Name, n, "down"); derr != nil {
+					audit.Alert(t.Audit, "enclave.close.failed", "enclave", e.Name, "interface", n)
+				}
+			}
+			for i := range s.Interfaces {
+				s.Interfaces[i].Up = false
+			}
+		}
+		if err != nil {
+			s.Status, s.Error = enclavestate.Failed, clip(err.Error(), 500)
+			if _, jerr := t.JailID(e.Name); jerr != nil && old != nil {
+				if o, ok := old.Find(e.Name); ok && o.Status == enclavestate.Failed {
+					s.Error = o.Error
+				}
+			}
+			bad = fmt.Errorf("%w ; %s : %s", ErrFailed, e.Name, s.Error)
+			if o, ok := prior(old, e.Name); !ok || o.Status != enclavestate.Failed {
+				audit.Alert(t.Audit, "enclave.failed", "enclave", e.Name, "reason", clip(s.Error, 200))
+			}
+		} else if o, ok := prior(old, e.Name); !ok || o.Status != enclavestate.Up {
+			t.Audit.Event("enclave.up", "enclave", e.Name, "interfaces", strconv.Itoa(len(ifs)))
+		}
+		st.Enclaves = append(st.Enclaves, s)
+	}
+	if err := t.write(st); err != nil {
+		return err
+	}
+	return bad
+}
+
+func prior(old *enclavestate.File, name string) (enclavestate.Enclave, bool) {
+	if old == nil {
+		return enclavestate.Enclave{}, false
+	}
+	return old.Find(name)
+}
+
+// Refresh relève l'état, relance un dhclient arrêté et, si les adresses
+// d'administration ont changé, les services qui en dépendent. Rien d'autre n'est
+// réparé : une Enclave perdue reste en échec, et une Enclave sans filtre est coupée.
+func (t *Tool) Refresh(ctx context.Context) error {
+	old, _ := enclavestate.Load(t.StateFile)
+	if err := t.observe(ctx, old); err != nil {
+		return err
+	}
+	if af, err := cinit.LoadAssignments(t.StateDir); err == nil {
+		if t.reviveDHCP(ctx, af) {
+			if err := t.observe(ctx, old); err != nil {
+				return err
+			}
+		}
+	}
+	cur, err := enclavestate.Load(t.StateFile)
+	if err != nil {
+		return err
+	}
+	if old == nil || slices.Equal(old.AdminAddrs(), cur.AdminAddrs()) {
+		return nil
+	}
+	t.Audit.Event("enclave.admin.changed", "enclave", enclavestate.Mgmt, "addresses", strconv.Itoa(len(cur.AdminAddrs())))
+	for _, s := range t.Restart {
+		if err := t.run(ctx, "/usr/sbin/service", s, "restart"); err != nil {
+			audit.Alert(t.Audit, "enclave.restart.failed", "service", s, "reason", clip(err.Error(), 200))
+		}
+	}
+	return nil
+}
+
+// reviveDHCP relance dhclient là où il ne tourne plus (lien coupé au démarrage, par
+// exemple) ; vrai si au moins un a été relancé.
+func (t *Tool) reviveDHCP(ctx context.Context, af *cinit.AssignmentFile) bool {
+	started := false
+	for _, a := range af.Interfaces {
+		if a.Enclave != enclavestate.Mgmt && a.Enclave != enclavestate.Edge {
+			continue
+		}
+		pt, err := newPort(af, a.Name, a.Enclave)
+		if err != nil || !pt.DHCP4 {
+			continue
+		}
+		if t.run(ctx, "/bin/pgrep", "-q", "-j", a.Enclave, "-f", "dhclient: "+a.Name) == nil {
+			continue
+		}
+		t.dhclient(ctx, a.Enclave, a.Name)
+		started = true
+	}
+	return started
+}
+
+// Down défait les Enclaves et le dit dans l'état.
+func (t *Tool) Down(ctx context.Context) error {
+	err := t.teardown(ctx)
+	cause := "Enclave arrêtée"
+	if err != nil {
+		audit.Alert(t.Audit, "enclaves.cleanup.failed", "reason", clip(err.Error(), 200))
+		cause = "arrêt incomplet : " + err.Error()
+	} else {
+		t.Audit.Event("enclaves.stopped")
+	}
+	return errors.Join(err, t.writeFailed(map[string]string{enclavestate.Mgmt: cause, enclavestate.Edge: cause}))
+}
+
+// teardown rend les interfaces à l'hôte, arrête les jails, détruit le lien et démonte
+// tout. Sans effet s'il n'y a rien. mgmt d'abord : l'administration ferme la première.
+func (t *Tool) teardown(ctx context.Context) error {
+	var errs []error
+	for _, name := range []string{enclavestate.Mgmt, enclavestate.Edge} {
+		if _, err := t.JailID(name); err != nil {
+			continue
+		}
+		// Reprise explicite : l'arrêt d'une jail ne rend ses interfaces qu'à la fin de sa
+		// pile réseau, que des connexions en cours peuvent retarder.
+		out, err := t.Exec(ctx, Command{Args: []string{"/sbin/ifconfig", "-j", name, "-l"}})
+		if err != nil {
+			errs = append(errs, err)
+		}
+		for _, i := range strings.Fields(string(out)) {
+			if !ifsel.ValidName(i) && i != linkMgmt && i != linkEdge {
+				continue
+			}
+			if strings.HasPrefix(i, "lo") {
+				continue
+			}
+			// Une interface créée par la jail n'est pas à l'hôte : échec sans suite.
+			_ = t.run(ctx, "/sbin/ifconfig", i, "-vnet", name)
+			if t.HasIface(i) {
+				_ = t.run(ctx, "/sbin/ifconfig", i, "down")
+			}
+		}
+		if err := t.run(ctx, "/usr/sbin/jail", "-r", name); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if t.HasIface(linkMgmt) {
+		if err := t.run(ctx, "/sbin/ifconfig", linkMgmt, "destroy"); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	errs = append(errs, t.unmount(ctx))
+	return errors.Join(errs...)
+}
+
+// unmount démonte tout ce qui est sous les racines des jails, du plus profond au moins
+// profond.
+func (t *Tool) unmount(ctx context.Context) error {
+	base := filepath.Join(t.Run, "jails") + "/"
+	out, err := t.Exec(ctx, Command{Args: []string{"/sbin/mount", "-p"}})
+	if err != nil {
+		return err
+	}
+	var points []string
+	for l := range strings.Lines(string(out)) {
+		if f := strings.Fields(l); len(f) >= 2 && strings.HasPrefix(f[1], base) {
+			points = append(points, f[1])
+		}
+	}
+	slices.Reverse(points) // ordre de montage inversé
+	var errs []error
+	for _, m := range points {
+		if t.run(ctx, "/sbin/umount", m) != nil {
+			if err := t.run(ctx, "/sbin/umount", "-f", m); err != nil {
+				errs = append(errs, err)
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// MountDevd expose à mgmt le socket de devd, sans lequel ntpd-rs s'arrête (ADR-0030).
+// devd démarre après le réseau : à lancer avant chaque démarrage du démon de temps,
+// l'ancien montage visant un socket disparu si devd a été relancé.
+func (t *Tool) MountDevd(ctx context.Context) error {
+	if _, err := t.JailID(enclavestate.Mgmt); err != nil {
+		return errors.New("jail mgmt absente")
+	}
+	src, dst := filepath.Join(filepath.Dir(t.Run), devdPipe), filepath.Join(t.root(enclavestate.Mgmt), "var/run", devdPipe)
+	if fi, err := os.Lstat(src); err != nil || fi.Mode()&os.ModeSocket == 0 {
+		return fmt.Errorf("socket de devd absent (%s)", src)
+	}
+	out, err := t.Exec(ctx, Command{Args: []string{"/sbin/mount", "-p"}})
+	if err != nil {
+		return err
+	}
+	for l := range strings.Lines(string(out)) {
+		if f := strings.Fields(l); len(f) >= 2 && f[1] == dst {
+			if err := t.run(ctx, "/sbin/umount", dst); err != nil {
+				return err
+			}
+		}
+	}
+	return t.mount(ctx, "nullfs", "ro,nosuid", src, dst)
+}
+
+// state rend un état daté, avec system seule. lo0 n'y figure nulle part.
+func (t *Tool) state() *enclavestate.File {
+	return &enclavestate.File{Version: enclavestate.Version, UpdatedAt: t.now().UTC().Truncate(time.Second),
+		Enclaves: []enclavestate.Enclave{{ID: 0, Name: enclavestate.System, Status: enclavestate.Up, Interfaces: []enclavestate.Interface{}}}}
+}
+
+func (t *Tool) writeFailed(causes map[string]string) error {
+	st := t.state()
+	for i, n := range []string{enclavestate.Mgmt, enclavestate.Edge} {
+		st.Enclaves = append(st.Enclaves, enclavestate.Enclave{ID: uint32(i + 1), Name: n, Status: enclavestate.Failed,
+			Error: clip(causes[n], 500), Interfaces: []enclavestate.Interface{}})
+	}
+	return t.write(st)
+}
+
+// write écrit l'état dans son répertoire, root:cloisonapi 0750.
+func (t *Tool) write(st *enclavestate.File) error {
+	dir := filepath.Dir(t.StateFile)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return err
+	}
+	if err := os.Chmod(dir, 0o750); err != nil {
+		return err
+	}
+	if !t.NoChown {
+		gid := 0
+		if g, err := user.LookupGroup(t.Group); err == nil {
+			gid, _ = strconv.Atoi(g.Gid)
+		} else {
+			fmt.Fprintf(os.Stderr, "cloison-enclave: groupe %s absent : état lisible par root seul\n", t.Group)
+		}
+		if err := os.Lchown(dir, 0, gid); err != nil {
+			return err
+		}
+	}
+	return enclavestate.Write(t.StateFile, st)
+}
+
+// Rules écrit les règles pf que Up poserait, sans rien toucher (diagnostic).
+func (t *Tool) Rules(w io.Writer) error {
+	p, err := t.load()
+	if err != nil {
+		return err
+	}
+	for _, e := range p.enclaves() {
+		if _, err := io.WriteString(w, p.pfRules(e)); err != nil {
+			return err
+		}
+	}
+	return nil
+}

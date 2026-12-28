@@ -54,10 +54,10 @@ func TestOf(t *testing.T) {
 	got := string(b)
 	for _, want := range []string{`"additionalProperties":false`, `"required":["at","blob","inner","name","tags"]`,
 		`"at":{"type":"string","format":"date-time"}`, `"count":{"type":"integer","minimum":0,"maximum":9007199254740991}`,
-		`"kind":{"type":"string","enum":["a","b"]}`, `"name":{"type":"string","pattern":"^[a-z]+$","maxLength":31}`,
-		`"tags":{"type":"array","items":{"type":"string","maxLength":8},"maxItems":10}`,
+		`"kind":{"type":"string","enum":["a","b"]}`, `"name":{"type":"string","pattern":"^[a-z]+$","maxLength":31,"x-cloison-max-bytes":31}`,
+		`"tags":{"type":"array","items":{"type":"string","maxLength":8,"x-cloison-max-bytes":8},"maxItems":10}`,
 		`"inner":{"$ref":"#/components/schemas/Inner","description":"objet imbriqué"}`,
-		`"blob":{"type":"string","contentEncoding":"base64url","pattern":"^[A-Za-z0-9_-]*$","maxLength":4096}`} {
+		`"blob":{"type":"string","contentEncoding":"base64url","pattern":"^[A-Za-z0-9_-]*$","maxLength":4096,"x-cloison-max-bytes":4096}`} {
 		if !strings.Contains(got, want) {
 			t.Errorf("sans %s :\n%s", want, got)
 		}

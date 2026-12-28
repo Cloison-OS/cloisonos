@@ -336,11 +336,17 @@ type reply struct {
 	elapsed time.Duration
 }
 
+// rawBody : corps envoyé tel quel, sans passer par encoding/json.
+type rawBody []byte
+
 func (e *env) call(t *testing.T, c *http.Client, method, path, token string, body any) reply {
 	t.Helper()
 	var rd io.Reader
 	if body != nil {
-		b, _ := json.Marshal(body)
+		b, ok := body.(rawBody)
+		if !ok {
+			b, _ = json.Marshal(body)
+		}
 		rd = bytes.NewReader(b)
 	}
 	req, _ := http.NewRequest(method, "https://cloisonos"+apiv0.Base+path, rd)
@@ -471,6 +477,31 @@ func TestEndToEnd(t *testing.T) {
 			}
 		}
 	})
+	// Corps refusés avant le compteur d'échecs, cloison-authd et le délai plancher
+	// (ADR-0041, cloisonos#66) ; plus de dix : la limite des échecs n'est pas touchée.
+	t.Run("JSON strict (ADR-0041)", func(t *testing.T) {
+		for name, c2 := range map[string]struct{ body, kind, pointer string }{
+			"clé en double":      {`{"user":"a","user":"` + alice + `","password":"x","code":"0"}`, apiv0.CodeInvalidBody, "#/user"},
+			"clé échappée":       {`{"user":"a","\u0075ser":"b","password":"x","code":"0"}`, apiv0.CodeInvalidBody, "#/user"},
+			"UTF-8 invalide":     {"{\"user\":\"a\xff\",\"password\":\"x\",\"code\":\"0\"}", apiv0.CodeInvalidBody, "#/user"},
+			"octet nul":          {`{"user":"a\u0000","password":"x","code":"0"}`, apiv0.CodeInvalidBody, "#/user"},
+			"champ inconnu":      {`{"user":"a","password":"x","code":"0","admin":true}`, apiv0.CodeInvalidBody, "#/admin"},
+			"prototype":          {`{"user":"a","password":"x","code":"0","__proto__":{}}`, apiv0.CodeInvalidBody, "#/__proto__"},
+			"profondeur":         {`{"user":` + strings.Repeat("[", 1500) + strings.Repeat("]", 1500) + `}`, apiv0.CodeInvalidBody, "#/user" + strings.Repeat("/0", 15)},
+			"null":               {`{"user":null,"password":"x","code":"0"}`, apiv0.CodeInvalidField, "#/user"},
+			"nombre":             {`{"user":1,"password":"x","code":"0"}`, apiv0.CodeInvalidField, "#/user"},
+			"phrase absente":     {`{"user":"` + alice + `","code":"0"}`, apiv0.CodeInvalidField, "#/password"},
+			"phrase trop longue": {`{"user":"` + alice + `","password":"` + strings.Repeat("é", 129) + `","code":"0"}`, apiv0.CodeInvalidField, "#/password"},
+			"compte de 33":       {`{"user":"` + strings.Repeat("a", 33) + `","password":"x","code":"0"}`, apiv0.CodeInvalidField, "#/user"},
+		} {
+			r := e.call(t, c, "POST", apiv0.PathSession, "", rawBody(c2.body))
+			errs, _ := r.body["errors"].([]any)
+			if r.code != 400 || r.body["code"] != c2.kind || len(errs) != 1 || errs[0].(map[string]any)["pointer"] != c2.pointer ||
+				r.elapsed > time.Second {
+				t.Errorf("%s : %d %v en %v", name, r.code, r.body, r.elapsed)
+			}
+		}
+	})
 	t.Run("TLS 1.2 refusé", func(t *testing.T) {
 		_, err := e.client("10.20.30.40", tls.VersionTLS12, tls.VersionTLS12).Get("https://cloisonos" + apiv0.Base + apiv0.PathStatus)
 		if err == nil {
@@ -596,6 +627,8 @@ func TestEndToEnd(t *testing.T) {
 		}
 		log := string(logb)
 		for _, want := range []string{"event=session.opened user=" + alice + " origin=10.20.30.40 factor=totp",
+			"event=request.refused cause=duplicate_key route=\"POST /session\" origin=10.20.30.40",
+			"event=request.refused cause=unknown_field", "event=request.refused cause=nul_byte",
 			"event=recovery_code.used user=" + alice, "event=session.refused user=" + bob,
 			"event=session.limited user=" + alice + " origin=172.16.5.6", "event=session.closed user=" + alice} {
 			if !strings.Contains(log, want) {

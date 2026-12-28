@@ -15,6 +15,10 @@
 // /api/v0/enclaves/edge/tunnels/paris/automatic et
 // /api/v0/enclaves/2/tunnels/<uuid>/automatic peuvent désigner la même ressource.
 //
+// Tout corps JSON passe par un seul point d'entrée (body.go, ADR-0041) : taille,
+// analyse I-JSON stricte, schéma de la route, forme canonique. Un gestionnaire ne
+// reçoit que la valeur validée ; il ne lit jamais le corps.
+//
 // Toute erreur est rendue au format RFC 9457 (application/problem+json), avec un
 // code stable (paquet apiv0).
 //
@@ -34,7 +38,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"mime"
 	"net"
 	"net/http"
 	"slices"
@@ -188,7 +191,7 @@ func (c *capture) WriteHeader(code int)        { c.code = code }
 // (plafond absolu) pour une requête qui se déclare opération groupée. Refus
 // immédiat si la longueur annoncée la dépasse ; sinon, lecture coupée à la
 // limite, Content-Length absent ou faux compris, sans jamais garder plus en
-// mémoire. Chaque route borne ensuite son corps à sa propre taille (decodeBody) :
+// mémoire. Chaque route borne ensuite son corps à sa propre taille (body.go) :
 // un en-tête de groupe sur une route qui n'en admet pas n'ouvre rien.
 //
 // Tout 413, d'ici ou d'une route, ferme la connexion en douceur (closeGently).
@@ -355,6 +358,7 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 // son code (apiv0.StatusOf).
 type problem struct {
 	code     string
+	cause    string // raison stable d'un corps refusé, pour l'audit (body.go) ; jamais rendue
 	detail   string
 	fields   []apiv0.FieldError
 	maxBytes int64
@@ -410,77 +414,15 @@ type loginResponse struct {
 	RecoveryCodesLeft *int      `json:"recovery_codes_left,omitempty"`
 }
 
-// decodeBody est le seul point de décodage d'un corps JSON de l'API : tout
-// gestionnaire qui lit un corps passe par lui. Il applique aujourd'hui la taille
-// de la route (413), le type application/json (415), le refus des champs inconnus
-// et de toute donnée après la valeur (400). Point d'accroche du validateur strict
-// à venir (I-JSON, RFC 7493 : clés en double, profondeur, UTF-8, octet nul,
-// nombres sûrs, types, re-sérialisation), qui le remplacera sans toucher aux
-// gestionnaires (cloisonos#66). Le schéma qu'il appliquera est déjà déclaré : celui
-// du type de v (méthode Schema, paquet schema), en sens schema.Request, le même
-// que la spécification OpenAPI publie pour la route (SessionRequest…).
-func decodeBody(w http.ResponseWriter, r *http.Request, v any, limit int64) *problem {
-	mt, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-	if err != nil || mt != "application/json" {
-		return &problem{code: apiv0.CodeUnsupportedMediaType,
-			detail: "Type de contenu attendu : application/json."}
-	}
-	if r.ContentLength > limit {
-		return tooLarge(limit)
-	}
-	body := http.MaxBytesReader(w, r.Body, limit)
-	dec := json.NewDecoder(body)
-	dec.DisallowUnknownFields()
-	err = dec.Decode(v)
-	if err == nil && dec.More() {
-		// More est vrai aussi sur une erreur de lecture (corps trop long) : le
-		// lexème suivant départage.
-		if _, err = dec.Token(); err == nil {
-			err = errors.New("contenu après l'objet JSON")
-		}
-	}
-	if err == nil {
-		// Le corps est lu jusqu'au bout : une longueur excessive se voit aussi sans
-		// Content-Length, après un objet complet suivi d'espaces.
-		_, err = io.Copy(io.Discard, body)
-	}
-	var mbe *http.MaxBytesError
-	switch {
-	case err == nil:
-		return nil
-	case errors.As(err, &mbe):
-		// Limite atteinte : celle de la route, ou celle de limitBody si elle est
-		// plus basse.
-		return tooLarge(min(limit, mbe.Limit))
-	}
-	p := &problem{code: apiv0.CodeInvalidBody, detail: "Corps JSON invalide."}
-	if f, ok := strings.CutPrefix(err.Error(), "json: unknown field "); ok {
-		f, _ = strconv.Unquote(f)
-		p.detail = "Champ inconnu."
-		p.fields = []apiv0.FieldError{{Pointer: "#/" + f, Detail: "champ inconnu"}}
-	}
-	return p
-}
-
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	org := origin(r)
-	var req loginRequest
-	if p := decodeBody(w, r, &req, MaxSessionBody); p != nil {
-		if p.code == apiv0.CodeInvalidBody && p.fields == nil {
-			p.detail = "Corps attendu : objet JSON {user, password, code, transport}."
-		}
-		p.write(w)
-		return
-	}
+	// Corps déjà analysé et validé (body.go) : un corps mal formé n'arrive jamais ici,
+	// ni au compteur d'échecs.
+	req := received[loginRequest](r)
 	defer func() { req.Password, req.Code = "", "" }()
 	if req.Transport == "" {
 		req.Transport = transportBearer
-	}
-	if req.Transport != transportBearer && req.Transport != transportCookie {
-		writeProblem(w, apiv0.CodeInvalidField, "Transport de session inconnu.",
-			apiv0.FieldError{Pointer: "#/transport", Detail: "« bearer » ou « cookie » attendu"})
-		return
 	}
 
 	// Compter, puis vérifier (ADR-0018, cloisonos#70) : l'essai est réservé, compté

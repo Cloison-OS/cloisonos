@@ -9,8 +9,8 @@
 // Une seule source pour deux usages :
 //   - la spécification OpenAPI 3.1 (cloisonos#45, paquet openapi), qui reprend ces
 //     schémas sans les recopier ;
-//   - le validateur strict des corps reçus (cloisonos#66, à venir), qui parcourra
-//     le même arbre Schema (Set.Lookup) avant tout gestionnaire.
+//   - le validateur strict des corps reçus (Validator, validate.go), qui parcourt
+//     le même arbre Schema avant tout gestionnaire (cloisonos#66).
 //
 // Le paquet refuse ce que l'API ne doit jamais rendre ni recevoir : nombres
 // flottants, entiers au-delà des entiers sûrs (RFC 7493 § 2.2 : en chaîne),
@@ -59,6 +59,9 @@ type Schema struct {
 	// Open : objet libre, admis seulement pour le document OpenAPI rendu par l'API
 	// (extension propre, que le contrôle structurel reconnaît).
 	Open bool `json:"x-cloison-open,omitempty"`
+	// MaxBytes : longueur maximale en octets UTF-8 d'une chaîne reçue, celle
+	// qu'applique le validateur (extension propre ; maxLength compte en caractères).
+	MaxBytes int `json:"x-cloison-max-bytes,omitempty"`
 }
 
 // Int rend un pointeur sur n, pour Field.Min et Field.Max.
@@ -78,6 +81,11 @@ const (
 // mise en œuvre point 1 : 4 Kio), quand le champ n'en déclare pas de plus basse.
 const DefaultMaxLength = 4096
 
+// DefaultMaxItems : nombre maximal d'éléments d'un tableau reçu (même point), quand
+// le champ n'en déclare pas d'autre. Seul le tableau d'une opération groupée peut
+// en déclarer davantage.
+const DefaultMaxItems = 1000
+
 // Motifs partagés.
 const (
 	// UUIDPattern : UUID en forme longue, minuscules, tel que l'API le rend.
@@ -96,10 +104,13 @@ type Field struct {
 	Pattern     string   // expression rationnelle, sous-ensemble commun à RE2 et ECMA-262
 	Enum        []string // liste fermée, chaînes seulement
 	MinLength   int
-	MaxLength   int    // chaîne reçue : DefaultMaxLength si 0
-	Min, Max    *int64 // entier : resserre les bornes du type Go
-	MaxItems    int    // tableau
-	Items       *Field // contraintes des éléments d'un tableau
+	// MaxLength : longueur maximale. Chaîne reçue : DefaultMaxLength si 0, et comptée
+	// en octets UTF-8, comme le font les helpers (cloison-authd) : une chaîne admise
+	// tient toujours aussi dans maxLength, que JSON Schema compte en caractères.
+	MaxLength int
+	Min, Max  *int64 // entier : resserre les bornes du type Go
+	MaxItems  int    // tableau
+	Items     *Field // contraintes des éléments d'un tableau
 	// Optional : champ facultatif bien que sans omitempty (requête : absent, il
 	// prend Default).
 	Optional bool
@@ -153,7 +164,7 @@ func NewSet() *Set {
 func (s *Set) Components() map[string]*Schema { return s.defs }
 
 // Lookup rend le composant d'une référence (#/components/schemas/<nom>), ou nil.
-// Point d'entrée du validateur strict (cloisonos#66) pour suivre les $ref.
+// Le validateur s'en sert pour suivre les $ref.
 func (s *Set) Lookup(ref string) *Schema {
 	name, ok := strings.CutPrefix(ref, RefPrefix)
 	if !ok {
@@ -230,6 +241,9 @@ func (s *Set) typ(t reflect.Type, d Direction, f Field) (*Schema, error) {
 		if err != nil {
 			return nil, err
 		}
+		if d == Request && f.MaxItems == 0 {
+			f.MaxItems = DefaultMaxItems
+		}
 		return &Schema{Type: "array", Description: f.Description, Items: it, MaxItems: f.MaxItems}, nil
 	case reflect.String:
 		return scalar(t, &Schema{Type: "string"}, d, f)
@@ -284,6 +298,9 @@ func scalar(t reflect.Type, sc *Schema, d Direction, f Field) (*Schema, error) {
 		}
 		if sc.MaxLength > DefaultMaxLength && !f.Binary {
 			return nil, fmt.Errorf("%s : chaîne de plus de %d octets", t, DefaultMaxLength)
+		}
+		if d == Request {
+			sc.MaxBytes = sc.MaxLength
 		}
 	case "integer":
 		if f.Pattern != "" || f.Enum != nil || f.MinLength != 0 || f.MaxLength != 0 || f.Binary {

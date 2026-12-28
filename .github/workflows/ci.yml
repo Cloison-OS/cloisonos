@@ -77,6 +77,11 @@ jobs:
             go test ./internal/cinit/plan -run '^$' -fuzz "^$f\$" -fuzztime 20s
           done
 
+      - name: Fuzz de l'analyse stricte des corps JSON (court, ADR-0041)
+        run: |
+          go test ./internal/ijson -run '^$' -fuzz '^FuzzCanonical$' -fuzztime 30s
+          go test ./internal/schema -run '^$' -fuzz '^FuzzValidate$' -fuzztime 20s
+
       - name: Tests de la CLI en binaire de test (étiquette e2e)
         run: go test -race -count=1 -tags e2e ./internal/cli
 

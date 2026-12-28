@@ -111,8 +111,8 @@ var catalog = []struct {
 	status  int
 	meaning string
 }{
-	{CodeInvalidBody, http.StatusBadRequest, "Corps JSON illisible, vide, qui n'est pas un objet, avec un champ inconnu ou suivi d'une seconde valeur."},
-	{CodeInvalidField, http.StatusBadRequest, "Valeur d'un champ refusée (errors[].pointer)."},
+	{CodeInvalidBody, http.StatusBadRequest, "Corps refusé par l'analyse stricte (ADR-0041) : JSON mal formé ou vide, UTF-8 invalide, octet nul, clé en double, champ inconnu ou interdit, nombre hors des entiers sûrs, racine qui n'est pas un objet, donnée après elle, profondeur ou nombre d'éléments dépassés (errors[].pointer : le champ, s'il est connu)."},
+	{CodeInvalidField, http.StatusBadRequest, "Valeur d'un champ refusée par le schéma de la route : type, null, longueur, motif, énumération, borne, ou champ obligatoire absent (errors[].pointer, jamais la valeur)."},
 	{CodeInvalidParameter, http.StatusBadRequest, "Paramètre de requête non admis par la route (errors[].parameter)."},
 	{CodeInvalidHeader, http.StatusBadRequest, "En-tête CloisonOS-* qu'un client n'a pas à envoyer, ou répété (errors[].parameter : son nom, jamais sa valeur)."},
 	{CodeInvalidReference, http.StatusBadRequest, "Désignation illisible : ni nom valide, ni UUID, ni identifiant dans ses bornes (errors[].parameter)."},
@@ -124,7 +124,7 @@ var catalog = []struct {
 	{CodeNotFound, http.StatusNotFound, "Route ou objet inconnu (générique)."},
 	{CodeMethodNotAllowed, http.StatusMethodNotAllowed, "Méthode non admise sur une route connue (générique, en-tête Allow)."},
 	{CodePayloadTooLarge, http.StatusRequestEntityTooLarge, "Corps au-delà de sa limite (max_bytes : la limite dépassée)."},
-	{CodeUnsupportedMediaType, http.StatusUnsupportedMediaType, "Corps d'un autre type que application/json."},
+	{CodeUnsupportedMediaType, http.StatusUnsupportedMediaType, "Corps d'un autre type que application/json (seul paramètre toléré : charset=utf-8)."},
 	{CodeTooManyAttempts, http.StatusTooManyRequests, "Trop d'échecs de connexion, par origine ou par compte (Retry-After)."},
 	{CodeAuthUnavailable, http.StatusServiceUnavailable, "Vérification des identifiants indisponible (cloison-authd)."},
 	{CodeNotInitialized, http.StatusServiceUnavailable, "Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After)."},
@@ -143,8 +143,8 @@ type FieldError struct {
 // Codes stables des erreurs. Un client ne s'appuie que sur eux (et sur le statut),
 // jamais sur le texte de detail.
 const (
-	CodeInvalidBody          = "invalid_body"           // 400 : JSON illisible, champ inconnu, second objet
-	CodeInvalidField         = "invalid_field"          // 400 : valeur d'un champ refusée
+	CodeInvalidBody          = "invalid_body"           // 400 : corps refusé par l'analyse stricte, champ inconnu
+	CodeInvalidField         = "invalid_field"          // 400 : valeur d'un champ refusée par le schéma
 	CodeInvalidParameter     = "invalid_parameter"      // 400 : paramètre de requête non admis
 	CodeInvalidHeader        = "invalid_header"         // 400 : en-tête CloisonOS-* non admis d'un client (A43)
 	CodeInvalidReference     = "invalid_reference"      // 400 : ni nom, ni UUID, ni identifiant numérique

@@ -7,6 +7,7 @@
 // FreeBSD de test (builder du banc, CI), jamais sur l'appliance :
 //
 //	E2E_HELPERS=/chemin/helpers (compilé) E2E_APID=/chemin/cloison-apid \
+//	  E2E_SECRETD=/chemin/cloison-secretd \
 //	  E2E_RELAYD=/chemin/cloison-relayd E2E_CLI=/chemin/cloison \
 //	  go test -tags e2e -count=1 -v ./test/e2e
 //
@@ -50,25 +51,27 @@ import (
 
 	"github.com/Cloison-OS/cloisonos/apispec"
 	"github.com/Cloison-OS/cloisonos/internal/apiv0"
+	"github.com/Cloison-OS/cloisonos/internal/certinfo"
 	"github.com/Cloison-OS/cloisonos/internal/initstate"
-	"github.com/Cloison-OS/cloisonos/internal/pki"
 	"github.com/Cloison-OS/cloisonos/internal/proxyproto"
 )
 
 const (
-	group   = "cloison-admin"
-	apiUser = "zte2eapi"
-	relayer = "zte2erelay" // utilisateur du relais ; son groupe est celui du socket de l'API
-	alice   = "zte2ealice" // membre de cloison-admin
-	bob     = "zte2ebob"   // hors du groupe (comme le compte initial)
-	pamSvc  = "cloison-api-e2e"
-	totpDir = "/var/db/cloison/totp"
+	group      = "cloison-admin"
+	apiUser    = "zte2eapi"
+	secretUser = "zte2esecret" // utilisateur de cloison-secretd
+	relayer    = "zte2erelay"  // utilisateur du relais ; son groupe est celui du socket de l'API
+	alice      = "zte2ealice"  // membre de cloison-admin
+	bob        = "zte2ebob"    // hors du groupe (comme le compte initial)
+	pamSvc     = "cloison-api-e2e"
+	totpDir    = "/var/db/cloison/totp"
 	// UUID SMBIOS donné à l'API comme le fait son script rc.
 	e2eVMUUID = "1b4e28ba-2fa1-41d2-883f-0016d3cca427"
 )
 
 type env struct {
 	dir, helpers, apid string
+	secretd            string
 	pass               map[string]string
 	secret             map[string]string
 	recovery           map[string][]string
@@ -157,10 +160,10 @@ func setup(t *testing.T) *env {
 	if os.Geteuid() != 0 {
 		t.Skip("à lancer en root sur un FreeBSD de test")
 	}
-	e := &env{helpers: os.Getenv("E2E_HELPERS"), apid: os.Getenv("E2E_APID"),
+	e := &env{helpers: os.Getenv("E2E_HELPERS"), apid: os.Getenv("E2E_APID"), secretd: os.Getenv("E2E_SECRETD"),
 		pass: map[string]string{}, secret: map[string]string{}, recovery: map[string][]string{}}
-	if e.helpers == "" || e.apid == "" {
-		t.Fatal("E2E_HELPERS et E2E_APID requis")
+	if e.helpers == "" || e.apid == "" || e.secretd == "" {
+		t.Fatal("E2E_HELPERS, E2E_APID et E2E_SECRETD requis")
 	}
 	if _, err := user.LookupGroup(group); err == nil {
 		t.Fatalf("le groupe %s existe déjà : machine de test seulement", group)
@@ -181,7 +184,7 @@ func setup(t *testing.T) *env {
 
 	run(t, "", "pw", "groupadd", group)
 	e.created = append(e.created, func() { _ = exec.Command("pw", "groupdel", group).Run() })
-	for _, u := range []string{relayer, apiUser, alice, bob} {
+	for _, u := range []string{relayer, apiUser, secretUser, alice, bob} {
 		args := []string{"useradd", u, "-m", "-s", "/usr/sbin/nologin"}
 		switch u {
 		case alice:
@@ -240,11 +243,13 @@ func setup(t *testing.T) *env {
 	_ = os.Mkdir(runDir, 0o755)
 	_ = os.Chown(runDir, uid, gid)
 	// Flavor : une seule source, le fichier de flavor (à root, lisible par l'API).
-	// Sans lui, l'API se croit Locked et refuse la KEK locale.
+	// Sans lui, cloison-secretd se croit Locked et refuse la KEK locale.
 	flavorFile := filepath.Join(e.dir, "flavor")
 	if err := os.WriteFile(flavorFile, []byte("Flex\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// Certificat de l'API : émis par cloison-secretd, lancé en root comme par rc(8).
+	e.start(t, e.secretdCmd("-flavor", flavorFile, "-hosts", "localhost", "-os-release", "/var/run/os-release"))
 	// Appliance initialisée (compte initial créé sur la console, B29) : sans ce
 	// marqueur, l'API répond 503 not_initialized à toute requête.
 	marker := filepath.Join(e.dir, "initialized")
@@ -254,7 +259,7 @@ func setup(t *testing.T) *env {
 	}
 	apid := exec.Command(e.apid, "-socket", filepath.Join(runDir, "api.sock"), "-socket-group", relayer, "-authd", authdSock,
 		"-data", apiDir, "-flavor", flavorFile, "-initialized", marker,
-		"-hosts", "localhost", "-os-release", "/var/run/os-release", "-vm-uuid", strings.ToUpper(e2eVMUUID))
+		"-secretd", e.secretSock(), "-os-release", "/var/run/os-release", "-vm-uuid", strings.ToUpper(e2eVMUUID))
 	apid.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid),
 		Groups: []uint32{uint32(gid), uint32(relayGid)}}}
 	e.start(t, apid)
@@ -267,7 +272,7 @@ func setup(t *testing.T) *env {
 	if _, err := os.Stat(filepath.Join(runDir, "api.sock")); err != nil {
 		t.Fatal("cloison-apid n'a pas ouvert son socket")
 	}
-	// Racine publique écrite par l'API ; sa clé reste dans le cache scellé.
+	// Racine publique écrite par l'API ; sa clé reste chez cloison-secretd.
 	pemBytes, err := os.ReadFile(filepath.Join(apiDir, "root.crt"))
 	if err != nil {
 		t.Fatal(err)
@@ -277,7 +282,7 @@ func setup(t *testing.T) *env {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("empreinte de la racine : %s", pki.Fingerprint(root.Raw))
+	t.Logf("empreinte de la racine : %s", certinfo.Fingerprint(root.Raw))
 	e.root, e.roots = root, x509.NewCertPool()
 	e.roots.AddCert(root)
 	return e

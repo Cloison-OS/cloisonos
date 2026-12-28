@@ -44,11 +44,11 @@ import (
 	"time"
 
 	"github.com/Cloison-OS/cloisonos/internal/audit"
+	"github.com/Cloison-OS/cloisonos/internal/certinfo"
 	"github.com/Cloison-OS/cloisonos/internal/console"
 	"github.com/Cloison-OS/cloisonos/internal/flavor"
 	"github.com/Cloison-OS/cloisonos/internal/initstate"
 	"github.com/Cloison-OS/cloisonos/internal/mgmtnet"
-	"github.com/Cloison-OS/cloisonos/internal/pki"
 	"github.com/Cloison-OS/cloisonos/internal/status"
 )
 
@@ -83,7 +83,7 @@ func main() {
 	flag.StringVar(&o.shell, "shell", "/usr/local/libexec/cloison-console", "shell du compte initial (ce binaire, en menu)")
 	flag.StringVar(&o.home, "home", "/var/empty", "répertoire du compte initial (aucun fichier à lui)")
 	flag.StringVar(&o.flavorFile, "flavor", flavor.DefaultFile, "fichier de flavor")
-	flag.StringVar(&o.apiRoot, "api-root", "/var/db/cloison-api/root.crt", "racine publique de l'appliance, écrite par l'API")
+	flag.StringVar(&o.apiRoot, "api-root", "/var/db/cloison-secretd/root.crt", "racine publique de l'appliance, écrite par cloison-secretd (l'API, exposée, ne peut pas la changer)")
 	flag.StringVar(&o.apiSocket, "api-socket", "/var/run/cloison/api/api.sock", "socket de l'API")
 	flag.StringVar(&o.doas, "doas", "/usr/local/bin/doas", "doas(1), pour l'entrée « Créer un compte d'administration »")
 	flag.StringVar(&o.mgmtIf, "mgmt-interface", "vtnet1", "interface d'administration (adresses affichées)")
@@ -272,7 +272,7 @@ func rootFingerprint(path string) (string, bool) {
 	if blk == nil || blk.Type != "CERTIFICATE" {
 		return "", false
 	}
-	return pki.Fingerprint(blk.Bytes), true
+	return certinfo.Fingerprint(blk.Bytes), true
 }
 
 // runMenu : session du compte initial à la console.

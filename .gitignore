@@ -2,6 +2,8 @@
 # Binaires compilés
 /cloison-apid
 /cloison-relayd
+/cloison-secretd
+/cloison-secretd-locked
 /cloison-init
 /cloison-init-locked
 /cloison

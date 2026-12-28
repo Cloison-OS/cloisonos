@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Cloison-OS/cloisonos/internal/cinit/plan"
+	"github.com/Cloison-OS/cloisonos/internal/sandbox"
 )
 
 // Les données du datasource viennent de l'extérieur, et leur analyse (YAML, JSON)
@@ -91,7 +92,7 @@ func ParseChild(stdin io.Reader, stdout io.Writer) int {
 		// Jamais d'analyse sous root : le processus parent change d'utilisateur.
 		return 3
 	}
-	if err := enterSandbox(); err != nil {
+	if err := sandbox.Enter(); err != nil {
 		return 4
 	}
 	b, err := io.ReadAll(io.LimitReader(stdin, maxInputBytes+1))

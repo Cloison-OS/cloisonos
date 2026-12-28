@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/Cloison-OS/cloisonos/internal/audit"
+	"github.com/Cloison-OS/cloisonos/internal/certinfo"
 	"github.com/Cloison-OS/cloisonos/internal/flavor"
 	"github.com/Cloison-OS/cloisonos/internal/seal"
 )
@@ -39,17 +40,27 @@ func (f *fixture) opts() Options {
 	return Options{Audit: f.aud, Now: func() time.Time { return f.now }}
 }
 
+func openDir(t *testing.T, path string) *os.Root {
+	t.Helper()
+	d, err := seal.OpenDir(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	return d
+}
+
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
 	if flavor.Compiled == flavor.Locked {
 		t.Skip("KEK locale refusée dans un binaire Locked")
 	}
 	dir := t.TempDir()
-	lf, err := seal.NewLocalFactor(filepath.Join(dir, "local", "kek"), flavor.Flex)
+	lf, err := seal.NewLocalFactor(openDir(t, filepath.Join(dir, "local")), flavor.Flex)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := seal.Create(filepath.Join(dir, "seal"), lf)
+	s, err := seal.Create(openDir(t, filepath.Join(dir, "seal")), "essai", lf)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,7 +162,7 @@ func TestInitLoad(t *testing.T) {
 		t.Fatalf("empreinte : %q", fp)
 	}
 	ev := strings.Join(f.aud.Snapshot(), "\n")
-	for _, w := range []string{"event=pki.initialized root_sha256=" + hexFingerprint(root.Raw),
+	for _, w := range []string{"event=pki.initialized root_sha256=" + certinfo.Hex(root.Raw),
 		"profile=root", "profile=intermediate-services", "profile=intermediate-identities", "profile=intermediate-unlock"} {
 		if !strings.Contains(ev, w) {
 			t.Fatalf("audit sans %q :\n%s", w, ev)
@@ -193,8 +204,8 @@ func TestInitLoad(t *testing.T) {
 	})
 
 	// Un cache sans PKI.
-	lf, _ := seal.NewLocalFactor(filepath.Join(f.dir, "l2"), flavor.Flex)
-	s2, _ := seal.Create(filepath.Join(f.dir, "s2"), lf)
+	lf, _ := seal.NewLocalFactor(openDir(t, filepath.Join(f.dir, "l2")), flavor.Flex)
+	s2, _ := seal.Create(openDir(t, filepath.Join(f.dir, "s2")), "essai", lf)
 	defer s2.Close()
 	if _, err := Load(s2, Options{}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("cache vide : %v", err)
@@ -244,6 +255,23 @@ func TestServer(t *testing.T) {
 	l2, _ := x509.ParseCertificate(chain[0])
 	if strings.Join(l2.DNSNames, ",") != "flex0.example" || !k.PublicKey.Equal(l2.PublicKey) {
 		t.Fatalf("CSR : %v", l2.DNSNames)
+	}
+
+	if d := l2.NotAfter.Sub(l2.NotBefore); d != ServerValidity {
+		t.Fatalf("durée d'un serveur : %v", d)
+	}
+
+	// API : même intermédiaire, 7 jours, noms de l'appelant.
+	chain, err = f.a.IssueAPICSR(csr(t, k, x509.ECDSAWithSHA384), []string{"flex0.example"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l3, _ := x509.ParseCertificate(chain[0])
+	if d := l3.NotAfter.Sub(l3.NotBefore); d != 7*24*time.Hour || strings.Join(l3.DNSNames, ",") != "flex0.example" {
+		t.Fatalf("API : durée %v, noms %v", d, l3.DNSNames)
+	}
+	if !strings.Contains(strings.Join(f.aud.Snapshot(), "\n"), "ca=services profile=api serial="+serialHex(l3.SerialNumber)) {
+		t.Fatal("émission pour l'API non journalisée")
 	}
 
 	// Déverrouillage : intermédiaire dédié, certificat court.
@@ -467,7 +495,7 @@ func TestCRL(t *testing.T) {
 func TestRenewal(t *testing.T) {
 	c := &x509.Certificate{NotBefore: time.Unix(0, 0), NotAfter: time.Unix(0, 0).Add(90 * time.Hour)}
 	for h, want := range map[int]bool{-1: true, 1: false, 59: false, 61: true, 90: true, 100: true} {
-		if got := NeedsRenewal(c, time.Unix(0, 0).Add(time.Duration(h)*time.Hour)); got != want {
+		if got := certinfo.NeedsRenewal(c, time.Unix(0, 0).Add(time.Duration(h)*time.Hour)); got != want {
 			t.Errorf("NeedsRenewal à %d h = %v", h, got)
 		}
 	}

@@ -34,6 +34,7 @@ import (
 	"github.com/Cloison-OS/cloisonos/internal/cinit/plan"
 	"github.com/Cloison-OS/cloisonos/internal/cinit/source"
 	"github.com/Cloison-OS/cloisonos/internal/mgmtnet"
+	"github.com/Cloison-OS/cloisonos/internal/sandbox"
 )
 
 // Emplacements par défaut.
@@ -121,7 +122,7 @@ func (r *Runner) Local(ctx context.Context) error {
 	}
 	j := r.journal()
 	flavor, why := readFlavor(r.FlavorFile)
-	started := []string{"stage", "local", "version", r.Version, "flavor", flavor, "sandbox", SandboxKind}
+	started := []string{"stage", "local", "version", r.Version, "flavor", flavor, "sandbox", sandbox.Kind}
 	if why != "" {
 		started = append(started, "flavor_reason", why)
 	}

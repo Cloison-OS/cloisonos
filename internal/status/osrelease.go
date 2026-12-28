@@ -5,6 +5,7 @@ package status
 import (
 	"bufio"
 	"io"
+	"os"
 	"strings"
 )
 
@@ -27,4 +28,14 @@ func ParseOSRelease(r io.Reader) map[string]string {
 		m[k] = v
 	}
 	return m
+}
+
+// OSVersion rend VERSION_ID du fichier os-release path ; vide s'il est illisible.
+func OSVersion(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	return ParseOSRelease(io.LimitReader(f, 64<<10))["VERSION_ID"]
 }

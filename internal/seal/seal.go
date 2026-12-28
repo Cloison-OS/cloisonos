@@ -20,11 +20,14 @@
 //
 // Rien n'est écrit en clair : le trousseau (DEK chiffrée, KEK scellées) et les
 // objets sont chiffrés, en 0600 dans un répertoire 0700, par écriture atomique.
-// Les clés en mémoire sont effacées au mieux (clear) dès qu'elles ne servent plus ;
-// le ramasse-miettes de Go peut en avoir laissé des copies.
+// La DEK, la KEK et la clé locale sont en mémoire verrouillée hors du tas
+// (internal/lockmem), effacées dès qu'elles ne servent plus. Les clés dérivées et
+// l'état d'AES, propres à la bibliothèque standard, passent par le tas le temps
+// d'une opération.
 //
-// Ce paquet a vocation à passer dans cloison-secretd (cloisonos#9) ; il ne dépend
-// d'aucun autre paquet de l'API.
+// Tous les accès aux fichiers sont relatifs à un répertoire ouvert d'avance
+// (os.Root) : le paquet fonctionne en mode capacité (Capsicum). Seul
+// cloison-secretd l'embarque (cloisonos#9).
 package seal
 
 import (
@@ -34,10 +37,12 @@ import (
 	"crypto/rand"
 	"crypto/sha512"
 	"errors"
+
+	"github.com/Cloison-OS/cloisonos/internal/lockmem"
 )
 
 // KeySize est la taille de la KEK, de la DEK et des clés dérivées (AES-256).
-const KeySize = 32
+const KeySize = lockmem.SlotSize
 
 // pepper est l'entrée fixe de HKDF (sel) : séparation des usages seulement.
 // Il est public et ne change pas d'une version à l'autre (ADR-0015, A3.5).
@@ -99,9 +104,29 @@ func decrypt(secret []byte, label string, sealed, ad []byte) ([]byte, error) {
 	return p, nil
 }
 
-// newKey tire une clé de KeySize octets.
-func newKey() []byte {
-	k := make([]byte, KeySize)
-	_, _ = rand.Read(k) // crypto/rand.Read ne renvoie jamais d'erreur
-	return k
+// decryptKey déchiffre une clé de KeySize octets directement dans dst, sans copie
+// intermédiaire dans le tas.
+func decryptKey(dst, secret []byte, label string, sealed, ad []byte) error {
+	a, err := aead(secret, label)
+	if err != nil {
+		return err
+	}
+	if len(dst) != KeySize || len(sealed) != KeySize+a.Overhead() {
+		return errDecrypt
+	}
+	if _, err := a.Open(dst[:0:KeySize], nil, sealed, ad); err != nil {
+		clear(dst)
+		return errDecrypt
+	}
+	return nil
+}
+
+// newKey tire une clé de KeySize octets, en mémoire verrouillée.
+func newKey() (*lockmem.Key, error) {
+	k, err := lockmem.New()
+	if err != nil {
+		return nil, err
+	}
+	_, _ = rand.Read(k.Bytes()) // crypto/rand.Read ne renvoie jamais d'erreur
+	return k, nil
 }

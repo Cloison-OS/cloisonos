@@ -123,7 +123,7 @@ func TestPlanOldAssignmentDHCP(t *testing.T) {
 func TestPlanNoInterface(t *testing.T) {
 	p := mustPlan(t, &cinit.AssignmentFile{Version: 1, Mode: ifsel.ModeNone, Network: []cinit.InterfaceNetwork{}}, nil)
 	for _, e := range p.enclaves() {
-		if r := p.pfRules(e); strings.Contains(r, "pass") || !strings.Contains(r, "\nblock drop all\n") {
+		if r := p.pfRules(e); strings.Contains(r, "pass") || !strings.Contains(r, "\nether block out\nblock drop all\n") {
 			t.Errorf("%s sans interface :\n%s", e.Name, r)
 		}
 		if len(p.routes(e)) != 0 {
@@ -180,22 +180,36 @@ func TestPFDual(t *testing.T) {
 set block-policy drop
 set state-policy if-bound
 set skip on lo0
+ether pass out quick proto 0x0806
+ether pass out quick on vtnet1 proto 0x0800 to ff:ff:ff:ff:ff:ff l3 from any to 255.255.255.255
+ether pass out quick tagged ENCLAVE
+ether block out
 block drop all
-pass out quick on vtnet1 inet proto udp from any port 68 to any port 67
-pass in quick on vtnet1 inet proto udp from any port 67 to any port 68
-pass in on vtnet1 inet proto tcp from { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 } to (vtnet1) port 443 flags S/SA
-pass quick on epair0a inet6 proto ipv6-icmp icmp6-type { neighbrsol, neighbradv } no state
-pass out on epair0a inet proto tcp from 192.0.0.2 to { 80.67.169.12/32, 80.67.169.40/32 } port 853 user 59
-pass out on epair0a inet proto tcp from 192.0.0.2 to { 45.13.156.0/29 } port 4460 user 123
-pass out on epair0a inet proto udp from 192.0.0.2 to { 45.13.156.0/29 } port 123 user 123
-pass out on epair0a inet6 proto tcp from fd6b:3e91:c4d7::2 to { 2001:910:800::12/128, 2001:910:800::40/128 } port 853 user 59
-pass out on epair0a inet6 proto tcp from fd6b:3e91:c4d7::2 to { 2a00:6420:ffff:ffff::/125 } port 4460 user 123
-pass out on epair0a inet6 proto udp from fd6b:3e91:c4d7::2 to { 2a00:6420:ffff:ffff::/125 } port 123 user 123
+pass out quick on vtnet1 inet proto udp from any port 68 to any port 67 tag ENCLAVE
+pass in quick on vtnet1 inet proto udp from any port 67 to any port 68 tag ENCLAVE
+pass in on vtnet1 inet proto tcp from { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 } to (vtnet1) port 443 flags S/SA tag ENCLAVE
+pass quick on epair0a inet6 proto ipv6-icmp icmp6-type { neighbrsol, neighbradv } no state tag ENCLAVE
+pass out on epair0a inet proto tcp from 192.0.0.2 to { 80.67.169.12/32, 80.67.169.40/32 } port 853 user 59 tag ENCLAVE
+pass out on epair0a inet proto tcp from 192.0.0.2 to { 45.13.156.0/29 } port 4460 user 123 tag ENCLAVE
+pass out on epair0a inet proto udp from 192.0.0.2 to { 45.13.156.0/29 } port 123 user 123 tag ENCLAVE
+pass out on epair0a inet6 proto tcp from fd6b:3e91:c4d7::2 to { 2001:910:800::12/128, 2001:910:800::40/128 } port 853 user 59 tag ENCLAVE
+pass out on epair0a inet6 proto tcp from fd6b:3e91:c4d7::2 to { 2a00:6420:ffff:ffff::/125 } port 4460 user 123 tag ENCLAVE
+pass out on epair0a inet6 proto udp from fd6b:3e91:c4d7::2 to { 2a00:6420:ffff:ffff::/125 } port 123 user 123 tag ENCLAVE
 `
 	if got := p.pfRules(&p.Mgmt); got != want {
 		t.Errorf("mgmt :\n%s", got)
 	}
 	edge := p.pfRules(&p.Edge)
+	// Toute règle qui laisse passer marque, sans quoi rien ne sort ; edge, en statique, ne
+	// diffuse pas ; Ethernet avant la traduction, ordre imposé par pfctl.
+	if strings.Contains(edge, "255.255.255.255") || !strings.Contains(edge, "\nether block out\nnat on ") {
+		t.Errorf("edge : filtrage Ethernet :\n%s", edge)
+	}
+	for _, l := range lines(edge) {
+		if strings.HasPrefix(l, "pass") && !strings.HasSuffix(l, " tag "+pfTag) {
+			t.Errorf("edge : règle sans marque : %s", l)
+		}
+	}
 	for _, l := range lines(edge) {
 		// Aucun flux ne part vers mgmt, et rien n'entre par le WAN hors voisinage IPv6.
 		if strings.HasPrefix(l, "pass out on epair0b") || strings.HasPrefix(l, "pass in on vtnet0") {
@@ -208,8 +222,8 @@ pass out on epair0a inet6 proto udp from fd6b:3e91:c4d7::2 to { 2a00:6420:ffff:f
 	for _, l := range []string{
 		"nat on vtnet0 inet from 192.0.0.2 to any -> (vtnet0)",
 		"nat on vtnet0 inet6 from fd6b:3e91:c4d7::2 to any -> (vtnet0)",
-		"pass in on epair0b inet proto tcp from 192.0.0.2 to { 80.67.169.12/32, 80.67.169.40/32 } port 853",
-		"pass out on vtnet0 inet proto udp from (vtnet0) to { 45.13.156.0/29 } port 123",
+		"pass in on epair0b inet proto tcp from 192.0.0.2 to { 80.67.169.12/32, 80.67.169.40/32 } port 853 tag ENCLAVE",
+		"pass out on vtnet0 inet proto udp from (vtnet0) to { 45.13.156.0/29 } port 123 tag ENCLAVE",
 	} {
 		if !slices.Contains(lines(edge), l) {
 			t.Errorf("edge : règle absente : %s\n%s", l, edge)

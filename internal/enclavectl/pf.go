@@ -14,15 +14,50 @@ import (
 // adminPort : port de l'administration (relais L4 de l'API).
 const adminPort = 443
 
+// pfTag marque ce que le filtrage IP laisse passer : seul ce qui porte la marque sort
+// au niveau Ethernet.
+const pfTag = "ENCLAVE"
+
 // pfRules rend le jeu pf minimal d'une Enclave : tout refusé par défaut, puis les
 // seuls flux nécessaires. La politique complète vient avec J3.
+//
+// Le filtrage Ethernet vient en second rideau, juste avant la carte : ne sortent que les
+// paquets marqués, l'ARP et, là où l'Enclave est en DHCP, la diffusion de dhclient, qui
+// ne passe pas par la pile IP.
 func (p *plan) pfRules(e *enclave) string {
-	var b strings.Builder
+	var b, body strings.Builder
 	w := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
+	pass := func(format string, a ...any) { fmt.Fprintf(&body, format+" tag "+pfTag+"\n", a...) }
+	for _, pt := range e.Ports {
+		if pt.DHCP4 {
+			pass("pass out quick on %s inet proto udp from any port 68 to any port 67", pt.Name)
+			pass("pass in quick on %s inet proto udp from any port 67 to any port 68", pt.Name)
+		}
+		if pt.v6() {
+			neighbor(pass, pt.Name)
+		}
+	}
+	if e.Name == enclavestate.Mgmt {
+		p.pfMgmt(pass, e)
+	} else {
+		p.pfEdge(pass, e)
+	}
+
+	// Ordre imposé par pfctl : options, Ethernet, traduction, filtrage.
 	w("# Écrit par cloison-enclave pour l'Enclave %s : ne pas modifier.", e.Name)
 	w("set block-policy drop")
 	w("set state-policy if-bound")
 	w("set skip on lo0")
+	if body.Len() > 0 {
+		w("ether pass out quick proto 0x0806")
+		for _, pt := range e.Ports {
+			if pt.DHCP4 {
+				w("ether pass out quick on %s proto 0x0800 to ff:ff:ff:ff:ff:ff l3 from any to 255.255.255.255", pt.Name)
+			}
+		}
+		w("ether pass out quick tagged %s", pfTag)
+	}
+	w("ether block out")
 	if e.Name == enclavestate.Edge {
 		// Traduction : les adresses du lien ne sortent jamais.
 		for _, pt := range e.Ports {
@@ -35,20 +70,7 @@ func (p *plan) pfRules(e *enclave) string {
 		}
 	}
 	w("block drop all")
-	for _, pt := range e.Ports {
-		if pt.DHCP4 {
-			w("pass out quick on %s inet proto udp from any port 68 to any port 67", pt.Name)
-			w("pass in quick on %s inet proto udp from any port 67 to any port 68", pt.Name)
-		}
-		if pt.v6() {
-			neighbor(w, pt.Name)
-		}
-	}
-	if e.Name == enclavestate.Mgmt {
-		p.pfMgmt(w, e)
-	} else {
-		p.pfEdge(w, e)
-	}
+	b.WriteString(body.String())
 	return b.String()
 }
 

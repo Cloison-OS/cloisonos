@@ -43,11 +43,9 @@ const (
 // inJail : répertoire de l'outil dans chaque jail, en lecture seule.
 const inJail = "/var/run/cloison"
 
-// Jeux de règles devfs : périphériques de base, et les mêmes avec bpf (DHCP).
-const (
-	rulesetBase = "20"
-	rulesetDHCP = "21"
-)
+// ruleset : jeu de règles devfs des jails, périphériques de base seulement. bpf n'en
+// fait pas partie : startDHCP l'ouvre le temps de lancer dhclient.
+const ruleset = "20"
 
 var devices = []string{"null", "zero", "random", "urandom", "stdin", "stdout", "stderr", "fd", "fd/*"}
 
@@ -60,7 +58,11 @@ const (
 const (
 	cmdTimeout  = 30 * time.Second
 	dhcpTimeout = 45 * time.Second
-	devdPipe    = "devd.seqpacket.pipe"
+	// Lancement de dhclient : attente du lien, puis de l'ouverture de bpf.
+	carrierTimeout = 10 * time.Second
+	openTimeout    = 5 * time.Second
+	pollDelay      = 20 * time.Millisecond
+	devdPipe       = "devd.seqpacket.pipe"
 )
 
 // ErrFailed : une Enclave n'est pas en place ; la cause est dans l'état.
@@ -327,24 +329,24 @@ func (t *Tool) create(ctx context.Context) error {
 	return nil
 }
 
-// devfsRules écrit les deux jeux de règles devfs, sans dépendre de /etc/devfs.rules.
+// devfsRules écrit le jeu de règles devfs, sans dépendre de /etc/devfs.rules.
 func (t *Tool) devfsRules(ctx context.Context) error {
-	for _, rs := range []string{rulesetBase, rulesetDHCP} {
-		devs := devices
-		if rs == rulesetDHCP {
-			devs = append(slices.Clone(devices), "bpf", "bpf*")
-		}
-		rules := [][]string{{"delset"}, {"add", "hide"}}
-		for _, d := range devs {
-			rules = append(rules, []string{"add", "path", d, "unhide"})
-		}
-		for _, r := range rules {
-			if err := t.run(ctx, append([]string{"/sbin/devfs", "rule", "-s", rs}, r...)...); err != nil {
-				return err
-			}
+	rules := [][]string{{"delset"}, {"add", "hide"}}
+	for _, d := range devices {
+		rules = append(rules, []string{"add", "path", d, "unhide"})
+	}
+	for _, r := range rules {
+		if err := t.run(ctx, append([]string{"/sbin/devfs", "rule", "-s", ruleset}, r...)...); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// bpf ouvre (unhide) ou masque (hide) bpf dans la jail, depuis l'hôte. Un descripteur
+// déjà ouvert le reste.
+func (t *Tool) bpf(ctx context.Context, name, action string) error {
+	return t.run(ctx, "/sbin/devfs", "-m", filepath.Join(t.root(name), "dev"), "rule", "apply", "path", "bpf*", action)
 }
 
 func (t *Tool) mkdir(path string, mode os.FileMode, uid int) error {
@@ -407,10 +409,6 @@ func (t *Tool) createJail(ctx context.Context, p *plan, e *enclave) error {
 	}
 	if err := t.mkdir(root, 0o755, 0); err != nil {
 		return err
-	}
-	ruleset := rulesetBase
-	if e.dhcp() {
-		ruleset = rulesetDHCP
 	}
 	run := filepath.Join(root, "var/run")
 	if err := t.mount(ctx, "nullfs", "ro,nosuid", src, root); err != nil {
@@ -553,7 +551,11 @@ func (t *Tool) loadPF(ctx context.Context, e *enclave) error {
 // errUnfiltered : pf ne filtre plus dans la jail, sans doute possible.
 var errUnfiltered = errors.New("pf ne filtre pas la jail")
 
-// checkPF vérifie que pf filtre bien : actif, et refus par défaut en tête.
+// errExposed : bpf n'a pas pu être masqué dans la jail.
+var errExposed = errors.New("bpf non masqué dans la jail")
+
+// checkPF vérifie que pf filtre bien : actif, refus par défaut en tête du filtrage IP et
+// en fin de filtrage Ethernet.
 func (t *Tool) checkPF(ctx context.Context, name string) error {
 	info, err := t.pfctl(ctx, name, "-s", "info")
 	if err != nil {
@@ -568,6 +570,13 @@ func (t *Tool) checkPF(ctx context.Context, name string) error {
 	}
 	if !bytes.HasPrefix(rules, []byte("block drop all\n")) {
 		return fmt.Errorf("%w : règles inattendues", errUnfiltered)
+	}
+	ether, err := t.pfctl(ctx, name, "-s", "ether")
+	if err != nil {
+		return err
+	}
+	if !bytes.HasSuffix(bytes.TrimSpace(ether), []byte("ether block out l3 all")) {
+		return fmt.Errorf("%w : règles Ethernet inattendues", errUnfiltered)
 	}
 	return nil
 }
@@ -639,13 +648,79 @@ func (t *Tool) address(ctx context.Context, p *plan, e *enclave) error {
 func (t *Tool) startDHCP(ctx context.Context, p *plan) {
 	var wg sync.WaitGroup
 	for _, e := range p.enclaves() {
+		var names []string
 		for _, pt := range e.Ports {
 			if pt.DHCP4 {
-				wg.Go(func() { t.dhclient(ctx, e.Name, pt.Name) })
+				names = append(names, pt.Name)
 			}
 		}
+		wg.Go(func() { t.dhclients(ctx, e.Name, names) })
 	}
 	wg.Wait()
+}
+
+// dhclients lance dhclient sur des interfaces d'une même jail. bpf n'y est ouvert que
+// jusqu'à ce que chacun l'ait ouvert : ils gardent leur descripteur, que dhclient
+// verrouille et limite à DHCP, et le renouvellement n'en ouvre pas d'autre. Un masquage
+// manqué est repris, et sanctionné, par observe.
+func (t *Tool) dhclients(ctx context.Context, encl string, names []string) {
+	// Sans lien, dhclient attendrait avant d'ouvrir bpf : ne pas le lancer.
+	names = slices.DeleteFunc(slices.Clone(names), func(n string) bool {
+		if t.carrier(ctx, encl, n) {
+			return false
+		}
+		audit.Alert(t.Audit, "enclave.dhcp.failed", "enclave", encl, "interface", n, "reason", "pas de lien")
+		return true
+	})
+	if len(names) == 0 {
+		return
+	}
+	var opened, done sync.WaitGroup
+	if err := t.bpf(ctx, encl, "unhide"); err != nil {
+		audit.Alert(t.Audit, "enclave.dhcp.failed", "enclave", encl, "reason", clip(err.Error(), 200))
+	} else {
+		for _, n := range names {
+			ended := make(chan struct{})
+			done.Go(func() { defer close(ended); t.dhclient(ctx, encl, n) })
+			opened.Go(func() { t.waitOpened(ctx, encl, n, ended) })
+		}
+	}
+	opened.Wait()
+	// Même interrompu, l'outil masque bpf.
+	if err := t.bpf(context.WithoutCancel(ctx), encl, "hide"); err != nil {
+		audit.Alert(t.Audit, "enclave.bpf.failed", "enclave", encl, "reason", clip(err.Error(), 200))
+	}
+	done.Wait()
+}
+
+// carrier attend le lien d'une interface, dix secondes au plus. Une interface qui ne
+// donne pas son état est réputée en avoir un, comme pour dhclient.
+func (t *Tool) carrier(ctx context.Context, encl, name string) bool {
+	for end := time.Now().Add(carrierTimeout); ; {
+		out, err := t.Exec(ctx, Command{Args: []string{"/sbin/ifconfig", "-j", encl, name}})
+		if err != nil || !bytes.Contains(out, []byte("status: no carrier")) {
+			return true
+		}
+		if ctx.Err() != nil || time.Now().After(end) {
+			return false
+		}
+		time.Sleep(pollDelay)
+	}
+}
+
+// waitOpened rend la main quand le dhclient de l'interface a ouvert bpf (son processus
+// privilégié ne naît qu'après), quand il s'est arrêté, ou après openTimeout.
+func (t *Tool) waitOpened(ctx context.Context, encl, name string, ended <-chan struct{}) {
+	for end := time.Now().Add(openTimeout); ctx.Err() == nil && time.Now().Before(end); {
+		if t.run(ctx, "/bin/pgrep", "-q", "-j", encl, "-f", "dhclient: "+name+" .priv") == nil {
+			return
+		}
+		select {
+		case <-ended:
+			return
+		case <-time.After(pollDelay):
+		}
+	}
 }
 
 func (t *Tool) dhclient(ctx context.Context, encl, name string) {
@@ -695,8 +770,14 @@ func (t *Tool) observe(ctx context.Context, old *enclavestate.File) error {
 			s.Interfaces = ifs
 			err = t.checkPF(ctx, e.Name)
 		}
-		if errors.Is(err, errUnfiltered) {
-			// Sans filtre, l'Enclave est fermée : ses interfaces sont coupées. Up la recrée.
+		if err == nil {
+			// Repris à chaque relevé : l'outil a pu être tué pendant un lancement de dhclient.
+			if herr := t.bpf(ctx, e.Name, "hide"); herr != nil {
+				err = fmt.Errorf("%w : %v", errExposed, herr)
+			}
+		}
+		if errors.Is(err, errUnfiltered) || errors.Is(err, errExposed) {
+			// Sans filtre sûr, l'Enclave est fermée : ses interfaces sont coupées. Up la recrée.
 			for _, n := range e.names() {
 				if derr := t.run(ctx, "/sbin/ifconfig", "-j", e.Name, n, "down"); derr != nil {
 					audit.Alert(t.Audit, "enclave.close.failed", "enclave", e.Name, "interface", n)
@@ -769,7 +850,7 @@ func (t *Tool) Refresh(ctx context.Context) error {
 // reviveDHCP relance dhclient là où il ne tourne plus (lien coupé au démarrage, par
 // exemple) ; vrai si au moins un a été relancé.
 func (t *Tool) reviveDHCP(ctx context.Context, af *cinit.AssignmentFile) bool {
-	started := false
+	down := map[string][]string{}
 	for _, a := range af.Interfaces {
 		if a.Enclave != enclavestate.Mgmt && a.Enclave != enclavestate.Edge {
 			continue
@@ -778,13 +859,15 @@ func (t *Tool) reviveDHCP(ctx context.Context, af *cinit.AssignmentFile) bool {
 		if err != nil || !pt.DHCP4 {
 			continue
 		}
-		if t.run(ctx, "/bin/pgrep", "-q", "-j", a.Enclave, "-f", "dhclient: "+a.Name) == nil {
-			continue
+		if t.run(ctx, "/bin/pgrep", "-q", "-j", a.Enclave, "-f", "dhclient: "+a.Name+"( |$)") != nil {
+			down[a.Enclave] = append(down[a.Enclave], a.Name)
 		}
-		t.dhclient(ctx, a.Enclave, a.Name)
-		started = true
 	}
-	return started
+	for encl, names := range down {
+		t.Audit.Event("enclave.dhcp.restarted", "enclave", encl, "interfaces", strings.Join(names, " "))
+		t.dhclients(ctx, encl, names)
+	}
+	return len(down) > 0
 }
 
 // Down défait les Enclaves et le dit dans l'état.

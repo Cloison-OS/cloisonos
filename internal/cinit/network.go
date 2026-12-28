@@ -18,12 +18,10 @@ import (
 // En-tête des fichiers rc.conf.d écrits par cloison-init.
 const rcHeader = "# Écrit par cloison-init pour l'instance %s : ne pas modifier.\n"
 
-// rcFiles porte le contenu des fichiers rc.conf.d du réseau de l'hôte, et les
-// interfaces configurées (pour la route par défaut de chaque Enclave).
+// rcFiles porte le contenu des fichiers rc.conf.d du réseau de l'hôte.
 type rcFiles struct {
 	network string // /etc/rc.conf.d/network, lu par netif et dhclient
 	routing string // /etc/rc.conf.d/routing, lu par routing
-	hosts   []*hostInterface
 }
 
 // hostInterface est la configuration d'une interface de l'hôte.
@@ -44,11 +42,18 @@ type hostInterface struct {
 // d'administration (mgmt), une adresse hors des plages privées compilées est
 // refusée (ADR-0025 § 2, B13).
 //
-// Étape intermédiaire : les Enclaves n'existent pas encore dans l'image, toutes
-// les interfaces sont configurées sur l'hôte, qui n'a qu'une route par défaut par
-// famille (celle de edge d'abord). La cible est une route par défaut par Enclave
-// (enclaveRoutes), écrite dans interfaces.json pour le jalon Enclaves.
+// Chemin de compatibilité, sans Enclaves (Runner.Enclaves faux) : toutes les
+// interfaces sont configurées sur l'hôte, qui n'a qu'une route par défaut par
+// famille (celle de edge d'abord). Avec les Enclaves, l'hôte reste sans réseau
+// (hostWithoutNetwork) et cloison-enclave applique interfaces.json.
 func renderNetwork(instance string, nw *plan.Network, assigned []ifsel.Assignment, all []ifsel.Interface, j audit.Logger) rcFiles {
+	hosts, global := resolveHosts(nw, assigned, all, j)
+	return renderHost(instance, hosts, global, j)
+}
+
+// resolveHosts rend l'adressage de chaque interface rattachée à une Enclave, et les
+// routes déclarées hors de toute interface.
+func resolveHosts(nw *plan.Network, assigned []ifsel.Assignment, all []ifsel.Interface, j audit.Logger) ([]*hostInterface, []plan.Route) {
 	enclaveOf := make(map[string]string)
 	for _, a := range assigned {
 		enclaveOf[a.Name] = a.Enclave
@@ -106,7 +111,58 @@ func renderNetwork(instance string, nw *plan.Network, assigned []ifsel.Assignmen
 			hosts = append(hosts, h)
 		}
 	}
+	return hosts, global
+}
 
+// Contenu des fichiers rc.conf.d de l'hôte quand les Enclaves portent le réseau :
+// lo0 seule, aucune configuration par défaut, ni route ni relais. Une interface
+// rendue à l'hôte par une jail arrêtée n'est donc ni montée ni adressée, même quand
+// devd lance netif pour elle.
+const (
+	hostOnlyHeader  = "# Écrit par cloison-init : le réseau est dans les Enclaves, pas sur l'hôte. Ne pas modifier.\n"
+	hostOnlyNetwork = hostOnlyHeader + "network_interfaces=\"lo0\"\nifconfig_DEFAULT=\"\"\n"
+	hostOnlyRouting = hostOnlyHeader + "defaultrouter=\"NO\"\nipv6_defaultrouter=\"NO\"\nstatic_routes=\"\"\nipv6_static_routes=\"\"\ngateway_enable=\"NO\"\nipv6_gateway_enable=\"NO\"\n"
+)
+
+// interfaceNetworks rend l'adressage à inscrire dans interfaces.json. Une route
+// déclarée hors de toute interface va à celle dont le réseau porte sa passerelle ;
+// sans cette interface, elle est ignorée, avec une alerte.
+func interfaceNetworks(hosts []*hostInterface, global []plan.Route, j audit.Logger) []InterfaceNetwork {
+	out := []InterfaceNetwork{}
+	conv := func(r plan.Route) (Route, bool) {
+		to, err := netip.ParsePrefix(r.To)
+		via, verr := netip.ParseAddr(r.Via)
+		return Route{To: to, Via: via}, err == nil && verr == nil
+	}
+	for _, h := range hosts {
+		n := InterfaceNetwork{Name: h.name, DHCP4: h.dhcp4, MTU: h.mtu, Addresses: []netip.Prefix{}}
+		n.Addresses = append(append(n.Addresses, h.v4...), h.v6...)
+		for _, r := range h.routes {
+			if c, ok := conv(r); ok {
+				n.Routes = append(n.Routes, c)
+			}
+		}
+		out = append(out, n)
+	}
+	for _, r := range global {
+		c, ok := conv(r)
+		placed := false
+		for i := range out {
+			for _, a := range out[i].Addresses {
+				if ok && !placed && a.Masked().Contains(c.Via) {
+					out[i].Routes, placed = append(out[i].Routes, c), true
+				}
+			}
+		}
+		if !placed {
+			audit.Alert(j, "network.route.ignored", "to", r.To, "via", r.Via, "reason", "no_interface")
+		}
+	}
+	return out
+}
+
+// renderHost écrit la configuration réseau de l'hôte (chemin de compatibilité).
+func renderHost(instance string, hosts []*hostInterface, global []plan.Route, j audit.Logger) rcFiles {
 	var net, rt strings.Builder
 	fmt.Fprintf(&net, rcHeader, instance)
 	fmt.Fprintf(&rt, rcHeader, instance)
@@ -198,7 +254,7 @@ func renderNetwork(instance string, nw *plan.Network, assigned []ifsel.Assignmen
 	if n := len(names4) + len(names6); n > 0 {
 		j.Event("network.routes.applied", "count", strconv.Itoa(n))
 	}
-	return rcFiles{network: net.String(), routing: rt.String(), hosts: hosts}
+	return rcFiles{network: net.String(), routing: rt.String()}
 }
 
 // enclaveRoutes rend la route par défaut de chaque Enclave, pour interfaces.json :

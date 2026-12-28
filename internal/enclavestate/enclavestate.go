@@ -17,9 +17,12 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"regexp"
 	"time"
 
 	"github.com/Cloison-OS/cloisonos/internal/atomicfile"
+	"github.com/Cloison-OS/cloisonos/internal/cinit/ifsel"
+	"github.com/Cloison-OS/cloisonos/internal/naming"
 )
 
 // Path est l'emplacement du fichier : root:cloisonapi, 0640.
@@ -49,16 +52,27 @@ const (
 	maxError      = 512
 )
 
+// Champs facultatifs : absents, ils sont inconnus ; présents, Check les contrôle.
+var (
+	bootID = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	source = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,30}$`)
+)
+
 // File est le contenu du fichier.
 type File struct {
 	Version   int       `json:"version"`
 	UpdatedAt time.Time `json:"updated_at"`
-	Enclaves  []Enclave `json:"enclaves"`
+	// BootID : démarrage du noyau où l'état a été relevé (kern.boot_id, 16 octets en
+	// hexadécimal minuscule). Différent de celui du noyau courant : état périmé.
+	BootID   string    `json:"boot_id,omitempty"`
+	Enclaves []Enclave `json:"enclaves"`
 }
 
 // Enclave décrit l'état constaté d'une Enclave.
 type Enclave struct {
-	ID         uint32      `json:"id"`
+	ID uint32 `json:"id"`
+	// UUID : version 7, forme longue minuscule, stable d'un démarrage à l'autre.
+	UUID       string      `json:"uuid,omitempty"`
 	Name       string      `json:"name"`
 	Status     string      `json:"status"`
 	Error      string      `json:"error,omitempty"`
@@ -68,11 +82,17 @@ type Enclave struct {
 // Interface décrit une interface de l'Enclave. Link distingue le lien
 // inter-Enclave, créé par la plateforme, des interfaces rattachées.
 type Interface struct {
+	// UUID : comme celui d'une Enclave ; il suit le nom de l'interface.
+	UUID      string         `json:"uuid,omitempty"`
 	Name      string         `json:"name"`
 	MAC       string         `json:"mac,omitempty"`
 	Up        bool           `json:"up"`
 	Link      bool           `json:"link,omitempty"`
 	Addresses []netip.Prefix `json:"addresses"`
+	// Selector et Source : ce qui a rattaché l'interface à l'Enclave, repris
+	// d'interfaces.json (ifsel.Assignment). Absents du lien.
+	Selector *ifsel.Selector `json:"selector,omitempty"`
+	Source   string          `json:"source,omitempty"`
 }
 
 // Find rend l'Enclave de ce nom.
@@ -96,8 +116,15 @@ func (f *File) Check() error {
 	if len(f.Enclaves) > maxEnclaves {
 		return errors.New("trop d'Enclaves")
 	}
-	ids, names, ifs := map[uint32]bool{}, map[string]bool{}, map[string]bool{}
+	if f.BootID != "" && !bootID.MatchString(f.BootID) {
+		return errors.New("boot_id invalide")
+	}
+	ids, names, ifs, uuids := map[uint32]bool{}, map[string]bool{}, map[string]bool{}, map[string]bool{}
 	for _, e := range f.Enclaves {
+		if e.UUID != "" && (!ValidUUID(e.UUID) || uuids[e.UUID]) {
+			return fmt.Errorf("Enclave %q : UUID invalide ou en double", e.Name)
+		}
+		uuids[e.UUID] = true
 		if e.Name == "" || names[e.Name] || ids[e.ID] {
 			return fmt.Errorf("Enclave %d (%q) : nom vide, nom ou identifiant en double", e.ID, e.Name)
 		}
@@ -116,6 +143,21 @@ func (f *File) Check() error {
 				return fmt.Errorf("Enclave %q : interface sans nom ou en double (%q)", e.Name, i.Name)
 			}
 			ifs[i.Name] = true
+			if i.UUID != "" && (!ValidUUID(i.UUID) || uuids[i.UUID]) {
+				return fmt.Errorf("interface %q : UUID invalide ou en double", i.Name)
+			}
+			uuids[i.UUID] = true
+			if i.Link && (i.Selector != nil || i.Source != "") {
+				return fmt.Errorf("interface %q : sélecteur ou origine sur le lien", i.Name)
+			}
+			if i.Selector != nil {
+				if err := i.Selector.Validate(); err != nil {
+					return fmt.Errorf("interface %q : %w", i.Name, err)
+				}
+			}
+			if i.Source != "" && !ValidSource(i.Source) {
+				return fmt.Errorf("interface %q : origine invalide", i.Name)
+			}
 			if i.MAC != "" {
 				if _, err := net.ParseMAC(i.MAC); err != nil {
 					return fmt.Errorf("interface %q : adresse MAC invalide", i.Name)
@@ -133,6 +175,15 @@ func (f *File) Check() error {
 	}
 	return nil
 }
+
+// ValidUUID dit si s est un UUID version 7 (RFC 9562), en forme longue minuscule.
+func ValidUUID(s string) bool {
+	c, ok := naming.CanonicalUUID(s)
+	return ok && c == s && s[14] == '7' && (s[19] == '8' || s[19] == '9' || s[19] == 'a' || s[19] == 'b')
+}
+
+// ValidSource dit si s a la forme d'une origine d'attribution (« default »…).
+func ValidSource(s string) bool { return source.MatchString(s) }
 
 // Load lit et contrôle le fichier. L'erreur satisfait os.ErrNotExist s'il est absent.
 func Load(path string) (*File, error) {

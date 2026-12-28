@@ -56,6 +56,7 @@ func run(args []string) int {
 		devDir     = fs.String("dev", "/dev", "répertoire des périphériques")
 		outputLog  = fs.String("output", cinit.DefaultOutputLog, "sortie de bootcmd et runcmd")
 		apiSocket  = fs.String("api", cinit.DefaultAPISocket, "socket de l'API")
+		enclaves   = fs.Bool("enclaves", false, "le réseau est dans les Enclaves (cloison-enclave) : l'hôte n'en reçoit aucun")
 	)
 	if err := fs.Parse(args); err != nil {
 		return 2
@@ -85,6 +86,7 @@ func run(args []string) int {
 		RcConfDir:  *rcConfDir,
 		FlavorFile: *flavorFile,
 		OutputLog:  *outputLog,
+		Enclaves:   *enclaves,
 		Source: &source.Volumes{
 			DevDir:     *devDir,
 			MountPoint: filepath.Join(*stateDir, "mnt"),

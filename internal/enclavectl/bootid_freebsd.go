@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package enclavectl
+
+import "syscall"
+
+// KernelBootID rend l'identifiant du démarrage courant (kern.boot_id), en hexadécimal.
+func KernelBootID() string {
+	raw, err := syscall.Sysctl("kern.boot_id")
+	if err != nil {
+		return ""
+	}
+	return formatBootID(raw)
+}

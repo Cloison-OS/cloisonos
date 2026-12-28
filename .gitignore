@@ -6,6 +6,8 @@
 /cloison-secretd-locked
 /cloison-init
 /cloison-init-locked
+/cloison-console
+/cloison-enclave
 /cloison
 /cloison.exe
 /cloison-e2e

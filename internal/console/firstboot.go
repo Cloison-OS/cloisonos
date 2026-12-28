@@ -132,6 +132,8 @@ type Firstboot struct {
 	// RootFingerprint rend l'empreinte SHA-256 de la racine de l'appliance, si
 	// l'API l'a déjà publiée (affichée à la fin, pour la CLI).
 	RootFingerprint func() (string, bool)
+	// Notices : lignes à montrer à l'accueil (Enclave en échec, par exemple).
+	Notices func() []string
 }
 
 // Forbidden : groupes dont le compte initial n'est jamais membre (ADR-0018,
@@ -168,6 +170,11 @@ func (f *Firstboot) Welcome() {
 	f.printf("Le journal de la console série de l'hyperviseur, s'il existe, garde tout\n")
 	f.printf("ce qui s'affiche ici : le désactiver ou l'effacer après le parcours.\n\n")
 	f.printf("%s\n", f.Clock.line())
+	if f.Notices != nil {
+		for _, n := range f.Notices() {
+			f.printf("%s\n", n)
+		}
+	}
 	f.printf("Entrée pour commencer. ")
 }
 

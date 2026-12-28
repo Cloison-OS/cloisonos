@@ -79,7 +79,7 @@ type Source struct {
 	// Flavor : flavor en vigueur (paquet flavor). Si elle est renseignée, elle
 	// remplace la variante d'os-release, qui n'est qu'un affichage.
 	Flavor        string
-	DNSServer     string // 127.0.0.1:53
+	DNSServer     string // 127.0.0.1:53, ou unix:chemin (relais DNS de mgmt)
 	DNSProbe      string // nom résolu pour la sonde
 	NTPSocket     string // socket d'observation du démon de temps ; vide : démon non mesuré
 	MachineIDFile string // /etc/machine-id ; vide : identifiant non rendu

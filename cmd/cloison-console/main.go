@@ -42,10 +42,12 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/Cloison-OS/cloisonos/internal/audit"
 	"github.com/Cloison-OS/cloisonos/internal/certinfo"
 	"github.com/Cloison-OS/cloisonos/internal/console"
+	"github.com/Cloison-OS/cloisonos/internal/enclavestate"
 	"github.com/Cloison-OS/cloisonos/internal/flavor"
 	"github.com/Cloison-OS/cloisonos/internal/initstate"
 	"github.com/Cloison-OS/cloisonos/internal/mgmtnet"
@@ -69,6 +71,7 @@ type options struct {
 	apiSocket  string
 	doas       string
 	mgmtIf     string
+	enclaves   string
 	pending    string
 }
 
@@ -86,7 +89,8 @@ func main() {
 	flag.StringVar(&o.apiRoot, "api-root", "/var/db/cloison-secretd/root.crt", "racine publique de l'appliance, écrite par cloison-secretd (l'API, exposée, ne peut pas la changer)")
 	flag.StringVar(&o.apiSocket, "api-socket", "/var/run/cloison/api/api.sock", "socket de l'API")
 	flag.StringVar(&o.doas, "doas", "/usr/local/bin/doas", "doas(1), pour l'entrée « Créer un compte d'administration »")
-	flag.StringVar(&o.mgmtIf, "mgmt-interface", "vtnet1", "interface d'administration (adresses affichées)")
+	flag.StringVar(&o.mgmtIf, "mgmt-interface", "vtnet1", "interface d'administration de l'hôte, sans Enclaves (adresses affichées)")
+	flag.StringVar(&o.enclaves, "enclaves", enclavestate.Path, "état des Enclaves : adresses de mgmt et cause d'un échec")
 	flag.StringVar(&o.pending, "admin-pending", console.DefaultAdminPending, "création d'un compte d'administration en cours")
 	showVer := flag.Bool("version", false, "affiche la version")
 	flag.Parse()
@@ -129,6 +133,16 @@ func runGetty(o options, args []string) int {
 	}
 	tty := args[len(args)-1]
 	if !initstate.Absent(o.marker) {
+		// Enclave en échec : la console le dit avant l'invite de connexion.
+		if f := enclaveFailures(o.enclaves); len(f) > 0 {
+			if t, err := os.OpenFile(filepath.Join("/dev", filepath.Base(tty)), os.O_WRONLY|syscall.O_NOCTTY|syscall.O_NONBLOCK, 0); err == nil {
+				for _, l := range f {
+					fmt.Fprintf(t, "\r\n%s\r", l)
+				}
+				fmt.Fprint(t, "\r\n")
+				t.Close()
+			}
+		}
 		argv := append([]string{"getty"}, args...)
 		err := syscall.Exec(o.getty, argv, os.Environ())
 		log.Printf("getty : %v", err)
@@ -180,6 +194,7 @@ func runFirstboot(o options, in *os.File, tty string) int {
 		RootFingerprint: func() (string, bool) {
 			return rootFingerprint(o.apiRoot)
 		},
+		Notices: func() []string { return enclaveFailures(o.enclaves) },
 	}
 
 	// Accueil : Entrée, ou fin du parcours sur une autre console.
@@ -380,7 +395,7 @@ func runAdmin(o options) int {
 		Clock:   console.Clock{Now: time.Now, Sync: status.KernelSync},
 		Initial: login, TTY: tty, Product: name, Pending: o.pending,
 		RootFingerprint: func() (string, bool) { return rootFingerprint(o.apiRoot) },
-		Addresses:       func() []string { return mgmtAddresses(o.mgmtIf) },
+		Addresses:       func() []string { return adminURLs(o) },
 	}
 	err = ac.Run(ctx)
 	switch {
@@ -395,9 +410,58 @@ func runAdmin(o options) int {
 	return 1
 }
 
-// mgmtAddresses : adresses de l'interface d'administration comprises dans les
-// plages compilées (celles où écoute le relais), hors lien local, en URL.
-func mgmtAddresses(name string) []string {
+// enclaveFailures rend, pour chaque Enclave en échec, une ligne à afficher ; vide sans
+// état lisible (image sans Enclaves, ou appelant sans droit).
+func enclaveFailures(path string) []string {
+	st, err := enclavestate.Load(path)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, f := range st.Failures() {
+		out = append(out, "Enclave en échec, "+printable(f))
+	}
+	return out
+}
+
+// printable remplace ce qui agirait sur le terminal.
+func printable(s string) string {
+	return strings.Map(func(r rune) rune {
+		if !unicode.IsPrint(r) {
+			return '?'
+		}
+		return r
+	}, s)
+}
+
+// adminURLs : adresses d'administration, en URL : celles de mgmt si les Enclaves
+// existent, sinon celles de l'interface de l'hôte.
+func adminURLs(o options) []string {
+	st, err := enclavestate.Load(o.enclaves)
+	if errors.Is(err, os.ErrNotExist) {
+		return urls(hostAddresses(o.mgmtIf))
+	}
+	if err != nil {
+		return nil
+	}
+	return urls(st.AdminAddrs())
+}
+
+func urls(ips []netip.Addr) []string {
+	var out []string
+	for _, ip := range ips {
+		if ip.Is6() {
+			out = append(out, "https://["+ip.String()+"]/")
+		} else {
+			out = append(out, "https://"+ip.String()+"/")
+		}
+	}
+	return out
+}
+
+// hostAddresses : adresses de l'interface d'administration comprises dans les
+// plages compilées (celles où écoute le relais), hors lien local.
+func hostAddresses(name string) []netip.Addr {
 	ifc, err := net.InterfaceByName(name)
 	if err != nil {
 		return nil
@@ -406,7 +470,7 @@ func mgmtAddresses(name string) []string {
 	if err != nil {
 		return nil
 	}
-	var out []string
+	var out []netip.Addr
 	for _, a := range addrs {
 		n, ok := a.(*net.IPNet)
 		if !ok {
@@ -420,11 +484,7 @@ func mgmtAddresses(name string) []string {
 		if ip.IsLinkLocalUnicast() || !mgmtnet.Allowed(ip) {
 			continue
 		}
-		if ip.Is6() {
-			out = append(out, "https://["+ip.String()+"]/")
-		} else {
-			out = append(out, "https://"+ip.String()+"/")
-		}
+		out = append(out, ip)
 	}
 	return out
 }

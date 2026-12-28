@@ -60,7 +60,7 @@ func main() {
 		floor      = flag.Duration("login-floor", 1500*time.Millisecond, "durée minimale d'une réponse de connexion")
 		osRelease  = flag.String("os-release", "/var/run/os-release", "fichier os-release")
 		flavorFile = flag.String("flavor", flavor.DefaultFile, "fichier de flavor (Flex ou Locked ; Locked s'il est absent ou douteux)")
-		dnsServer  = flag.String("dns-server", "127.0.0.1:53", "résolveur local sondé par status")
+		dnsServer  = flag.String("dns-server", "127.0.0.1:53", "résolveur local sondé par status : hôte:port, ou unix:chemin du relais DNS de mgmt")
 		dnsProbe   = flag.String("dns-probe", "fdn.fr", "nom résolu par la sonde DNS")
 		ntpSocket  = flag.String("ntp-socket", status.NTPSocket, "socket d'observation du démon de temps, sondé par status ; vide : démon non sondé")
 		machineID  = flag.String("machine-id", "/etc/machine-id", "fichier de l'identifiant de machine, rendu par status avec une session")

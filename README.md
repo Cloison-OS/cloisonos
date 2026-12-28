@@ -162,10 +162,31 @@ Seul détenteur du cache scellé, de la clé locale, de la KEK et des clés de l
   Aucune opération ne rend une KEK, une DEK ni une clé privée. Bornes : en-tête 64 octets, corps 2 Kio, 5 s par connexion, 8 connexions à la fois, 120 requêtes et 20 émissions par 10 min et par appelant.
 - **Répertoires**, 0700, à son seul utilisateur : `-data` (défaut `/var/db/cloison-secretd`) pour le cache scellé (`seal/`) et la racine publique que lit la console (`root.crt`) ; `-local-key-dir` (défaut `/var/db/cloison-secretd-key`) pour la clé locale, sur un dataset à elle seule.
 - **Noms** (`-hosts`) : noms, adresses et plages de l'appliance. Ils forment les contraintes de noms de l'intermédiaire « services » (avec `cloison.internal`) et, hors plages, les noms du certificat de l'API (`api.cloison.internal` si vide). Donnés à `cloison-secretd` et non à l'API : celle-ci ne peut pas se faire certifier sous un autre nom. S'ils changent, l'intermédiaire est recertifié au redémarrage du démon, et l'API l'apprend dans l'heure, ou à son propre redémarrage.
+  Avec les Enclaves, les adresses d'administration de `mgmt` s'y ajoutent, lues dans l'état des Enclaves (`-enclaves`) au démarrage.
 - **Rotation de la KEK** : au premier démarrage sous une autre version de l'OS (`VERSION_ID` de `-os-release`) ; la racine ne change pas. Un échec n'arrête pas le service : alerte, puis reprise chaque heure.
 - **Locked** : la KEK locale seule est refusée ; aucun autre facteur n'étant encore disponible, le démon refuse de démarrer, en le disant. Un facteur ou un connecteur externe s'ajoute par l'interface `seal.Factor`.
 - **Jamais recréé** : si aucun facteur n'ouvre un cache existant, le démon s'arrête sans y toucher ; l'autorité, que les clients épinglent, n'est jamais remplacée en silence.
 - **Audit** (`LOG_AUTH`, `cloison-secretd`) : `secretd.started`, `secretd.operation` (chaque opération), `secretd.refused` (alerte ; connexions et débit : une ligne par 10 min), `secretd.refused_to_start` (alerte), `seal.*`, `pki.*`. Ni corps, ni clé, ni texte choisi par l'appelant.
+
+## cloison-enclave : Enclaves par défaut (#38)
+
+Outil lancé en root par rc, une fois, après `cloison-init` et avant tout réseau ; aucun processus ne reste (ADR-0025, révision du 2026-12-28). Il lit l'attribution de `cloison-init` (`interfaces.json`) et crée les jails VNET `mgmt` et `edge`. L'hôte (`system`) ne garde que `lo0`, sans adresse ni route.
+
+| Commande | Rôle |
+|---|---|
+| `up` | crée les Enclaves ; déjà en place, relève seulement leur état |
+| `down` | les défait : interfaces rendues à l'hôte, désactivées et sans adresse |
+| `refresh` | relève l'état, relance un `dhclient` arrêté (cron, chaque minute) ; `-restart` : services rc relancés si les adresses d'administration changent |
+| `devd` | expose à `mgmt` le socket de devd, à chaque démarrage du démon de temps (ADR-0030) |
+| `rules` | affiche les règles pf qui seraient posées, sans rien appliquer |
+
+- **Tout ou rien** : au premier échec, tout est défait, l'administration reste fermée, l'état porte la cause et le code de sortie vaut 1. pf filtre dans chaque jail avant qu'une interface y soit montée ; l'interface de `mgmt` est montée la dernière.
+- **Racines** : une par Enclave (`-roots`), construite avec l'image et montée en lecture seule ; ni shell de service, ni écriture hors des répertoires d'état. `/dev/bpf` n'existe que dans une Enclave en DHCP ; `/dev/pf`, dans aucune.
+- **pf** : tout est refusé dans les deux sens, sauf TCP 443 vers `mgmt` depuis les plages d'administration compilées (`mgmtnet`, ADR-0032), DHCP, et en sortie de `mgmt` les seuls DoT (unbound), NTS et NTP (ntpd) vers les serveurs des ADR-0030 et ADR-0031. `edge` traduit ces flux et n'ouvre rien vers `mgmt`.
+- **Lien** : `epair0`, `192.0.0.0/29` et un réseau ULA. Sans interface dans `edge` (une seule carte), les mêmes flux sortent par la passerelle de `mgmt`.
+- **DHCP** : `dhclient` tourne dans la jail. Un bail hors des plages d'administration est refusé sur `mgmt`. Une absence de bail n'est pas un échec.
+- **État** (`internal/enclavestate`, `/var/run/cloison/enclaves/state.json`, `root:cloisonapi` 0640) : ce qui est constaté dans chaque jail, pour les services de `system`. Le relevé vient d'un processus de l'outil qui entre dans la jail et abandonne root ; aucun binaire de la jail n'est exécuté par l'hôte, et ce qu'elle rend est borné et contrôlé. pf inactif : les interfaces de l'Enclave sont coupées.
+- **UUID** (v7) des Enclaves et de leurs interfaces : tirés une fois, gardés dans `/var/db/cloison-init/enclave-ids.json` avec l'identifiant de l'instance ; une autre instance en tire de nouveaux. La généralisation de l'image doit effacer ce fichier (rôle `finalize` du dépôt build), comme le reste de l'état de `cloison-init`.
 
 ## cloison-relayd : relais L4 de mgmt (#20)
 
@@ -176,6 +197,8 @@ Seule voie réseau vers l'API (ADR-0025 § 5). Il ne déchiffre rien, ne garde a
 - **Sources** : une origine hors des plages est coupée immédiatement (RST), avant tout contact avec l'API. Les refus sont comptés par motif et journalisés une fois par minute, pour ne pas inonder le journal.
 - **Limites** : 256 connexions simultanées (4096 au plus), 32 par origine, 2 min d'inactivité mesurée sur les deux sens (10 min au plus), 15 min de durée de vie (1 h au plus).
 - **Transmission** : en-tête PROXY v2 (adresse du client), puis copie des octets dans les deux sens, avec demi-fermeture.
+- **Dans `mgmt`** (`-jail mgmt`) : le processus de l'hôte entre lui-même dans la jail (`jail_attach(2)`), sans que son binaire y figure ; il écoute sur les adresses que donne l'état des Enclaves, attend celle du DHCP, et joint l'API par le répertoire de son socket, monté dans la jail. Dans tous les cas, il finit en **mode capacité** (Capsicum).
+- **Relais DNS** (`-dns-listen`, second processus) : `system` n'a pas de réseau. Il lui rend, par un socket Unix, le résolveur validant de `mgmt` : une question par connexion, 512 octets au plus, vers `127.0.0.1:53` seul. Emploi : `cloison-apid -dns-server unix:/var/run/cloison/dns.sock`.
 
 ## cloison-console : premier démarrage, compte initial et comptes d'administration (#17, #23, B29)
 
@@ -246,6 +269,8 @@ Agent lancé par rc à chaque démarrage, qui **n'intervient qu'au démarrage in
 |---|---|---|---|
 | `cloison-init local` | `cloison_init` | avant `hostname` et `netif` | lecture du datasource, analyse, rattachement des interfaces, réseau et nom de l'hôte, `write_files`, `bootcmd` |
 | `cloison-init final` | `cloison_init_final` | après `LOGIN` et `syslogd` | rejeu du journal d'audit vers syslog, `runcmd`, présentation à l'API de la déclaration `cloison:` |
+
+Avec `-enclaves` (`cloison-init -enclaves local`), il ne donne plus de réseau à l'hôte : l'adressage va dans `interfaces.json` (`network`), que `cloison-enclave` applique dans les jails, et les fichiers `rc.conf.d` de l'hôte sont récrits sans interface à chaque démarrage. Sans l'option, rien ne change.
 
 - **Démarrage initial seulement** : dès qu'un plan a été appliqué, en entier ou en partie, l'appliance est initialisée (`/var/db/cloison-init/state.json`) et cloison-init ne rejoue plus rien. Tout ce qu'il applique est persistant (fichiers `rc.conf.d`, fichiers d'état) : rien n'est à réappliquer à chaque démarrage. `bootcmd` ne s'exécute donc qu'une fois (cloud-init le rejoue à chaque démarrage).
 - **Identifiant d'instance différent** (VM clonée, seed modifié) sur une appliance initialisée : le datasource est relu à chaque démarrage pour le détecter, une alerte `instance.ignored` est journalisée, et **rien n'est appliqué**.

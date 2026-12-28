@@ -35,6 +35,7 @@ type bench struct {
 	dhcp    bool              // dhclient en cours
 	noLink  bool              // interface de mgmt sans lien
 	noEther bool              // règles Ethernet absentes
+	refused string            // note de refus DHCP dans edge
 }
 
 func newBench(t *testing.T, af *cinit.AssignmentFile) *bench {
@@ -120,7 +121,7 @@ func (b *bench) exec(_ context.Context, c Command) ([]byte, error) {
 	case has(" " + ProbeArg + " 1"):
 		return []byte(`[{"name":"epair0a","up":true,"addrs":[]},{"name":"vtnet0","up":true,"addrs":["` + b.admin + `"]},{"name":"vtnet1","up":true,"addrs":["` + b.admin + `"]}]`), nil
 	case has(" " + ProbeArg + " 2"):
-		return []byte(`[{"name":"epair0b","up":true,"addrs":[]},{"name":"vtnet0","up":true,"addrs":["203.0.113.10/24"]}]`), nil
+		return []byte(`[{"name":"epair0b","up":true,"addrs":[]},{"name":"vtnet0","up":true,"addrs":["203.0.113.10/24"],"refused":"` + b.refused + `"}]`), nil
 	case b.noLink && strings.HasSuffix(l, "ifconfig -j mgmt vtnet1"):
 		return []byte("vtnet1: flags=...\n\tstatus: no carrier\n"), nil
 	case has("ifconfig -j mgmt -l"):
@@ -334,6 +335,33 @@ func TestRefreshRevivesDHCP(t *testing.T) {
 	b.dhcp = false
 	if err := b.Refresh(t.Context()); err != nil || b.at("jexec mgmt /sbin/dhclient") < 0 || b.at("jexec edge /sbin/dhclient") >= 0 {
 		t.Errorf("dhclient de mgmt non relancé : %v\n%s", err, strings.Join(b.log, "\n"))
+	}
+}
+
+// Un refus DHCP est journalisé une fois, puis à chaque changement.
+func TestRefusedAudited(t *testing.T) {
+	b := newBench(t, dual())
+	if err := b.Up(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for i, c := range []struct {
+		note string
+		want int
+	}{{"", 0}, {`route 80.67.169.12/32 par 10.0.0.66\n`, 1}, {`route 80.67.169.12/32 par 10.0.0.66\n`, 1}, {"", 1},
+		{`bail 192.0.0.3\n`, 2}, {`pas une note\n`, 2}} {
+		b.refused = c.note
+		if err := b.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for _, l := range b.Audit.(*audit.Memory).Snapshot() {
+			if strings.Contains(l, "enclave.dhcp.refused") {
+				n++
+			}
+		}
+		if n != c.want {
+			t.Errorf("relevé %d : %d événements, attendu %d", i, n, c.want)
+		}
 	}
 }
 

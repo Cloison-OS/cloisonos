@@ -18,6 +18,7 @@ const (
 	pPID                 = 0 // P_PID
 	procTraceCtl         = 7 // PROC_TRACE_CTL
 	procTraceCtlDisabled = 2 // PROC_TRACE_CTL_DISABLE
+	procTraceCtlExec     = 3 // PROC_TRACE_CTL_DISABLE_EXEC
 )
 
 // Kind nomme le cloisonnement du système.
@@ -39,7 +40,14 @@ func NoTrace() error {
 	if err := syscall.Setrlimit(syscall.RLIMIT_CORE, &syscall.Rlimit{}); err != nil {
 		return fmt.Errorf("RLIMIT_CORE : %w", err)
 	}
-	arg := int32(procTraceCtlDisabled)
+	return traceCtl(procTraceCtlDisabled)
+}
+
+// NoTraceAll interdit de tracer le processus et tous ceux qu'il lancera, execve compris :
+// une commande de l'hôte exécutée dans une jail n'y est pas à la merci de la jail.
+func NoTraceAll() error { return traceCtl(procTraceCtlExec) }
+
+func traceCtl(arg int32) error {
 	if _, _, errno := syscall.Syscall6(sysProcctl, pPID, uintptr(os.Getpid()), procTraceCtl,
 		uintptr(unsafe.Pointer(&arg)), 0, 0); errno != 0 {
 		return fmt.Errorf("procctl(PROC_TRACE_CTL) : %w", errno)

@@ -33,6 +33,7 @@ import (
 	"github.com/Cloison-OS/cloisonos/internal/enclavectl"
 	"github.com/Cloison-OS/cloisonos/internal/enclavestate"
 	"github.com/Cloison-OS/cloisonos/internal/jail"
+	"github.com/Cloison-OS/cloisonos/internal/sandbox"
 )
 
 // version est fixée à la compilation (-ldflags "-X main.version=…").
@@ -78,6 +79,10 @@ func run(args []string) int {
 	}
 	if os.Geteuid() != 0 {
 		fmt.Fprintln(os.Stderr, "cloison-enclave: doit être lancé par root")
+		return 1
+	}
+	if err := sandbox.NoTraceAll(); err != nil {
+		fmt.Fprintln(os.Stderr, "cloison-enclave:", err)
 		return 1
 	}
 	syscall.Umask(0o022)

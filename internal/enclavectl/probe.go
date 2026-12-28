@@ -8,7 +8,10 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"slices"
+	"strings"
+	"syscall"
 
 	"github.com/Cloison-OS/cloisonos/internal/enclavestate"
 )
@@ -28,6 +31,8 @@ type probed struct {
 	MAC   string   `json:"mac,omitempty"`
 	Up    bool     `json:"up"`
 	Addrs []string `json:"addrs"`
+	// Refused : ce que le script de dhclient a refusé du serveur (refusedDir).
+	Refused string `json:"refused,omitempty"`
 }
 
 // ProbeChild est le processus de relevé : il entre dans la jail (jid), abandonne
@@ -56,27 +61,47 @@ func ProbeChild(jid string, out io.Writer) error {
 				p.Addrs = append(p.Addrs, n.String())
 			}
 		}
+		p.Refused = readRefused(i.Name)
 		list = append(list, p)
 	}
 	return json.NewEncoder(out).Encode(list)
 }
 
+// readRefused lit la note d'une interface, depuis la jail et sans privilège : ni lien
+// suivi, ni attente sur un tube, ni lecture sans borne.
+func readRefused(name string) string {
+	if strings.ContainsRune(name, '/') {
+		return ""
+	}
+	f, err := os.OpenFile(refusedDir+"/refused."+name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
+		return ""
+	}
+	b, _ := io.ReadAll(io.LimitReader(f, maxRefused))
+	return string(b)
+}
+
 // parseProbe contrôle un relevé. Il vient d'une jail, donc d'une source non fiable :
 // seules les interfaces que l'hôte y a mises (want) sont gardées, et leurs adresses
-// bornées et validées. Une interface attendue mais absente est une erreur.
-func parseProbe(b []byte, want []string, link string) ([]enclavestate.Interface, error) {
+// bornées et validées. Une interface attendue mais absente est une erreur. Les refus DHCP
+// sont rendus par interface.
+func parseProbe(b []byte, want []string, link string) ([]enclavestate.Interface, map[string]string, error) {
 	if len(b) > maxProbe {
-		return nil, errors.New("relevé trop gros")
+		return nil, nil, errors.New("relevé trop gros")
 	}
 	var list []probed
 	if err := json.Unmarshal(b, &list); err != nil {
-		return nil, errors.New("relevé illisible")
+		return nil, nil, errors.New("relevé illisible")
 	}
-	out := []enclavestate.Interface{}
+	out, refused := []enclavestate.Interface{}, map[string]string{}
 	for _, name := range want {
 		at := slices.IndexFunc(list, func(p probed) bool { return p.Name == name })
 		if at < 0 {
-			return nil, errors.New("interface " + name + " absente de la jail")
+			return nil, nil, errors.New("interface " + name + " absente de la jail")
 		}
 		p := list[at]
 		i := enclavestate.Interface{Name: name, Up: p.Up, EnclaveLink: name == link, Addresses: []netip.Prefix{}}
@@ -90,7 +115,10 @@ func parseProbe(b []byte, want []string, link string) ([]enclavestate.Interface,
 			}
 			i.Addresses = append(i.Addresses, a)
 		}
+		if l := refusedList(p.Refused); l != "" {
+			refused[name] = l
+		}
 		out = append(out, i)
 	}
-	return out, nil
+	return out, refused, nil
 }

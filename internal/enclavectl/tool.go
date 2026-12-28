@@ -746,7 +746,11 @@ func (t *Tool) probe(ctx context.Context, name string, want []string, link strin
 	if err != nil {
 		return nil, err
 	}
-	return parseProbe(out, want, link)
+	ifs, refused, err := parseProbe(out, want, link)
+	if err == nil {
+		t.noteRefused(name, refused)
+	}
+	return ifs, err
 }
 
 // observe relève l'état des Enclaves et l'écrit. old : état précédent, dont la cause

@@ -53,7 +53,6 @@ import (
 	"github.com/Cloison-OS/cloisonos/internal/apiv0"
 	"github.com/Cloison-OS/cloisonos/internal/certinfo"
 	"github.com/Cloison-OS/cloisonos/internal/cinit/ifsel"
-	"github.com/Cloison-OS/cloisonos/internal/enclavectl"
 	"github.com/Cloison-OS/cloisonos/internal/enclavestate"
 	"github.com/Cloison-OS/cloisonos/internal/initstate"
 	"github.com/Cloison-OS/cloisonos/internal/proxyproto"
@@ -271,7 +270,7 @@ func setup(t *testing.T) *env {
 	_ = os.Mkdir(enclDir, 0o750)
 	_ = os.Chown(enclDir, 0, gid)
 	if err := enclavestate.Write(e.enclaves, &enclavestate.File{Version: enclavestate.Version, UpdatedAt: time.Now(),
-		BootID: enclavectl.KernelBootID(), Enclaves: []enclavestate.Enclave{{ID: 0, Name: enclavestate.System, Status: enclavestate.Up},
+		BootID: enclavestate.KernelBootID(), Enclaves: []enclavestate.Enclave{{ID: 0, Name: enclavestate.System, Status: enclavestate.Up},
 			{ID: 1, UUID: e2eMgmtUUID, Name: enclavestate.Mgmt, Status: enclavestate.Up, Interfaces: []enclavestate.Interface{{Name: "vtnet1",
 				UUID: e2eIfUUID, Selector: &ifsel.Selector{Kind: ifsel.ByOrder}, Source: "default",
 				MAC: "52:54:00:12:34:57", Up: true, Addresses: []netip.Prefix{netip.MustParsePrefix("10.0.3.15/24")}}}},
@@ -646,7 +645,7 @@ func TestEndToEnd(t *testing.T) {
 			t.Errorf("fichier invalide : %d %v", r.code, r.body)
 		}
 		// Fichier d'un autre démarrage, reconnu au kern.boot_id lu par l'API sans privilège.
-		boot := enclavectl.KernelBootID()
+		boot := enclavestate.KernelBootID()
 		if boot == "" {
 			t.Fatal("kern.boot_id illisible")
 		}

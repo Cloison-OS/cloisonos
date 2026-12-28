@@ -10,7 +10,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Cloison-OS/cloisonos/internal/audit"
@@ -23,6 +25,7 @@ import (
 type bench struct {
 	*Tool
 	t      *testing.T
+	mu     sync.Mutex // dhclient et son attente sont simultanés
 	log    []string
 	jails  map[string]bool
 	mounts []string
@@ -30,6 +33,7 @@ type bench struct {
 	admin  string            // adresse de l'interface de mgmt
 	fail   func(string) bool // commande à faire échouer
 	dhcp   bool              // dhclient en cours
+	noLink bool              // interface de mgmt sans lien
 }
 
 func newBench(t *testing.T, af *cinit.AssignmentFile) *bench {
@@ -73,6 +77,8 @@ func newBench(t *testing.T, af *cinit.AssignmentFile) *bench {
 }
 
 func (b *bench) exec(_ context.Context, c Command) ([]byte, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	l := strings.Join(c.Args, " ")
 	b.log = append(b.log, l)
 	if b.fail != nil && b.fail(l) {
@@ -99,12 +105,18 @@ func (b *bench) exec(_ context.Context, c Command) ([]byte, error) {
 		return []byte("Status: Enabled for 0 days"), nil
 	case has("-s rules"):
 		return []byte("block drop all\npass ...\n"), nil
+	case has(" .priv"): // né du dhclient lancé, donc après lui
+		if !slices.ContainsFunc(b.log, func(l string) bool { return strings.Contains(l, "/sbin/dhclient -c") }) {
+			return nil, errors.New("aucun")
+		}
 	case has("pgrep") && !b.dhcp:
 		return nil, errors.New("aucun")
 	case has(" " + ProbeArg + " 1"):
 		return []byte(`[{"name":"epair0a","up":true,"addrs":[]},{"name":"vtnet0","up":true,"addrs":["` + b.admin + `"]},{"name":"vtnet1","up":true,"addrs":["` + b.admin + `"]}]`), nil
 	case has(" " + ProbeArg + " 2"):
 		return []byte(`[{"name":"epair0b","up":true,"addrs":[]},{"name":"vtnet0","up":true,"addrs":["203.0.113.10/24"]}]`), nil
+	case b.noLink && strings.HasSuffix(l, "ifconfig -j mgmt vtnet1"):
+		return []byte("vtnet1: flags=...\n\tstatus: no carrier\n"), nil
 	case has("ifconfig -j mgmt -l"):
 		return []byte("lo0 epair0a vtnet1"), nil
 	case has("ifconfig -j edge -l"):
@@ -156,11 +168,11 @@ func TestUpOrder(t *testing.T) {
 	if d := b.at("/sbin/dhclient"); d < b.at("-inet6 default fe80::1%vtnet0") || d < 0 {
 		t.Errorf("dhclient lancé trop tôt (%d)", d)
 	}
-	// Privilèges horaires : mgmt seule ; bpf : seulement l'Enclave en DHCP.
+	// Privilèges horaires : mgmt seule ; bpf : aucune jail n'est créée avec.
 	for _, l := range b.log {
 		if strings.Contains(l, "/jail -c") {
 			mgmt := strings.Contains(l, "name=mgmt")
-			if strings.Contains(l, "allow.settime") != mgmt || strings.Contains(l, "devfs_ruleset="+rulesetDHCP) != mgmt {
+			if strings.Contains(l, "allow.settime") != mgmt || !strings.Contains(l, "devfs_ruleset="+ruleset+" ") {
 				t.Errorf("jail : %s", l)
 			}
 		}
@@ -187,7 +199,11 @@ func TestUpFailsClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	created := ref.at("devfs rule")
-	last := ref.at("/sbin/dhclient")
+	// Dernière commande avant la phase DHCP, dont l'échec n'est pas celui de l'Enclave.
+	last := slices.Index(ref.log, "/sbin/ifconfig -j mgmt vtnet1")
+	if last < created {
+		t.Fatal("phase DHCP introuvable")
+	}
 	for n := created; n < last; n++ {
 		b := newBench(t, dual())
 		b.fail = func(string) bool { return len(b.log) == n+1 }
@@ -312,6 +328,80 @@ func TestRefreshRevivesDHCP(t *testing.T) {
 	b.dhcp = false
 	if err := b.Refresh(t.Context()); err != nil || b.at("jexec mgmt /sbin/dhclient") < 0 || b.at("jexec edge /sbin/dhclient") >= 0 {
 		t.Errorf("dhclient de mgmt non relancé : %v\n%s", err, strings.Join(b.log, "\n"))
+	}
+}
+
+// bpf n'est ouvert dans une jail que le temps de lancer son dhclient.
+func TestBPFWindow(t *testing.T) {
+	b := newBench(t, dual())
+	if err := b.Up(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	dev := func(e string) string {
+		return "devfs -m " + filepath.Join(b.Run, "jails", e, "dev") + " rule apply path bpf* "
+	}
+	order := func(when string) {
+		t.Helper()
+		open, start, seen, hide := b.at(dev("mgmt")+"unhide"), b.at("jexec mgmt /sbin/dhclient"), b.at("dhclient: vtnet1 .priv"), -1
+		for i, l := range b.log {
+			if i > open && strings.HasSuffix(l, dev("mgmt")+"hide") {
+				hide = i
+				break
+			}
+		}
+		if open < 0 || start < open || seen < open || hide < start || hide < seen {
+			t.Errorf("%s : ouverture %d, lancement %d, attente %d, masquage %d", when, open, start, seen, hide)
+		}
+		if b.at(dev("edge")+"unhide") >= 0 {
+			t.Errorf("%s : bpf ouvert dans edge, sans DHCP", when)
+		}
+	}
+	order("création")
+	for _, l := range b.log {
+		if strings.Contains(l, "devfs rule -s") && strings.Contains(l, "bpf") {
+			t.Errorf("bpf dans le jeu de règles : %s", l)
+		}
+	}
+
+	// Relevé ordinaire : masqué partout, jamais ouvert.
+	b.log = nil
+	if err := b.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if b.at(dev("mgmt")+"hide") < 0 || b.at(dev("edge")+"hide") < 0 || b.at(" unhide") >= 0 {
+		t.Errorf("relevé :\n%s", strings.Join(b.log, "\n"))
+	}
+
+	// Lancement impossible : masqué quand même.
+	b.log, b.dhcp = nil, false
+	b.fail = func(l string) bool { return strings.Contains(l, "/sbin/dhclient -c") }
+	if err := b.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	order("échec de dhclient")
+
+	// Masquage impossible : l'Enclave est coupée.
+	b.log, b.dhcp = nil, true
+	b.fail = func(l string) bool { return strings.HasSuffix(l, dev("mgmt")+"hide") }
+	if err := b.Refresh(t.Context()); !errors.Is(err, ErrFailed) {
+		t.Fatal(err)
+	}
+	if b.at("ifconfig -j mgmt vtnet1 down") < 0 || b.statuses() != "system=up mgmt=failed edge=up" {
+		t.Errorf("Enclave exposée laissée ouverte : %s", b.statuses())
+	}
+}
+
+// Sans lien, dhclient n'est pas lancé et bpf n'est pas ouvert.
+func TestDHCPNoCarrier(t *testing.T) {
+	b := newBench(t, dual())
+	b.noLink = true
+	synctest.Test(t, func(t *testing.T) {
+		if err := b.Up(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if b.at("/sbin/dhclient -c") >= 0 || b.at("bpf* unhide") >= 0 {
+		t.Errorf("dhclient lancé ou bpf ouvert sans lien")
 	}
 }
 

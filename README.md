@@ -171,7 +171,7 @@ Outil lancé en root par rc, une fois, après `cloison-init` et avant tout rése
 | `rules` | affiche les règles pf qui seraient posées, sans rien appliquer |
 
 - **Tout ou rien** : au premier échec, tout est défait, l'administration reste fermée, l'état porte la cause et le code de sortie vaut 1. pf filtre dans chaque jail avant qu'une interface y soit montée ; l'interface de `mgmt` est montée la dernière.
-- **Racines** : une par Enclave (`-roots`), construite avec l'image et montée en lecture seule ; ni shell de service, ni écriture hors des répertoires d'état. `/dev/bpf` n'existe que dans une Enclave en DHCP ; `/dev/pf`, dans aucune.
+- **Racines** : une par Enclave (`-roots`), construite avec l'image et montée en lecture seule ; ni shell de service, ni écriture hors des répertoires d'état. `/dev/pf` n'y est jamais visible ; `/dev/bpf` ne l'est que le temps de lancer `dhclient`.
 - **pf** : tout est refusé dans les deux sens, sauf TCP 443 vers `mgmt` depuis les plages d'administration compilées (`mgmtnet`, ADR-0032), DHCP, et en sortie de `mgmt` les seuls DoT (unbound), NTS et NTP (ntpd) vers les serveurs des ADR-0030 et ADR-0031. `edge` traduit ces flux et n'ouvre rien vers `mgmt`.
 - **Lien** : `epair0`, `192.0.0.0/29` et un réseau ULA. Sans interface dans `edge` (une seule carte), les mêmes flux sortent par la passerelle de `mgmt`.
 - **DHCP** : `dhclient` tourne dans la jail. Un bail hors des plages d'administration est refusé sur `mgmt`. Une absence de bail n'est pas un échec.

@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -19,6 +21,7 @@ import (
 	"github.com/Cloison-OS/cloisonos/internal/cinit"
 	"github.com/Cloison-OS/cloisonos/internal/cinit/ifsel"
 	"github.com/Cloison-OS/cloisonos/internal/enclavestate"
+	"github.com/Cloison-OS/cloisonos/internal/netclass"
 )
 
 // bench simule l'hôte : il garde les commandes et l'existence des jails.
@@ -30,6 +33,9 @@ type bench struct {
 	jails   map[string]bool
 	mounts  []string
 	pfOff   map[string]bool
+	pf      map[string]string // jeu chargé dans chaque jail
+	anchors int               // limite d'ancres de pf
+	stuck   bool              // les rechargements restent sans effet
 	admin   string            // adresse de l'interface de mgmt
 	fail    func(string) bool // commande à faire échouer
 	dhcp    bool              // dhclient en cours
@@ -41,10 +47,10 @@ type bench struct {
 func newBench(t *testing.T, af *cinit.AssignmentFile) *bench {
 	t.Helper()
 	dir := t.TempDir()
-	b := &bench{t: t, jails: map[string]bool{}, pfOff: map[string]bool{}, admin: "10.0.3.15/24", dhcp: true}
+	b := &bench{t: t, jails: map[string]bool{}, pfOff: map[string]bool{}, pf: map[string]string{}, anchors: 512, admin: "10.0.3.15/24", dhcp: true}
 	b.Tool = &Tool{StateDir: filepath.Join(dir, "state"), StateFile: filepath.Join(dir, "run/enclaves/state.json"),
 		Roots: filepath.Join(dir, "roots"), Run: filepath.Join(dir, "run"), Anchors: filepath.Join(dir, "anchors"),
-		Audit: &audit.Memory{}, NoChown: true, Exec: b.exec,
+		Config: filepath.Join(dir, "network.json"), Audit: &audit.Memory{}, NoChown: true, Exec: b.exec,
 		Interfaces: func() ([]ifsel.Interface, error) { return both, nil },
 		JailID: func(n string) (int, error) {
 			if b.jails[n] {
@@ -105,13 +111,40 @@ func (b *bench) exec(_ context.Context, c Command) ([]byte, error) {
 			return []byte("Status: Disabled"), nil
 		}
 		return []byte("Status: Enabled for 0 days"), nil
+	case has("pfctl") && has("-nvf -"):
+		return []byte(normal(string(c.Input))), nil
+	case has("pfctl") && has(" -f -"):
+		if !b.stuck {
+			b.pf[a[1]] = normal(string(c.Input))
+		}
 	case has("-s rules"):
-		return []byte("block drop all\npass ...\n"), nil
+		return b.section(a[1], SectionFilter), nil
+	case has("-s nat"):
+		return b.section(a[1], SectionNAT), nil
 	case has("-s ether"):
 		if b.noEther {
 			return nil, nil
 		}
-		return []byte("ether pass out quick l3 all tagged ENCLAVE\nether block out l3 all\n"), nil
+		return b.section(a[1], SectionEther), nil
+	case has("-s memory"):
+		return fmt.Appendf(nil, "states        hard limit   100000\nanchors       hard limit %8d\n", b.anchors), nil
+	case has("-s Tables"):
+		var out string
+		for l := range strings.Lines(b.pf[a[1]]) {
+			if n, ok := strings.CutPrefix(l, "table <"); ok {
+				n, _, _ = strings.Cut(n, ">")
+				out += n + "\n"
+			}
+		}
+		return []byte(out), nil
+	case has("-T show"):
+		for l := range strings.Lines(b.pf[a[1]]) {
+			if strings.HasPrefix(l, "table <"+a[len(a)-3]+">") {
+				_, l, _ = strings.Cut(l, "{")
+				return []byte(strings.ReplaceAll(strings.TrimRight(l, " }\n"), " ", "\n   ")), nil
+			}
+		}
+		return nil, errors.New("table absente")
 	case has(" .priv"): // né du dhclient lancé, donc après lui
 		if !slices.ContainsFunc(b.log, func(l string) bool { return strings.Contains(l, "/sbin/dhclient -c") }) {
 			return nil, errors.New("aucun")
@@ -130,6 +163,31 @@ func (b *bench) exec(_ context.Context, c Command) ([]byte, error) {
 		return []byte("lo0 epair0b vtnet0"), nil
 	}
 	return nil, nil
+}
+
+// normal imite la réécriture des règles par pfctl.
+func normal(text string) string {
+	_, text, _ = strings.Cut(text, "\n") // commentaire de tête
+	return strings.NewReplacer("ether block out\n", "ether block out l3 all\n", "block in ", "block drop in ").Replace(text)
+}
+
+func (b *bench) section(jail string, s Section) []byte {
+	out := strings.Join(sections([]byte(b.pf[jail]))[s], "\n")
+	if out != "" {
+		out += "\n"
+	}
+	return []byte(out)
+}
+
+// events compte les événements d'un nom.
+func (b *bench) events(name string) int {
+	n := 0
+	for _, l := range b.Audit.(*audit.Memory).Snapshot() {
+		if strings.HasPrefix(l, "event="+name+" ") || l == "event="+name {
+			n++
+		}
+	}
+	return n
 }
 
 func (b *bench) at(part string) int {
@@ -459,6 +517,208 @@ func TestRefreshClosesUnfiltered(t *testing.T) {
 	b.noEther = false
 	if err := b.Up(t.Context()); err != nil || b.at("jail -c name=mgmt") < 0 {
 		t.Errorf("non recréée : %v", err)
+	}
+}
+
+// Un jeu altéré est remis en place au relevé suivant, avec une alerte, sans couper
+// l'Enclave.
+func TestRefreshRepairsPF(t *testing.T) {
+	const saved = `{"version":1,"aliases":[{"name":"NET_BOGON","members":["8.8.8.0/24"]}],"interfaces":[{"name":"vtnet0","blocks":{"block_private_networks":true}}]}`
+	synctest.Test(t, func(t *testing.T) {
+		b := newBench(t, dual())
+		b.anchors = 1024
+		if err := b.Up(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if n := b.events("enclave.pf.drift"); n != 0 {
+			t.Fatalf("écart dès la création : %d", n)
+		}
+		edge := func() string { return b.pf["edge"] }
+		for i, c := range []struct {
+			name  string
+			alter func()
+		}{
+			{"règle ajoutée en fin", func() { b.pf["edge"] += "pass quick all\n" }},
+			{"règle ajoutée après le refus", func() {
+				b.pf["edge"] = strings.Replace(edge(), "block drop all\n", "block drop all\npass in quick all\n", 1)
+			}},
+			{"règle retirée", func() {
+				b.pf["edge"] = strings.Replace(edge(), "block drop in log quick on vtnet0 from <IF_BOGON_vtnet0> to any label \"class:vtnet0:BOGON\"\n", "", 1)
+			}},
+			{"traduction ajoutée", func() {
+				b.pf["edge"] = strings.Replace(edge(), "block drop all\n", "rdr pass all\nblock drop all\n", 1)
+			}},
+			{"règle Ethernet", func() {
+				b.pf["edge"] = strings.Replace(edge(), "ether block out", "ether pass out all\nether block out", 1)
+			}},
+			{"préfixe retiré d'une table", func() { b.pf["edge"] = strings.Replace(edge(), " 127.0.0.0/8", "", 1) }},
+			{"préfixe nié", func() { b.pf["edge"] = strings.Replace(edge(), " 127.0.0.0/8", " !127.0.0.0/8", 1) }},
+			{"table absente", func() { b.pf["edge"] = strings.Replace(edge(), "table <IF_PUBLIC_vtnet0>", "table <autre>", 1) }},
+		} {
+			before := edge()
+			c.alter()
+			if edge() == before {
+				t.Fatalf("%s : essai sans objet", c.name)
+			}
+			b.log = nil
+			if err := b.Refresh(t.Context()); err != nil {
+				t.Fatalf("%s : %v", c.name, err)
+			}
+			if !strings.Contains(edge(), "anchors 1024,") || strings.Contains(edge(), "pass quick all") {
+				t.Errorf("%s : non réparé, ou limite d'ancres abaissée", c.name)
+			}
+			if again := strings.Replace(edge(), "anchors 1024,", "anchors 512,", 1); again != strings.Replace(before, "anchors 1024,", "anchors 512,", 1) {
+				t.Errorf("%s : jeu différent après réparation", c.name)
+			}
+			if b.events("enclave.pf.drift") != i+1 || b.events("enclave.pf.restored") != i+1 || b.at(" down") >= 0 || b.statuses() != "system=up mgmt=up edge=up" {
+				t.Errorf("%s : %d alertes, %d retours, %s", c.name, b.events("enclave.pf.drift"), b.events("enclave.pf.restored"), b.statuses())
+			}
+			b.log = nil
+			if err := b.Refresh(t.Context()); err != nil || b.at(" -f -") >= 0 {
+				t.Errorf("%s : rechargé encore (%v)", c.name, err)
+			}
+		}
+
+		// Configuration enregistrée depuis : appliquée au plus tard au relevé.
+		if err := os.WriteFile(b.Config, []byte(saved), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.Refresh(t.Context()); err != nil || !strings.Contains(edge(), "<IF_BOGON_vtnet0> persist { 8.8.8.0/24 }") ||
+			!strings.Contains(edge(), "<IF_PRIVATE_vtnet0> persist { 10.0.0.0/8 ") {
+			t.Errorf("configuration non appliquée : %v\n%s", err, edge())
+		}
+	})
+}
+
+// Une case appliquée pendant le contrôle n'est pas un écart : la seconde lecture suit.
+func TestDriftConfirmed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBench(t, dual())
+		if err := b.Up(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		good := b.pf["edge"]
+		b.pf["edge"] = strings.Replace(good, " 127.0.0.0/8", "", 1)
+		go func() {
+			time.Sleep(driftDelay / 2)
+			b.mu.Lock()
+			b.pf["edge"] = good
+			b.mu.Unlock()
+		}()
+		b.log = nil
+		if err := b.Refresh(t.Context()); err != nil || b.events("enclave.pf.drift") != 0 || b.at(" -f -") >= 0 {
+			t.Errorf("écart passager : %v, %d alertes", err, b.events("enclave.pf.drift"))
+		}
+	})
+}
+
+// Une erreur passagère ne coupe rien ; un jeu que rien ne remet en place, si.
+func TestGuardPFErrors(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBench(t, dual())
+		if err := b.Up(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		for _, cmd := range []string{"-nvf -", "-s nat", "-s Tables", "-T show", "-s memory"} {
+			b.log, b.fail = nil, func(l string) bool { return strings.Contains(l, cmd) && strings.Contains(l, " edge ") }
+			before := b.events("enclave.pf.unchecked")
+			for range 2 {
+				if err := b.Refresh(t.Context()); err != nil {
+					t.Fatalf("%s : %v", cmd, err)
+				}
+			}
+			// La cause est la même d'une commande à l'autre : une seule alerte par retour à la normale.
+			if b.at(" down") >= 0 || b.statuses() != "system=up mgmt=up edge=up" || b.events("enclave.pf.unchecked") != before+1 {
+				t.Errorf("%s en échec : %s, %d alertes", cmd, b.statuses(), b.events("enclave.pf.unchecked")-before)
+			}
+			b.fail = nil
+			if err := b.Refresh(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		// Rechargement en échec : Enclave en échec, mais pas coupée ; reprise ensuite.
+		good := b.pf["edge"]
+		b.pf["edge"] = strings.Replace(good, " 127.0.0.0/8", "", 1)
+		b.log, b.fail = nil, func(l string) bool { return strings.HasSuffix(l, " -f -") }
+		if err := b.Refresh(t.Context()); !errors.Is(err, ErrFailed) || b.at(" down") >= 0 || b.statuses() != "system=up mgmt=up edge=failed" {
+			t.Errorf("rechargement en échec : %v, %s", err, b.statuses())
+		}
+		b.fail = nil
+		if err := b.Refresh(t.Context()); err != nil || b.pf["edge"] != good || b.statuses() != "system=up mgmt=up edge=up" {
+			t.Errorf("reprise : %v, %s", err, b.statuses())
+		}
+
+		// Rechargements réussis, sans effet : coupée.
+		b.pf["edge"], b.stuck, b.log = good+"pass quick all\n", true, nil
+		if err := b.Refresh(t.Context()); !errors.Is(err, ErrFailed) || b.at("ifconfig -j edge vtnet0 down") < 0 || b.at("ifconfig -j mgmt vtnet1 down") >= 0 {
+			t.Errorf("jeu irréparable : %v, %s", err, b.statuses())
+		}
+	})
+}
+
+// Attribution devenue illisible : le contrôle de base demeure.
+func TestGuardPFWithoutAssignment(t *testing.T) {
+	b := newBench(t, dual())
+	if err := b.Up(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(b.StateDir, "interfaces.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Refresh(t.Context()); err != nil || b.events("enclave.pf.unchecked") != 2 {
+		t.Errorf("%v, %d alertes", err, b.events("enclave.pf.unchecked"))
+	}
+	b.pfOff["edge"] = true
+	if err := b.Refresh(t.Context()); !errors.Is(err, ErrFailed) || b.at("ifconfig -j edge epair0b down") < 0 {
+		t.Errorf("pf inactif : %v", err)
+	}
+}
+
+// Configuration refusée : valeurs d'origine, une alerte par changement de cause.
+func TestConfigRefused(t *testing.T) {
+	b := newBench(t, dual())
+	if err := os.WriteFile(b.Config, []byte(`{"version":1,"interfaces":[{"name":"vtnet0","blocks":{"block_bogon_networks":false}}],"autre":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Up(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(b.pf["edge"], "<IF_BOGON_vtnet0> persist { 0.0.0.0/8 ") || b.events("network.config.refused") != 1 {
+		t.Errorf("valeurs d'origine non appliquées, ou %d alertes :\n%s", b.events("network.config.refused"), b.pf["edge"])
+	}
+	for range 2 {
+		if err := b.Refresh(t.Context()); err != nil || b.events("network.config.refused") != 1 {
+			t.Errorf("%v, %d alertes", err, b.events("network.config.refused"))
+		}
+	}
+	os.Remove(b.Config)
+	if err := b.Refresh(t.Context()); err != nil || b.events("network.config.accepted") != 1 || b.events("enclave.pf.drift") != 0 {
+		t.Errorf("retour : %v", err)
+	}
+	b = newBench(t, dual())
+	if err := b.Up(t.Context()); err != nil || b.events("network.config.refused")+b.events("network.config.accepted") != 0 {
+		t.Errorf("configuration absente : %v", err)
+	}
+}
+
+func TestSameTable(t *testing.T) {
+	want := netclass.Table{{Prefix: netip.MustParsePrefix("0.0.0.0/0")}, {Prefix: netip.MustParsePrefix("10.0.0.0/8"), Not: true},
+		{Prefix: netip.MustParsePrefix("192.0.2.1/32")}, {Prefix: netip.MustParsePrefix("::1/128")}}
+	for shown, ok := range map[string]bool{
+		"   ::1\n   0.0.0.0/0\n  !10.0.0.0/8\n   192.0.2.1\n":             true,
+		"   ::1\n   0.0.0.0/0\n   10.0.0.0/8\n   192.0.2.1\n":             false,
+		"   ::1\n   0.0.0.0/0\n  !10.0.0.0/8\n":                           false,
+		"   ::1\n   0.0.0.0/0\n  !10.0.0.0/8\n   192.0.2.1\n   1.1.1.1\n": false,
+		"   ::1\n   0.0.0.0/0\n  !10.0.0.0/8\n   n'importe\n":             false,
+		"": false,
+	} {
+		if sameTable(want, shown) != ok {
+			t.Errorf("%q : attendu %v", shown, ok)
+		}
+	}
+	if !sameTable(nil, "") {
+		t.Error("table vide")
 	}
 }
 

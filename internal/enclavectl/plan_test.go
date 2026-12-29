@@ -14,6 +14,7 @@ import (
 	"github.com/Cloison-OS/cloisonos/internal/cinit"
 	"github.com/Cloison-OS/cloisonos/internal/cinit/ifsel"
 	"github.com/Cloison-OS/cloisonos/internal/mgmtnet"
+	"github.com/Cloison-OS/cloisonos/internal/netclass"
 )
 
 var (
@@ -124,7 +125,7 @@ func TestPlanOldAssignmentDHCP(t *testing.T) {
 func TestPlanNoInterface(t *testing.T) {
 	p := mustPlan(t, &cinit.AssignmentFile{Version: 1, Mode: ifsel.ModeNone, Network: []cinit.InterfaceNetwork{}}, nil)
 	for _, e := range p.enclaves() {
-		if r := p.pfRules(e); strings.Contains(r, "pass") || !strings.Contains(r, "\nether block out\nblock drop all\n") {
+		if r := p.rules(e); strings.Contains(r, "pass") || !strings.Contains(r, "\nether block out\n") || !strings.Contains(r, "\nblock drop all\n") {
 			t.Errorf("%s sans interface :\n%s", e.Name, r)
 		}
 		if len(p.routes(e)) != 0 {
@@ -173,6 +174,11 @@ func TestRoutes(t *testing.T) {
 	}
 }
 
+// rules rend le jeu pf d'une Enclave, valeurs d'origine.
+func (p *plan) rules(e *enclave) string {
+	return p.ruleset(e, netclass.OriginPolicy(), 512).text(false)
+}
+
 func lines(s string) []string { return strings.Split(strings.TrimSpace(s), "\n") }
 
 func TestPFDual(t *testing.T) {
@@ -181,6 +187,14 @@ func TestPFDual(t *testing.T) {
 set block-policy drop
 set state-policy if-bound
 set skip on lo0
+set ruleset-optimization none
+set limit { states 100000, src-nodes 10000, frags 5000, table-entries 200000, anchors 512, eth-anchors 16 }
+table <SYS_ADMIN> const { }
+table <IF_PUBLIC_vtnet1> persist { }
+table <IF_PRIVATE_vtnet1> persist { }
+table <IF_BOGON_vtnet1> persist { }
+table <IF_PUBLIC_EXT_vtnet1> persist { }
+table <IF_PRIVATE_EXT_vtnet1> persist { }
 ether pass out quick proto 0x0806
 ether pass out quick on vtnet1 proto 0x0800 to ff:ff:ff:ff:ff:ff l3 from any to 255.255.255.255
 ether pass out quick tagged ENCLAVE
@@ -188,32 +202,33 @@ ether block out
 block drop all
 pass out quick on vtnet1 inet proto udp from any port 68 to any port 67 tag ENCLAVE
 pass in quick on vtnet1 inet proto udp from any port 67 to any port 68 tag ENCLAVE
-pass in on vtnet1 inet proto tcp from { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 } to (vtnet1) port 443 flags S/SA tag ENCLAVE
+pass in quick on vtnet1 inet proto tcp from <SYS_ADMIN> to (vtnet1) port 443 flags S/SA tag ENCLAVE
+pass in quick on vtnet1 inet proto icmp from <SYS_ADMIN> to (vtnet1) icmp-type echoreq keep state max-pkt-rate 20/1 tag ENCLAVE
+block in quick on vtnet1 inet proto icmp from any to any icmp-type echoreq
 pass quick on epair0a inet6 proto ipv6-icmp icmp6-type { neighbrsol, neighbradv } no state tag ENCLAVE
-pass out on epair0a inet proto tcp from 192.0.0.2 to { 80.67.169.12/32, 80.67.169.40/32 } port 853 user 59 tag ENCLAVE
-pass out on epair0a inet proto tcp from 192.0.0.2 to { 45.13.156.0/29 } port 4460 user 123 tag ENCLAVE
-pass out on epair0a inet proto udp from 192.0.0.2 to { 45.13.156.0/29 } port 123 user 123 tag ENCLAVE
-pass out on epair0a inet6 proto tcp from fd6b:3e91:c4d7::2 to { 2001:910:800::12/128, 2001:910:800::40/128 } port 853 user 59 tag ENCLAVE
-pass out on epair0a inet6 proto tcp from fd6b:3e91:c4d7::2 to { 2a00:6420:ffff:ffff::/125 } port 4460 user 123 tag ENCLAVE
-pass out on epair0a inet6 proto udp from fd6b:3e91:c4d7::2 to { 2a00:6420:ffff:ffff::/125 } port 123 user 123 tag ENCLAVE
+pass out quick on epair0a inet proto tcp from 192.0.0.2 to { 80.67.169.12/32, 80.67.169.40/32 } port 853 user 59 tag ENCLAVE
+pass out quick on epair0a inet proto tcp from 192.0.0.2 to { 45.13.156.0/29 } port 4460 user 123 tag ENCLAVE
+pass out quick on epair0a inet proto udp from 192.0.0.2 to { 45.13.156.0/29 } port 123 user 123 tag ENCLAVE
+pass out quick on epair0a inet6 proto tcp from fd6b:3e91:c4d7::2 to { 2001:910:800::12/128, 2001:910:800::40/128 } port 853 user 59 tag ENCLAVE
+pass out quick on epair0a inet6 proto tcp from fd6b:3e91:c4d7::2 to { 2a00:6420:ffff:ffff::/125 } port 4460 user 123 tag ENCLAVE
+pass out quick on epair0a inet6 proto udp from fd6b:3e91:c4d7::2 to { 2a00:6420:ffff:ffff::/125 } port 123 user 123 tag ENCLAVE
+block in log quick on vtnet1 from <IF_PUBLIC_vtnet1> to any label "class:vtnet1:PUBLIC"
+block in log quick on vtnet1 from <IF_PRIVATE_vtnet1> to any label "class:vtnet1:PRIVATE"
+block in log quick on vtnet1 from <IF_BOGON_vtnet1> to any label "class:vtnet1:BOGON"
+block in log quick on vtnet1 from <IF_PUBLIC_EXT_vtnet1> to any label "class:vtnet1:PUBLIC_EXT"
+block in log quick on vtnet1 from <IF_PRIVATE_EXT_vtnet1> to any label "class:vtnet1:PRIVATE_EXT"
 `
-	if got := p.pfRules(&p.Mgmt); got != want {
+	if got := p.rules(&p.Mgmt); got != want {
 		t.Errorf("mgmt :\n%s", got)
 	}
-	edge := p.pfRules(&p.Edge)
-	// Toute règle qui laisse passer marque, sans quoi rien ne sort ; edge, en statique, ne
-	// diffuse pas ; Ethernet avant la traduction, ordre imposé par pfctl.
+	edge := p.rules(&p.Edge)
+	// edge, en statique, ne diffuse pas ; Ethernet avant la traduction, ordre imposé par pfctl.
 	if strings.Contains(edge, "255.255.255.255") || !strings.Contains(edge, "\nether block out\nnat on ") {
 		t.Errorf("edge : filtrage Ethernet :\n%s", edge)
 	}
 	for _, l := range lines(edge) {
-		if strings.HasPrefix(l, "pass") && !strings.HasSuffix(l, " tag "+pfTag) {
-			t.Errorf("edge : règle sans marque : %s", l)
-		}
-	}
-	for _, l := range lines(edge) {
 		// Aucun flux ne part vers mgmt, et rien n'entre par le WAN hors voisinage IPv6.
-		if strings.HasPrefix(l, "pass out on epair0b") || strings.HasPrefix(l, "pass in on vtnet0") {
+		if strings.HasPrefix(l, "pass out quick on epair0b") || strings.HasPrefix(l, "pass in quick on vtnet0") {
 			t.Errorf("edge : flux interdit : %s", l)
 		}
 		if strings.HasPrefix(l, "pass") && !strings.Contains(l, "icmp6-type") && !strings.Contains(l, " to { ") {
@@ -223,12 +238,74 @@ pass out on epair0a inet6 proto udp from fd6b:3e91:c4d7::2 to { 2a00:6420:ffff:f
 	for _, l := range []string{
 		"nat on vtnet0 inet from 192.0.0.2 to any -> (vtnet0)",
 		"nat on vtnet0 inet6 from fd6b:3e91:c4d7::2 to any -> (vtnet0)",
-		"pass in on epair0b inet proto tcp from 192.0.0.2 to { 80.67.169.12/32, 80.67.169.40/32 } port 853 tag ENCLAVE",
-		"pass out on vtnet0 inet proto udp from (vtnet0) to { 45.13.156.0/29 } port 123 tag ENCLAVE",
+		`rdr-anchor "cloison/enclaves/2/tunnels/*"`,
+		"pass in quick on epair0b inet proto tcp from 192.0.0.2 to { 80.67.169.12/32, 80.67.169.40/32 } port 853 tag ENCLAVE",
+		"pass out quick on vtnet0 inet proto udp from (vtnet0) to { 45.13.156.0/29 } port 123 tag ENCLAVE",
 	} {
 		if !slices.Contains(lines(edge), l) {
 			t.Errorf("edge : règle absente : %s\n%s", l, edge)
 		}
+	}
+	if !strings.HasSuffix(edge, "\nanchor \"cloison/enclaves/2/tunnels/*\"\n") {
+		t.Errorf("edge : tunnels ailleurs qu'en dernier :\n%s", edge)
+	}
+}
+
+// Invariants de tout jeu, dont l'ordre décidé : refus, indispensables, classes, tunnels.
+func TestPFInvariants(t *testing.T) {
+	yes := true
+	all := netclass.Blocks{Public: &yes, PublicExt: &yes, Private: &yes, PrivateExt: &yes, Bogon: &yes}
+	for name, af := range map[string]*cinit.AssignmentFile{"deux interfaces": dual(), "une interface": single(),
+		"aucune": {Version: 1, Mode: ifsel.ModeNone, Network: []cinit.InterfaceNetwork{}}} {
+		for i := range af.Interfaces {
+			af.Interfaces[i].Blocks = all
+		}
+		p := mustPlan(t, af, both)
+		for _, e := range p.enclaves() {
+			r := p.ruleset(e, netclass.OriginPolicy(), 1024)
+			rank, last := map[Origin]int{OriginBase: 0, OriginClass: 2, OriginTunnels: 3}, 0
+			classes := 0
+			for _, l := range r.Rules {
+				if l.Origin == "" || l.Reason == "" {
+					t.Errorf("%s, %s : règle sans origine ou sans raison : %+v", name, e.Name, l)
+				}
+				// Ce qui passe est marqué, sans quoi rien ne sort, et décide seul.
+				if strings.HasPrefix(l.Text, "pass") && (!strings.HasSuffix(l.Text, " tag "+pfTag) || !strings.Contains(l.Text, " quick on ")) {
+					t.Errorf("%s, %s : %s", name, e.Name, l.Text)
+				}
+				if l.Section != SectionFilter {
+					continue
+				}
+				n, ok := rank[l.Origin]
+				if !ok {
+					n = 1
+				}
+				if n < last {
+					t.Errorf("%s, %s : hors de l'ordre décidé : %s", name, e.Name, l.Text)
+				}
+				last = n
+				if l.Origin == OriginClass {
+					classes++
+				}
+			}
+			if classes != 5*len(e.Ports) {
+				t.Errorf("%s, %s : %d règles de classe", name, e.Name, classes)
+			}
+			for _, tb := range r.Tables {
+				if len(tb.Name) > 31 || len(tb.Content) == 0 {
+					t.Errorf("%s, %s : table %s, %d entrées", name, e.Name, tb.Name, len(tb.Content))
+				}
+			}
+			if !strings.Contains(r.Text(), "anchors 1024,") || strings.Contains(r.Text(), "rdr pass") {
+				t.Errorf("%s, %s :\n%s", name, e.Name, r.Text())
+			}
+			if e.Name == "edge" && last != 3 || e.Name == "mgmt" && last == 3 {
+				t.Errorf("%s, %s : point d'appel des tunnels", name, e.Name)
+			}
+		}
+	}
+	if n := len(ClassTable(netclass.PrivateExt, "abcdefghijklm15")); n > 31 {
+		t.Errorf("nom de table de %d caractères", n)
 	}
 }
 
@@ -236,12 +313,21 @@ pass out on epair0a inet6 proto udp from fd6b:3e91:c4d7::2 to { 2a00:6420:ffff:f
 // rien par le lien ni dans edge.
 func TestPFSingle(t *testing.T) {
 	p := mustPlan(t, single(), both)
-	if r := p.pfRules(&p.Edge); strings.Contains(r, "pass") || strings.Contains(r, "nat") {
+	if r := p.rules(&p.Edge); strings.Contains(r, "pass") || strings.Contains(r, "nat on") {
 		t.Errorf("edge sans interface :\n%s", r)
 	}
-	r := p.pfRules(&p.Mgmt)
+	r := p.rules(&p.Mgmt)
 	if strings.Contains(r, "epair") {
 		t.Errorf("flux par le lien :\n%s", r)
+	}
+	for _, l := range []string{
+		"pass in quick on vtnet0 inet6 proto tcp from <SYS_ADMIN> to (vtnet0) port 443 flags S/SA tag ENCLAVE",
+		"pass in quick on vtnet0 inet6 proto ipv6-icmp from <SYS_ADMIN> to (vtnet0) icmp6-type echoreq keep state max-pkt-rate 20/1 tag ENCLAVE",
+		"block in quick on vtnet0 inet6 proto ipv6-icmp from any to any icmp6-type echoreq",
+	} {
+		if !slices.Contains(lines(r), l) {
+			t.Errorf("mgmt : règle absente : %s\n%s", l, r)
+		}
 	}
 	var out []string
 	for _, l := range lines(r) {
@@ -251,14 +337,41 @@ func TestPFSingle(t *testing.T) {
 	}
 	d := mustPlan(t, dual(), both)
 	var link []string
-	for _, l := range lines(d.pfRules(&d.Mgmt)) {
-		if strings.HasPrefix(l, "pass out on epair0a") {
+	for _, l := range lines(d.rules(&d.Mgmt)) {
+		if strings.HasPrefix(l, "pass out quick on epair0a") {
 			l = strings.NewReplacer("epair0a", "vtnet0", linkMgmt4.Addr().String(), "(vtnet0)", linkMgmt6.Addr().String(), "(vtnet0)").Replace(l)
 			link = append(link, l)
 		}
 	}
 	if !slices.Equal(out, link) {
 		t.Errorf("sorties mono-interface différentes de celles du lien :\n%s\n--\n%s", strings.Join(out, "\n"), strings.Join(link, "\n"))
+	}
+}
+
+// Case de l'attribution, puis configuration enregistrée, qui l'emporte.
+func TestPFClasses(t *testing.T) {
+	af := dual()
+	yes, no := true, false
+	af.Interfaces[0].Private, af.Interfaces[0].Bogon = &yes, &no
+	p := mustPlan(t, af, both)
+	refused := func(pol *netclass.Policy) string {
+		var out []string
+		for _, tb := range p.ruleset(&p.Edge, pol, 512).Tables {
+			if len(tb.Content) > 0 {
+				out = append(out, tb.Name)
+			}
+		}
+		return strings.Join(out, " ")
+	}
+	if got := refused(netclass.OriginPolicy()); got != "IF_PRIVATE_vtnet0" {
+		t.Errorf("déclaration : %s", got)
+	}
+	pol, err := netclass.Parse([]byte(`{"version":1,"interfaces":[{"name":"vtnet0","blocks":{"block_private_networks":false,"block_public_networks":true}}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := refused(pol); got != "IF_PUBLIC_vtnet0" {
+		t.Errorf("configuration enregistrée : %s", got)
 	}
 }
 

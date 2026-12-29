@@ -9,6 +9,8 @@ import (
 
 	"github.com/Cloison-OS/cloisonos/internal/enclavestate"
 	"github.com/Cloison-OS/cloisonos/internal/mgmtnet"
+	"github.com/Cloison-OS/cloisonos/internal/netclass"
+	"github.com/Cloison-OS/cloisonos/internal/tunnelrules"
 )
 
 // adminPort : port de l'administration (relais L4 de l'API).
@@ -18,82 +20,223 @@ const adminPort = 443
 // au niveau Ethernet.
 const pfTag = "ENCLAVE"
 
-// pfRules rend le jeu pf minimal d'une Enclave : tout refusé par défaut, puis les
-// seuls flux nécessaires. La politique complète vient avec J3.
+// adminTable : sources d'administration compilées. Une table et non une liste, qui
+// donnerait une règle par plage, donc autant de compteurs de débit.
+const adminTable = "SYS_ADMIN"
+
+// echoRate limite l'écho vers mgmt : demandes par seconde, par famille d'adresses et
+// toutes sources confondues (ADR-0032).
+const echoRate = "20/1"
+
+// Section place une règle dans le jeu ; pfctl impose cet ordre.
+type Section string
+
+const (
+	SectionEther  Section = "ether"  // filtrage Ethernet
+	SectionNAT    Section = "nat"    // traduction
+	SectionFilter Section = "filter" // filtrage IP
+)
+
+// Origin dit quel parent a produit une règle.
+type Origin string
+
+const (
+	OriginBase     Origin = "base"     // refus par défaut et second rideau Ethernet
+	OriginLink     Origin = "link"     // lien entre mgmt et edge
+	OriginDHCP     Origin = "dhcp"     // client DHCP de l'Enclave
+	OriginNeighbor Origin = "neighbor" // découverte des voisins IPv6
+	OriginAdmin    Origin = "admin"    // accès d'administration (ADR-0032)
+	OriginDNS      Origin = "dns"      // DNS over TLS (ADR-0031)
+	OriginTime     Origin = "time"     // NTS et NTP (ADR-0030)
+	OriginClass    Origin = "class"    // classes d'adresses de l'interface (ADR-0037)
+	OriginTunnels  Origin = "tunnels"  // point d'appel des tunnels (ADR-0034)
+)
+
+// Rule est une règle du jeu principal : son texte, d'où elle vient et pourquoi elle est là.
+type Rule struct {
+	Section Section
+	Text    string
+	Origin  Origin
+	Reason  string
+	// Interface : celle que la règle concerne ; vide si elle les vaut toutes.
+	Interface string
+}
+
+// Table est une table du jeu principal.
+type Table struct {
+	Name    string
+	Const   bool
+	Content netclass.Table
+}
+
+// Ruleset est le jeu pf principal d'une Enclave, règles dans l'ordre d'évaluation. Tout
+// est visible : ce qui n'y est pas n'est pas dans pf.
+type Ruleset struct {
+	Enclave string
+	Options []string
+	Tables  []Table
+	Rules   []Rule
+}
+
+// ClassTable rend le nom de la table d'une classe sur une interface : 30 caractères au
+// plus, pf en admet 31.
+func ClassTable(c netclass.Class, ifname string) string { return "IF_" + string(c) + "_" + ifname }
+
+// Text rend le jeu tel que pfctl le lit.
+func (r *Ruleset) Text() string { return r.text(true) }
+
+func (r *Ruleset) text(contents bool) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "# Écrit par cloison-enclave pour l'Enclave %s : ne pas modifier.\n", r.Enclave)
+	for _, o := range r.Options {
+		b.WriteString(o + "\n")
+	}
+	for _, t := range r.Tables {
+		kind := "persist"
+		if t.Const {
+			kind = "const"
+		}
+		fmt.Fprintf(&b, "table <%s> %s {", t.Name, kind)
+		if contents {
+			for _, e := range t.Content {
+				b.WriteString(" " + e.String())
+			}
+		}
+		b.WriteString(" }\n")
+	}
+	for _, s := range []Section{SectionEther, SectionNAT, SectionFilter} {
+		for _, l := range r.Rules {
+			if l.Section == s {
+				b.WriteString(l.Text + "\n")
+			}
+		}
+	}
+	return b.String()
+}
+
+func (r *Ruleset) add(s Section, o Origin, ifname, reason, format string, a ...any) {
+	r.Rules = append(r.Rules, Rule{Section: s, Origin: o, Interface: ifname, Reason: reason, Text: fmt.Sprintf(format, a...)})
+}
+
+// pass ajoute une règle indispensable : évaluée avant les classes, elle décide seule
+// (quick) et marque ce qu'elle laisse passer.
+func (r *Ruleset) pass(o Origin, ifname, reason, format string, a ...any) {
+	r.add(SectionFilter, o, ifname, reason, "pass "+format+" tag "+pfTag, a...)
+}
+
+// ruleset rend le jeu pf d'une Enclave (ADR-0037, révision du 2026-12-29, § 2) : tout est
+// refusé par défaut, puis viennent les règles indispensables, les classes d'adresses des
+// interfaces et, dans edge, les tunnels. anchors : limite du nombre d'ancres.
 //
 // Le filtrage Ethernet vient en second rideau, juste avant la carte : ne sortent que les
 // paquets marqués, l'ARP et, là où l'Enclave est en DHCP, la diffusion de dhclient, qui
 // ne passe pas par la pile IP.
-func (p *plan) pfRules(e *enclave) string {
-	var b, body strings.Builder
-	w := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
-	pass := func(format string, a ...any) { fmt.Fprintf(&body, format+" tag "+pfTag+"\n", a...) }
+//
+// L'optimiseur de pfctl nommerait des tables au hasard : sans lui, deux chargements du
+// même texte rendent les mêmes règles. Les limites sont toutes écrites : un rechargement
+// remettrait à zéro celle des ancres, c'est-à-dire sans limite.
+func (p *plan) ruleset(e *enclave, pol *netclass.Policy, anchors int) *Ruleset {
+	r := &Ruleset{Enclave: e.Name, Options: []string{
+		"set block-policy drop",
+		"set state-policy if-bound",
+		"set skip on lo0",
+		"set ruleset-optimization none",
+		fmt.Sprintf("set limit { states 100000, src-nodes 10000, frags 5000, table-entries 200000, anchors %d, eth-anchors 16 }", anchors),
+	}}
+
+	r.add(SectionFilter, OriginBase, "", "Refus par défaut, dans les deux sens.", "block drop all")
+	// 1. Règles indispensables.
 	for _, pt := range e.Ports {
 		if pt.DHCP4 {
-			pass("pass out quick on %s inet proto udp from any port 68 to any port 67", pt.Name)
-			pass("pass in quick on %s inet proto udp from any port 67 to any port 68", pt.Name)
+			r.pass(OriginDHCP, pt.Name, "Demande et renouvellement du bail DHCP.", "out quick on %s inet proto udp from any port 68 to any port 67", pt.Name)
+			r.pass(OriginDHCP, pt.Name, "Réponses du serveur DHCP.", "in quick on %s inet proto udp from any port 67 to any port 68", pt.Name)
 		}
 		if pt.v6() {
-			neighbor(pass, pt.Name)
+			r.neighbor(pt.Name)
 		}
 	}
 	if e.Name == enclavestate.Mgmt {
-		p.pfMgmt(pass, e)
+		p.pfMgmt(r, e)
 	} else {
-		p.pfEdge(pass, e)
+		p.pfEdge(r, e)
 	}
-
-	// Ordre imposé par pfctl : options, Ethernet, traduction, filtrage.
-	w("# Écrit par cloison-enclave pour l'Enclave %s : ne pas modifier.", e.Name)
-	w("set block-policy drop")
-	w("set state-policy if-bound")
-	w("set skip on lo0")
-	if body.Len() > 0 {
-		w("ether pass out quick proto 0x0806")
-		for _, pt := range e.Ports {
-			if pt.DHCP4 {
-				w("ether pass out quick on %s proto 0x0800 to ff:ff:ff:ff:ff:ff l3 from any to 255.255.255.255", pt.Name)
+	opens := len(r.Rules) > 1
+	// 2. Classes d'adresses, par source, en entrée. Une table vide ne refuse rien : la case
+	// n'est pas cochée.
+	for _, pt := range e.Ports {
+		blocks := pol.Blocks(pt.Name, pt.Declared)
+		for _, c := range netclass.Classes() {
+			t := Table{Name: ClassTable(c, pt.Name)}
+			if blocks.Refuses(c) {
+				t.Content = pol.Aliases.Table(c)
 			}
+			r.Tables = append(r.Tables, t)
+			r.add(SectionFilter, OriginClass, pt.Name, "Sources de "+c.Deny()+", refusées si la case de l'interface est cochée.",
+				`block in log quick on %s from <%s> to any label "class:%s:%s"`, pt.Name, t.Name, pt.Name, c)
 		}
-		w("ether pass out quick tagged %s", pfTag)
 	}
-	w("ether block out")
+	// 3. Tunnels.
 	if e.Name == enclavestate.Edge {
+		calls := tunnelrules.Enclave{ID: e.ID}.TunnelsAnchor() + "/*"
+		const why = "Règles des tunnels, chacune dans l'ancre du sien."
+		r.add(SectionFilter, OriginTunnels, "", why, "anchor %q", calls)
 		// Traduction : les adresses du lien ne sortent jamais.
+		const nat = "Les adresses du lien entre Enclaves ne sortent jamais."
 		for _, pt := range e.Ports {
 			if pt.v4() {
-				w("nat on %s inet from %s to any -> (%s)", pt.Name, linkMgmt4.Addr(), pt.Name)
+				r.add(SectionNAT, OriginLink, pt.Name, nat, "nat on %s inet from %s to any -> (%s)", pt.Name, linkMgmt4.Addr(), pt.Name)
 			}
 			if pt.v6() {
-				w("nat on %s inet6 from %s to any -> (%s)", pt.Name, linkMgmt6.Addr(), pt.Name)
+				r.add(SectionNAT, OriginLink, pt.Name, nat, "nat on %s inet6 from %s to any -> (%s)", pt.Name, linkMgmt6.Addr(), pt.Name)
 			}
 		}
+		r.add(SectionNAT, OriginTunnels, "", why, "rdr-anchor %q", calls)
 	}
-	w("block drop all")
-	b.WriteString(body.String())
-	return b.String()
+
+	if opens {
+		r.add(SectionEther, OriginBase, "", "ARP, sans lequel IPv4 ne joint personne.", "ether pass out quick proto 0x0806")
+		for _, pt := range e.Ports {
+			if pt.DHCP4 {
+				r.add(SectionEther, OriginDHCP, pt.Name, "Diffusion de dhclient, émise hors de la pile IP.",
+					"ether pass out quick on %s proto 0x0800 to ff:ff:ff:ff:ff:ff l3 from any to 255.255.255.255", pt.Name)
+			}
+		}
+		r.add(SectionEther, OriginBase, "", "Paquets qu'une règle IP a laissés passer.", "ether pass out quick tagged %s", pfTag)
+	}
+	r.add(SectionEther, OriginBase, "", "Rien d'autre ne sort de la carte.", "ether block out")
+	return r
 }
 
 // neighbor : découverte des voisins, sans laquelle IPv6 ne joint personne.
-func neighbor(w func(string, ...any), name string) {
-	w("pass quick on %s inet6 proto ipv6-icmp icmp6-type { neighbrsol, neighbradv } no state", name)
+func (r *Ruleset) neighbor(name string) {
+	r.pass(OriginNeighbor, name, "Découverte des voisins, sans laquelle IPv6 ne joint personne.",
+		"quick on %s inet6 proto ipv6-icmp icmp6-type { neighbrsol, neighbradv } no state", name)
 }
 
-func (p *plan) pfMgmt(w func(string, ...any), e *enclave) {
-	var src4, src6 []netip.Prefix
-	for _, m := range mgmtnet.Prefixes() {
-		if m.Addr().Is4() {
-			src4 = append(src4, m)
-		} else {
-			src6 = append(src6, m)
+func (p *plan) pfMgmt(r *Ruleset, e *enclave) {
+	if len(e.Ports) > 0 {
+		t := Table{Name: adminTable, Const: true}
+		for _, m := range mgmtnet.Prefixes() {
+			t.Content = append(t.Content, netclass.Entry{Prefix: m})
 		}
+		r.Tables = append(r.Tables, t)
 	}
 	for _, pt := range e.Ports {
-		if pt.v4() {
-			w("pass in on %s inet proto tcp from %s to (%s) port %d flags S/SA", pt.Name, set(src4), pt.Name, adminPort)
-		}
-		if pt.v6() {
-			w("pass in on %s inet6 proto tcp from %s to (%s) port %d flags S/SA", pt.Name, set(src6), pt.Name, adminPort)
+		for _, f := range []struct {
+			on               bool
+			af, proto, field string
+		}{{pt.v4(), "inet", "icmp", "icmp-type"}, {pt.v6(), "inet6", "ipv6-icmp", "icmp6-type"}} {
+			if !f.on {
+				continue
+			}
+			r.pass(OriginAdmin, pt.Name, "API et interface web, depuis les plages d'administration compilées.",
+				"in quick on %s %s proto tcp from <%s> to (%s) port %d flags S/SA", pt.Name, f.af, adminTable, pt.Name, adminPort)
+			r.pass(OriginAdmin, pt.Name, "Écho vers l'administration, limité en débit et aux mêmes plages.",
+				"in quick on %s %s proto %s from <%s> to (%s) %s echoreq keep state max-pkt-rate %s",
+				pt.Name, f.af, f.proto, adminTable, pt.Name, f.field, echoRate)
+			// Au-delà du débit, la règle précédente cesse de correspondre.
+			r.add(SectionFilter, OriginAdmin, pt.Name, "Tout autre écho est refusé, quelles que soient les règles qui suivent.",
+				"block in quick on %s %s proto %s from any to any %s echoreq", pt.Name, f.af, f.proto, f.field)
 		}
 	}
 	// Flux de la plateforme : par le lien, ou, si edge n'a aucune interface, par
@@ -101,21 +244,17 @@ func (p *plan) pfMgmt(w func(string, ...any), e *enclave) {
 	out := func(name, from string, v6 bool) {
 		for _, s := range services {
 			for _, l := range s.lines(v6) {
-				w("pass out on %s %s user %d", name, fmt.Sprintf(l, from), s.uid)
+				r.pass(s.origin, name, s.name+" de la plateforme, vers ses seuls serveurs.", "out quick on %s %s user %d", name, fmt.Sprintf(l, from), s.uid)
 			}
 		}
 	}
 	if !p.single() {
 		if p.viaLink(true) {
-			neighbor(w, linkMgmt)
+			r.neighbor(linkMgmt)
 		}
 		for _, v6 := range []bool{false, true} {
 			if p.viaLink(v6) {
-				from := linkMgmt4.Addr()
-				if v6 {
-					from = linkMgmt6.Addr()
-				}
-				out(linkMgmt, from.String(), v6)
+				out(linkMgmt, linkSource(v6), v6)
 			}
 		}
 		return
@@ -130,29 +269,33 @@ func (p *plan) pfMgmt(w func(string, ...any), e *enclave) {
 	}
 }
 
+// linkSource : adresse de mgmt sur le lien.
+func linkSource(v6 bool) string {
+	if v6 {
+		return linkMgmt6.Addr().String()
+	}
+	return linkMgmt4.Addr().String()
+}
+
 // pfEdge : du lien vers l'extérieur, pour les seuls flux de la plateforme. Rien
 // n'ouvre un flux de edge vers mgmt : les réponses passent par l'état des connexions.
-func (p *plan) pfEdge(w func(string, ...any), e *enclave) {
+func (p *plan) pfEdge(r *Ruleset, e *enclave) {
 	if p.single() {
 		return
 	}
 	if p.viaLink(true) {
-		neighbor(w, linkEdge)
+		r.neighbor(linkEdge)
 	}
 	for _, v6 := range []bool{false, true} {
 		if !p.viaLink(v6) {
 			continue
 		}
-		from := linkMgmt4.Addr()
-		if v6 {
-			from = linkMgmt6.Addr()
-		}
 		for _, s := range services {
 			for _, l := range s.lines(v6) {
-				w("pass in on %s %s", linkEdge, fmt.Sprintf(l, from))
+				r.pass(s.origin, linkEdge, s.name+" de la plateforme, reçu de mgmt.", "in quick on %s %s", linkEdge, fmt.Sprintf(l, linkSource(v6)))
 				for _, pt := range e.Ports {
 					if (v6 && pt.v6()) || (!v6 && pt.v4()) {
-						w("pass out on %s %s", pt.Name, fmt.Sprintf(l, "("+pt.Name+")"))
+						r.pass(s.origin, pt.Name, s.name+" de la plateforme, vers ses seuls serveurs.", "out quick on %s %s", pt.Name, fmt.Sprintf(l, "("+pt.Name+")"))
 					}
 				}
 			}

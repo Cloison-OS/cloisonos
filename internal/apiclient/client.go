@@ -220,7 +220,47 @@ type Interface struct {
 		} `json:"selector"`
 		Source     string    `json:"source"` // default, declared, console…
 		ObservedAt time.Time `json:"observed_at"`
+
+		Application *Application `json:"application"`
+		Warnings    []struct {
+			Code   string `json:"code"`
+			Detail string `json:"detail"`
+		} `json:"warnings"`
 	} `json:"status"`
+	// Spec : cases, par nom ; nil : lien, ou inconnues de l'API.
+	Spec map[string]bool `json:"spec"`
+}
+
+// Application dit où en est l'application d'une modification : applied, pending, failed
+// ou periodic.
+type Application struct {
+	State  string `json:"state"`
+	Detail string `json:"detail"`
+}
+
+// Alias est un élément de GET /api/v0/enclaves/{enclave}/aliases.
+type Alias struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	ReadOnly    bool   `json:"read_only"`
+	Spec        struct {
+		Members []string `json:"members"`
+	} `json:"spec"`
+	Status struct {
+		Computed    bool         `json:"computed"`
+		Modified    bool         `json:"modified"`
+		Application *Application `json:"application"`
+	} `json:"status"`
+}
+
+// Rule est une règle automatique d'une Enclave.
+type Rule struct {
+	Order     int    `json:"order"`
+	Section   string `json:"section"`
+	Origin    string `json:"origin"`
+	Reason    string `json:"reason"`
+	Interface string `json:"interface"`
+	Text      string `json:"text"`
 }
 
 // ErrStatusDisabled : état minimal désactivé par l'exploitant (status.public) ;
@@ -268,6 +308,7 @@ type Client struct {
 	// verified : au moins une connexion a passé la vérification standard
 	// (chaîne jusqu'à root et nom) et reçu une réponse.
 	verified bool
+	etag     string            // ETag de la dernière réponse
 	leaf     *x509.Certificate // certificat de l'API de la dernière connexion vérifiée
 }
 
@@ -404,6 +445,9 @@ func (c *Client) ensure(ctx context.Context) error {
 
 // do envoie une requête ; le corps brut de la réponse est renvoyé si son statut est
 // l'un de want et si ce n'est pas une erreur RFC 9457.
+//
+// Un PATCH porte dans If-Match l'ETag de la dernière réponse : celle de la lecture de
+// l'objet, qui le précède toujours.
 func (c *Client) do(ctx context.Context, method, path, token string, in any, want ...int) ([]byte, error) {
 	var body io.Reader
 	if in != nil {
@@ -427,12 +471,15 @@ func (c *Client) do(ctx context.Context, method, path, token string, in any, wan
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
+	if method == http.MethodPatch {
+		req.Header.Set("If-Match", c.etag)
+	}
 	req.Header.Set("Accept", "application/json, "+apiv0.ProblemType)
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		return nil, err
 	}
-	c.verified = true
+	c.verified, c.etag = true, resp.Header.Get("ETag")
 	if resp.TLS != nil && len(resp.TLS.PeerCertificates) > 0 {
 		c.leaf = resp.TLS.PeerCertificates[0]
 	}
@@ -535,6 +582,71 @@ func (c *Client) Interface(ctx context.Context, token, ref string) (Interface, [
 	var i Interface
 	raw, err := c.get(ctx, apiv0.PathInterfaces+"/"+url.PathEscape(ref), token, &i)
 	return i, raw, err
+}
+
+// Aliases rend les alias que voit une Enclave, et le JSON {"items": […]} de l'ensemble.
+func (c *Client) Aliases(ctx context.Context, token, enclave string) ([]Alias, []byte, error) {
+	return list[Alias](ctx, c, aliasesPath(enclave), token)
+}
+
+// Alias rend l'alias name, vu d'une Enclave.
+func (c *Client) Alias(ctx context.Context, token, enclave, name string) (Alias, []byte, error) {
+	var a Alias
+	raw, err := c.get(ctx, aliasesPath(enclave)+"/"+url.PathEscape(name), token, &a)
+	return a, raw, err
+}
+
+func aliasesPath(enclave string) string {
+	return apiv0.PathEnclaves + "/" + url.PathEscape(enclave) + "/aliases"
+}
+
+// SetAlias remplace les membres d'un alias de system ; nil : valeurs d'origine. dry : essai,
+// rien n'est écrit.
+func (c *Client) SetAlias(ctx context.Context, token, name string, members []string, dry bool) (Alias, []byte, error) {
+	in := map[string]any{"reset": true}
+	if members != nil {
+		in = map[string]any{"spec": map[string]any{"members": members}}
+	}
+	var a Alias
+	raw, err := c.patch(ctx, aliasesPath("system")+"/"+url.PathEscape(name), token, in, dry, &a)
+	return a, raw, err
+}
+
+// SetInterface règle les cases données d'une interface ; les autres restent inchangées.
+func (c *Client) SetInterface(ctx context.Context, token, ref string, blocks map[string]bool, dry bool) (Interface, []byte, error) {
+	var i Interface
+	raw, err := c.patch(ctx, apiv0.PathInterfaces+"/"+url.PathEscape(ref), token, map[string]any{"spec": blocks}, dry, &i)
+	return i, raw, err
+}
+
+// patch lit l'objet, puis le modifie : une autre modification entre les deux est refusée
+// par l'API (412).
+func (c *Client) patch(ctx context.Context, path, token string, in any, dry bool, out any) ([]byte, error) {
+	if _, err := c.do(ctx, http.MethodGet, path, token, nil, http.StatusOK); err != nil {
+		return nil, err
+	}
+	target := path
+	if dry {
+		target += "?dry_run=true"
+	}
+	raw, err := c.do(ctx, http.MethodPatch, target, token, in, http.StatusOK)
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(raw, out); err != nil {
+		return nil, fmt.Errorf("réponse de %s illisible", apiv0.Base+path)
+	}
+	return raw, nil
+}
+
+// Rules rend les règles automatiques d'une Enclave, dans l'ordre d'évaluation ; nil si
+// l'API ne les connaît pas.
+func (c *Client) Rules(ctx context.Context, token, enclave string) ([]Rule, []byte, error) {
+	var a struct {
+		Rules []Rule `json:"rules"`
+	}
+	raw, err := c.get(ctx, apiv0.PathEnclaves+"/"+url.PathEscape(enclave)+"/automatic", token, &a)
+	return a.Rules, raw, err
 }
 
 // maxPages borne le parcours d'une collection : une API défaillante ne fait pas

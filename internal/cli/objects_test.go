@@ -3,15 +3,20 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Cloison-OS/cloisonos/internal/apiclient"
 	"github.com/Cloison-OS/cloisonos/internal/cinit/ifsel"
 	"github.com/Cloison-OS/cloisonos/internal/enclavestate"
+	"github.com/Cloison-OS/cloisonos/internal/netclass"
+	"github.com/Cloison-OS/cloisonos/internal/pfd"
 	"github.com/Cloison-OS/cloisonos/internal/session"
 )
 
@@ -68,12 +73,18 @@ func TestEnclaveAndInterface(t *testing.T) {
 	// Erreurs d'usage : aucune connexion.
 	conns := b.conns.Load()
 	for _, args := range [][]string{{"enclave"}, {"interface", "show"}, {"enclave", "list", "mgmt"}, {"enclave", "delete", "mgmt"},
-		{"interface", "show", "../whoami"}, {"enclave", "show", "65536"}, {"interface", "show", "automatic"}, {"-public", "enclave", "list"}} {
+		{"interface", "show", "../whoami"}, {"enclave", "show", "65536"}, {"interface", "show", "automatic"}, {"-public", "enclave", "list"},
+		{"enclave", "rules"}, {"enclave", "set", "edge"}, {"interface", "set", "vtnet0"}, {"interface", "set", "vtnet0", "block_lan=true"},
+		{"interface", "set", "vtnet0", "block_bogon_networks"}, {"interface", "set", "vtnet0", "block_bogon_networks=oui"},
+		{"interface", "set", "vtnet0", "block_bogon_networks=true", "block_bogon_networks=false"}, {"interface", "list", "-dry-run"},
+		{"interface", "reset", "vtnet0"}, {"alias"}, {"alias", "show"}, {"alias", "show", "../x"}, {"alias", "show", "net_bogon"},
+		{"alias", "set", "NET_BOGON"}, {"alias", "reset", "NET_BOGON", "RFC_1918"}, {"alias", "set", "-enclave", "edge", "NET_BOGON", "RFC_1918"},
+		{"alias", "list", "-enclave", "automatic"}, {"alias", "delete", "NET_BOGON"}} {
 		if r := b.run("", args...); r.code != ExitUsage || r.out != "" {
 			t.Errorf("%v : code %d\n%s", args, r.code, r.errOut)
 		}
 	}
-	if r := b.run("", "interface", "-h"); r.code != ExitOK || !strings.Contains(r.errOut, "interface show <interface>") {
+	if r := b.run("", "interface", "-h"); r.code != ExitOK || !strings.Contains(r.errOut, "interface set [-dry-run] <interface>") {
 		t.Errorf("-h : code %d\n%s", r.code, r.errOut)
 	}
 	if b.conns.Load() != conns {
@@ -99,4 +110,55 @@ func TestSelectorText(t *testing.T) {
 			t.Errorf("%q : %q", s, got)
 		}
 	}
+}
+
+type fakePF struct{ down atomic.Bool }
+
+func (f *fakePF) SetClass(context.Context, uint32, string, pfd.Class, []pfd.ClassEntry) error {
+	if f.down.Load() {
+		return errors.New("cloison-pfd : injoignable\x1b[2J")
+	}
+	return nil
+}
+
+func TestAliasAndBlocks(t *testing.T) {
+	b := newBench(t, session.DefaultTTL)
+	b.login(t)
+	b.tty = false
+	if err := enclavestate.Write(b.enclaves, &enclavestate.File{Version: enclavestate.Version, UpdatedAt: time.Now(), Enclaves: []enclavestate.Enclave{
+		{ID: 2, Name: "edge", Status: "up", Interfaces: []enclavestate.Interface{
+			{Name: "vtnet0", Up: true, Addresses: []netip.Prefix{netip.MustParsePrefix("8.8.4.4/24")}}}}}}); err != nil {
+		t.Fatal(err)
+	}
+	run := func(code int, out, errOut string, args ...string) {
+		t.Helper()
+		r := b.run("", args...)
+		if r.code != code || !strings.Contains(r.out, out) || !strings.Contains(r.errOut, errOut) || strings.Contains(r.out+r.errOut, "\x1b") {
+			t.Errorf("%v : code %d\n%s%s", args, r.code, r.out, r.errOut)
+		}
+	}
+	run(ExitFailure, "", "règles inconnues", "enclave", "rules", "edge")
+	if err := enclavestate.WriteNetwork(b.network.Published, &enclavestate.Network{Version: enclavestate.Version, Applied: netclass.Config{Version: 1},
+		Interfaces: []enclavestate.NetworkInterface{{Name: "vtnet0", Enclave: 2}},
+		Rules:      []enclavestate.Rule{{Enclave: 2, Section: "ether", Origin: "system", Reason: "refus par défaut", Text: "ether block all"}}}); err != nil {
+		t.Fatal(err)
+	}
+	run(ExitOK, "  1  [ether, system] refus par défaut\n     ether block all\n", "", "enclave", "rules", "edge")
+	run(ExitOK, "NET_BOGON", "", "alias", "list")
+	run(ExitOK, "lecture seule", "", "alias", "list", "-enclave", "edge")
+	run(ExitOK, "Accès       : calculé", "", "alias", "show", "NET_PUBLIC")
+	run(ExitOK, "198.18.7.0/24", "Essai : admis", "alias", "set", "-dry-run", "NET_BOGON", "198.18.7.0/24")
+	run(ExitOK, "Accès       : d'origine", "", "alias", "show", "NET_BOGON")
+	run(ExitOK, "Membres     : RFC_1122, 198.18.7.0/24", "Enregistré et appliqué.", "alias", "set", "NET_BOGON", "RFC_1122", "198.18.7.0/24")
+	run(ExitOK, "Accès       : modifié", "", "alias", "show", "NET_BOGON")
+	run(ExitOK, `"modified":false`, "Enregistré et appliqué.", "alias", "reset", "NET_BOGON", "-json")
+	run(ExitFailure, "", "lecture seule", "alias", "reset", "RFC_1918")
+	run(ExitFailure, "", "préfixe non canonique", "alias", "set", "NET_BOGON", "10.0.0.1/8")
+	run(ExitOK, "Refuse    : block_bogon_networks\nAppliqué  : en vigueur\n", "Avertissement : Interface à adresse publique", "interface", "show", "vtnet0")
+	run(ExitOK, "Refuse    : block_public_networks, block_private_networks\n", "Avertissement : Réseaux publics et privés", "interface", "set", "vtnet0",
+		"block_private_networks=true", "block_public_networks=true", "block_bogon_networks=false")
+	// Enregistrée mais pas appliquée : dit, et code de sortie 1.
+	b.pf.down.Store(true)
+	run(ExitFailure, "Refuse    : block_public_networks\n", "configuration enregistrée, mais pas encore appliquée : vtnet0, PRIVATE : cloison-pfd : injoignable?[2J",
+		"interface", "set", "vtnet0", "block_private_networks=false")
 }

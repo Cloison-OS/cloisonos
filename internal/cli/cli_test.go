@@ -25,6 +25,7 @@ import (
 	"github.com/Cloison-OS/cloisonos/internal/apiclient"
 	"github.com/Cloison-OS/cloisonos/internal/audit"
 	"github.com/Cloison-OS/cloisonos/internal/authd"
+	"github.com/Cloison-OS/cloisonos/internal/netapply"
 	"github.com/Cloison-OS/cloisonos/internal/pki"
 	"github.com/Cloison-OS/cloisonos/internal/ratelimit"
 	"github.com/Cloison-OS/cloisonos/internal/seal"
@@ -75,6 +76,8 @@ func (s *syncBuffer) String() string {
 // TLS et un certificat de la mini-PKI (chaîne servie jusqu'à la racine, comme
 // cloison-apid), avec un faux cloison-authd.
 type bench struct {
+	network   *netapply.Manager
+	pf        fakePF
 	addr, pin string       // pin : empreinte de la racine, forme de la console
 	ca        string       // fichier de la racine (-ca au lieu de -fingerprint si non vide)
 	server    string       // -server-name
@@ -141,7 +144,10 @@ func newBench(t *testing.T, ttl time.Duration) *bench {
 			SyncFunc: func() (bool, bool) { return true, true },
 			HostFunc: func() (string, error) { return "gw1.exemple.internal", nil }},
 		Audit: b.audit, EnclavesFile: b.enclaves,
+		Network: &netapply.Manager{Path: filepath.Join(dir, "network.json"), Published: filepath.Join(dir, "published.json"), PF: &b.pf, Audit: b.audit},
 	}
+	b.network = srv.Network
+	go srv.Network.Run(t.Context())
 	if err := os.WriteFile(filepath.Join(dir, "os-release"),
 		[]byte("NAME=CloisonOS\nVERSION_ID=0.0.1\nVARIANT=Flex\nFREEBSD_VERSION=15.2-RELEASE\n"), 0o644); err != nil {
 		t.Fatal(err)

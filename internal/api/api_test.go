@@ -753,11 +753,13 @@ func TestAutomatic(t *testing.T) {
 	for _, path := range []string{"/api/v0/enclaves/automatic", "/api/v0/enclaves/2/automatic", "/api/v0/enclaves/2/tunnels/41/automatic"} {
 		problemOf(t, hz.do("GET", path, "", ""), http.StatusUnauthorized, apiv0.CodeUnauthenticated)
 	}
-	// Aucune source : liste vide, jamais null ; aucune Enclave n'est connue.
+	// Aucune source : liste vide, jamais null.
 	if w := hz.do("GET", "/api/v0/enclaves/automatic", "", lr.Token); w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != `{"parents":[]}` {
 		t.Fatalf("sans source : %d %s", w.Code, w.Body)
 	}
-	problemOf(t, hz.do("GET", "/api/v0/enclaves/2/automatic", "", lr.Token), http.StatusNotFound, apiv0.CodeNotFound)
+	if w := hz.do("GET", "/api/v0/enclaves/2/automatic", "", lr.Token); w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != `{"parents":[]}` {
+		t.Fatalf("sans source : %d %s", w.Code, w.Body)
+	}
 
 	enc := tunnelapply.EnclaveRef{ID: 2, UUID: encU, Name: "edge"}
 	var got [][2]naming.Ref
@@ -809,11 +811,16 @@ func TestAutomatic(t *testing.T) {
 		t.Errorf("désignations transmises : %+v", got)
 	}
 	// Désignation bien formée, objet inconnu : 404.
-	for _, path := range []string{"/api/v0/enclaves/3/automatic", "/api/v0/enclaves/" + u1 + "/automatic", "/api/v0/enclaves/mgmt/automatic",
+	for _, path := range []string{"/api/v0/enclaves/3/automatic",
 		"/api/v0/enclaves/2/tunnels/99/automatic", "/api/v0/enclaves/2/tunnels/7a1d9e3f-2b4c-4d6e-8f0a-1b2c3d4e5f60/automatic",
-		"/api/v0/enclaves/3/tunnels/43/automatic", "/api/v0/enclaves/edge/tunnels/paris/automatic", "/api/v0/enclaves/0/automatic"} {
+		"/api/v0/enclaves/3/tunnels/43/automatic", "/api/v0/enclaves/edge/tunnels/paris/automatic"} {
 		problemOf(t, hz.do("GET", path, "", lr.Token), http.StatusNotFound, apiv0.CodeNotFound)
 	}
+	// Enclave par défaut sans objet ; UUID que l'état des Enclaves ne permet pas d'exclure.
+	if w := hz.do("GET", "/api/v0/enclaves/mgmt/automatic", "", lr.Token); w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != `{"parents":[]}` {
+		t.Errorf("mgmt : %d %s", w.Code, w.Body)
+	}
+	problemOf(t, hz.do("GET", "/api/v0/enclaves/"+u1+"/automatic", "", lr.Token), http.StatusServiceUnavailable, apiv0.CodeEnclavesUnavailable)
 	// Désignation illisible : 400 invalid_reference, avec le paramètre fautif.
 	for path, param := range map[string]string{
 		"/api/v0/enclaves/02/automatic":                              "enclave",
@@ -1137,7 +1144,7 @@ func TestProblemTypes(t *testing.T) {
 			t.Errorf("%s : %s", c, got)
 		}
 	}
-	if apiv0.ProblemBase != "https://cloison-os.fr/api/problemes/" || len(seen) != 18 {
+	if apiv0.ProblemBase != "https://cloison-os.fr/api/problemes/" || len(seen) != 22 {
 		t.Errorf("base %s, %d codes", apiv0.ProblemBase, len(seen))
 	}
 }

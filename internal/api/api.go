@@ -5,7 +5,8 @@
 // session (compte local + TOTP ou code de secours, A15), whoami et status en
 // lecture seule (status : état minimal sans session, détail avec, A38.2), lecture des
 // Enclaves et des interfaces (A46), et des objets automatiques par parent (ADR-0034,
-// section « Automatiques »). Aucune écriture de configuration.
+// section « Automatiques »). Seules écritures : les alias et les cases des interfaces
+// (ADR-0037, network.go).
 //
 // La session se transporte de deux façons, au choix du client à l'ouverture :
 // jeton Bearer (CLI, automates) ou cookie HttpOnly avec jeton anti-CSRF (interface
@@ -47,7 +48,9 @@ import (
 	"github.com/Cloison-OS/cloisonos/internal/apiv0"
 	"github.com/Cloison-OS/cloisonos/internal/audit"
 	"github.com/Cloison-OS/cloisonos/internal/authd"
+	"github.com/Cloison-OS/cloisonos/internal/enclaves"
 	"github.com/Cloison-OS/cloisonos/internal/naming"
+	"github.com/Cloison-OS/cloisonos/internal/netapply"
 	"github.com/Cloison-OS/cloisonos/internal/ratelimit"
 	"github.com/Cloison-OS/cloisonos/internal/session"
 	"github.com/Cloison-OS/cloisonos/internal/status"
@@ -102,6 +105,9 @@ type Server struct {
 	// EnclavesFile : fichier d'état des Enclaves (enclavestate.Path), source de
 	// /enclaves et /interfaces ; vide : traité comme un fichier absent.
 	EnclavesFile string
+	// Network : configuration réseau enregistrée (alias, cases) et son application ;
+	// nil : aucune, ses routes répondent 503 config_unavailable.
+	Network *netapply.Manager
 	// BootID : démarrage courant (kern.boot_id, comme enclavestate.File.BootID) ; un
 	// état relevé pendant un autre est tenu pour absent. Vide : non comparé.
 	BootID string
@@ -375,7 +381,13 @@ type problem struct {
 	maxBytes int64
 }
 
+// Error : un problème est aussi une erreur, que rend une fonction de modification.
+func (p *problem) Error() string { return p.code }
+
 func (p *problem) write(w http.ResponseWriter) {
+	if c, ok := w.(*changeWriter); ok {
+		c.refused = p.code
+	}
 	st := apiv0.StatusOf(p.code)
 	w.Header().Set("Content-Type", apiv0.ProblemType)
 	w.WriteHeader(st)
@@ -658,6 +670,20 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request, a *authed) {
 
 type automaticResponse struct {
 	Parents []tunnelapply.Parent `json:"parents"`
+	// Rules : règles des Enclaves ; nil si elles ne sont pas connues, ou pour un tunnel.
+	Rules []automaticRule `json:"rules,omitzero"`
+}
+
+// automaticRule est une règle pf posée par la plateforme (enclavestate.Rule).
+type automaticRule struct {
+	Enclave   enclaves.EnclaveRef `json:"enclave"`
+	Order     int                 `json:"order"`
+	Section   string              `json:"section"`
+	Origin    string              `json:"origin"`
+	Reason    string              `json:"reason"`
+	Interface string              `json:"interface,omitempty"`
+	Text      string              `json:"text"`
+	ReadOnly  bool                `json:"read_only"`
 }
 
 // automatic : objets automatiques (alias et règles en lecture seule), regroupés par
@@ -665,9 +691,11 @@ type automaticResponse struct {
 // ceux d'une Enclave ; /api/v0/enclaves/{enclave}/tunnels/{tunnel}/automatic : ceux
 // d'un tunnel. Enclave et tunnel se désignent par leur nom, leur UUID ou leur
 // identifiant numérique (16 bits : ils portent une ancre pf). Lecture seule : ces
-// objets ne se modifient que par leur parent.
+// objets ne se modifient que par leur parent. S'y ajoutent, hors d'un tunnel, les règles
+// que cloison-enclave publie pour chaque Enclave.
 func (s *Server) automatic(w http.ResponseWriter, r *http.Request, a authed) {
-	if _, ok := query(w, r); !ok {
+	_, ok := query(w, r)
+	if !ok {
 		return
 	}
 	var refs [2]naming.Ref
@@ -676,7 +704,6 @@ func (s *Server) automatic(w http.ResponseWriter, r *http.Request, a authed) {
 		if v == "" {
 			continue
 		}
-		var ok bool
 		if refs[i], ok = ref(w, name, v, naming.MaxAnchorID); !ok {
 			return
 		}
@@ -686,9 +713,34 @@ func (s *Server) automatic(w http.ResponseWriter, r *http.Request, a authed) {
 	if s.Automatic != nil {
 		resp.Parents, found = s.Automatic.Automatic(refs[0], refs[1])
 	}
+	if refs[1].IsZero() {
+		id := -1 // toutes les Enclaves
+		if !refs[0].IsZero() {
+			st, _, ok := s.enclaveState(w)
+			if !ok {
+				return
+			}
+			e, partial := findEnclave(st, refs[0])
+			if e == nil && !found {
+				notFound(w, refs[0], partial, "Enclave inconnue.")
+				return
+			}
+			if e != nil {
+				id, found = int(e.ID), true
+			}
+		}
+		if found && (id >= 0 || refs[0].IsZero()) {
+			if resp.Rules, ok = s.rules(w, id); !ok {
+				return
+			}
+		}
+	}
 	if !found {
 		writeProblem(w, apiv0.CodeNotFound, "Enclave ou tunnel inconnu.")
 		return
+	}
+	if resp.Parents == nil {
+		resp.Parents = []tunnelapply.Parent{}
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

@@ -197,11 +197,15 @@ func TestEnclavesReadOnly(t *testing.T) {
 		if w := hz.do("HEAD", path, "", tok); w.Code != 200 {
 			t.Errorf("HEAD %s : %d", path, w.Code)
 		}
-		for _, m := range []string{"POST", "PUT", "PATCH", "DELETE"} {
+		allow, methods := "GET, HEAD", []string{"POST", "PUT", "PATCH", "DELETE"}
+		if path == "/api/v0/interfaces/vtnet1" { // cases (network.go)
+			allow, methods = "GET, HEAD, PATCH", []string{"POST", "PUT", "DELETE"}
+		}
+		for _, m := range methods {
 			for _, s := range []string{"", tok} {
 				w := hz.do(m, path, "", s)
 				problemOf(t, w, 405, apiv0.CodeMethodNotAllowed)
-				if w.Header().Get("Allow") != "GET, HEAD" {
+				if w.Header().Get("Allow") != allow {
 					t.Errorf("%s %s : Allow %q", m, path, w.Header().Get("Allow"))
 				}
 			}

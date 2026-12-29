@@ -35,6 +35,8 @@ import (
 	"github.com/Cloison-OS/cloisonos/internal/flavor"
 	"github.com/Cloison-OS/cloisonos/internal/initstate"
 	"github.com/Cloison-OS/cloisonos/internal/listener"
+	"github.com/Cloison-OS/cloisonos/internal/netapply"
+	"github.com/Cloison-OS/cloisonos/internal/pfd"
 	"github.com/Cloison-OS/cloisonos/internal/ratelimit"
 	"github.com/Cloison-OS/cloisonos/internal/secretd"
 	"github.com/Cloison-OS/cloisonos/internal/session"
@@ -68,6 +70,9 @@ func main() {
 		stCode     = flag.String("status-unhealthy-code", "503", "status.unhealthy_code : statut HTTP de status quand l'état est unhealthy, 503 ou 200")
 		stPublic   = flag.String("status-public", "true", "status.public : état minimal rendu sans session, true ou false (204 sans corps)")
 		enclFile   = flag.String("enclaves", enclavestate.Path, "fichier d'état des Enclaves, écrit par l'outil qui les crée ; absent : image sans Enclaves")
+		netFile    = flag.String("network", "", "configuration réseau enregistrée, relue par cloison-enclave (défaut : <data>/network.json)")
+		netState   = flag.String("network-state", enclavestate.NetworkPath, "règles et cases que publie cloison-enclave")
+		pfdSock    = flag.String("pfd", "/var/run/cloison/pfd.sock", "socket de cloison-pfd, qui applique la configuration réseau à chaud")
 		initMarker = flag.String("initialized", initstate.DefaultMarker, "marqueur de l'appliance initialisée (compte initial créé sur la console) ; API fermée sans lui")
 		showVer    = flag.Bool("version", false, "affiche la version")
 	)
@@ -115,6 +120,9 @@ func main() {
 	}
 	if *rootOut == "" {
 		*rootOut = filepath.Join(dir, "root.crt")
+	}
+	if *netFile == "" {
+		*netFile = filepath.Join(dir, "network.json")
 	}
 	// Une seule source de flavor, le fichier posé par l'image ; Locked au moindre doute.
 	fl, flReason := flavor.Read(*flavorFile)
@@ -192,6 +200,8 @@ func main() {
 			aud.Event("status.changed", kv...)
 		}}
 
+	network := &netapply.Manager{Path: *netFile, Published: *netState, BootID: boot, PF: &pfd.Client{Socket: *pfdSock}, Audit: aud}
+
 	srv := &api.Server{
 		Auth:         &authd.Client{Socket: *authdSock, Timeout: 10 * time.Second},
 		Sessions:     store,
@@ -199,6 +209,7 @@ func main() {
 		PerUser:      ratelimit.New(10, 5*time.Minute),
 		Status:       state,
 		EnclavesFile: *enclFile,
+		Network:      network,
 		BootID:       boot,
 		Audit:        aud,
 		Floor:        *floor,
@@ -226,6 +237,7 @@ func main() {
 	// puis en arrière-plan : aucune requête n'en déclenche.
 	state.Refresh(ctx)
 	go state.Run(ctx)
+	go network.Run(ctx)
 	// Ouverture journalisée dès la pose du marqueur, sans attendre une requête.
 	go func() {
 		t := time.NewTicker(5 * time.Second)

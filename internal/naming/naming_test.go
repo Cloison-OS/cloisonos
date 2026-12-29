@@ -30,7 +30,7 @@ func TestCheckName(t *testing.T) {
 			t.Errorf("mot réservé %q : %v", r, err)
 		}
 	}
-	want := []string{"automatic", "bindings", "certificates", "clients", "enclaves", "interfaces", "perimeters",
+	want := []string{"aliases", "automatic", "bindings", "certificates", "clients", "enclaves", "interfaces", "perimeters",
 		"service-accounts", "status", "tunnels"}
 	if got := Reserved(); strings.Join(got, " ") != strings.Join(want, " ") {
 		t.Errorf("mots réservés : %v", got)

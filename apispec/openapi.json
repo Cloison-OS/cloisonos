@@ -4,7 +4,7 @@
     "title": "API CloisonOS",
     "version": "v0",
     "summary": "Administration de l'appliance CloisonOS (routeur et pare-feu FreeBSD durci).",
-    "description": "API de l'appliance CloisonOS, version v0 (instable jusqu'au MVP, ADR-0038). Cette spécification est produite depuis le code Go (types, déclarations de routes et de contraintes) et fait foi pour les schémas ; le référentiel des routes (dépôt docs, docs/architecture/api-routes.md) fait foi pour les statuts et les arbitrages.\n\nFrontière : toutes les routes sont sous /api/v0/. Tout chemin sous /api/ relève de l'API (erreurs RFC 9457, CSP fermée, Cache-Control: no-store) ; l'interface web (GET / et ses fichiers statiques) est servie à la racine, hors de cette spécification. Une route GET admet aussi HEAD. Une autre méthode sur un chemin connu reçoit 405 method_not_allowed avec Allow ; un chemin inconnu, 404 not_found.\n\nDésignation (A32.1 à A32.4) : un objet se désigne dans son parent par son nom, son UUID v7 (forme longue ou courte, casse indifférente en entrée ; rendu toujours en forme longue minuscule) ou son identifiant numérique.\n\nPagination (A32.19) : une collection rend items, et next_cursor s'il reste des éléments ; limit (100 par défaut, 1 000 au plus) et cursor. Tout autre paramètre de requête, ou l'un d'eux répété ou de valeur invalide : 400 invalid_parameter. Filtres et tri : pas encore admis.\n\nCorps (A32.20, ADR-0041) : application/json seulement, charset=utf-8 toléré (415 sinon). I-JSON strict (RFC 7493), 400 invalid_body sinon : UTF-8 valide sans BOM, aucun octet nul, clé en double refusée, racine objet, rien après elle, entiers décimaux de ±(2^53-1) sans exposant ni -0, aucun champ inconnu, clés au motif ^[a-z][a-z0-9_]{0,62}$ (jamais __proto__, constructor ni prototype), 16 niveaux, 64 clés par objet et 1 000 éléments par tableau au plus (opération groupée : tableau de premier niveau borné par la taille du corps). Valeur hors du schéma : 400 invalid_field ; null n'est admis nulle part. La longueur d'une chaîne reçue se compte en octets UTF-8 (x-cloison-max-bytes), maxLength en caractères : les deux sont tenus. Tailles : 4 Kio pour la session, 64 Kio pour un objet, 2 Mio pour une opération groupée ; aucun corps de plus de 64 Kio sans en-tête d'opération groupée (CloisonOS-API-Force-Create: true ou CloisonOS-API-Force-Delete: true, valeur insensible à la casse), plafond absolu compilé de 2 Mio ; contrôle avant le routage et l'authentification, 413 payload_too_large avec max_bytes. Un en-tête de groupe sur une route qui n'admet pas d'opération groupée n'ouvre rien. Aucune route v0 n'admet encore d'opération groupée (en-têtes déclarés dans components/parameters). Dates RFC 3339 UTC, durées ISO 8601, binaire en base64url.\n\nEn-têtes (A43) : standard quand une norme existe ; sinon CloisonOS-<DOMAINE>-<Nom>, jamais X- (RFC 6648). Noms insensibles à la casse (RFC 9110), forme canonique donnée ici. Seuls CloisonOS-API-Force-Create, CloisonOS-API-Force-Delete et CloisonOS-API-CSRF-Token viennent d'un client ; tout autre en-tête CloisonOS-* (CloisonOS-HTTP-* et CloisonOS-ALLOY-*, réservés à nos services, compris ; CloisonOS-API-Version tant que les révisions ne sont pas servies), ou l'un d'eux répété, reçoit 400 invalid_header (son nom dans errors[].parameter), sur tout chemin, après le contrôle des tailles et avant le routage et l'authentification. Les anciens noms X-Force-Create, X-Force-Delete et X-CSRF-Token n'ont aucun effet. CORS jamais ouvert : aucun en-tête Access-Control-*, jamais Vary: Origin. Compression : jamais sur une réponse authentifiée qui porte un secret (BREACH) ; aucune réponse n'est compressée aujourd'hui.\n\nErreurs (RFC 9457) : application/problem+json, code stable (seul lu par les clients), type propre à chaque code (lien vers sa page de la base de connaissances ; about:blank pour not_found et method_not_allowed). Appliance non initialisée : toute route reçoit 503 not_initialized (Retry-After: 30), sauf un corps annoncé au-delà de sa limite (413 d'abord) ou un en-tête CloisonOS-* non admis (400 invalid_header d'abord). GET /status a un autre 503, en application/json : l'état unhealthy, avec son corps.\n\nAuthentification : jeton Bearer (POST /session, transport bearer), ou cookie de session __Host-cloison-session avec CloisonOS-API-CSRF-Token sur toute méthode non sûre (transport cookie, interface web, A33) ; Authorization l'emporte sur le cookie. Certificat client mTLS des automates : DÉCIDÉ, pas encore accepté.",
+    "description": "API de l'appliance CloisonOS, version v0 (instable jusqu'au MVP, ADR-0038). Cette spécification est produite depuis le code Go (types, déclarations de routes et de contraintes) et fait foi pour les schémas ; le référentiel des routes (dépôt docs, docs/architecture/api-routes.md) fait foi pour les statuts et les arbitrages.\n\nFrontière : toutes les routes sont sous /api/v0/. Tout chemin sous /api/ relève de l'API (erreurs RFC 9457, CSP fermée, Cache-Control: no-store) ; l'interface web (GET / et ses fichiers statiques) est servie à la racine, hors de cette spécification. Une route GET admet aussi HEAD. Une autre méthode sur un chemin connu reçoit 405 method_not_allowed avec Allow ; un chemin inconnu, 404 not_found.\n\nDésignation (A32.1 à A32.4) : un objet se désigne dans son parent par son nom, son UUID v7 (forme longue ou courte, casse indifférente en entrée ; rendu toujours en forme longue minuscule) ou son identifiant numérique.\n\nPagination (A32.19) : une collection rend items, et next_cursor s'il reste des éléments ; limit (100 par défaut, 1 000 au plus) et cursor. Tout autre paramètre de requête, ou l'un d'eux répété ou de valeur invalide : 400 invalid_parameter. Filtres et tri : pas encore admis.\n\nÉcriture : PATCH, champ absent inchangé. If-Match obligatoire, avec l'ETag de la lecture : 428 precondition_required sans lui, 412 precondition_failed si l'objet a changé. ?dry_run=true contrôle tout sans rien écrire. spec porte ce qui se modifie, status ce qui est constaté.\n\nCorps (A32.20, ADR-0041) : application/json seulement, charset=utf-8 toléré (415 sinon). I-JSON strict (RFC 7493), 400 invalid_body sinon : UTF-8 valide sans BOM, aucun octet nul, clé en double refusée, racine objet, rien après elle, entiers décimaux de ±(2^53-1) sans exposant ni -0, aucun champ inconnu, clés au motif ^[a-z][a-z0-9_]{0,62}$ (jamais __proto__, constructor ni prototype), 16 niveaux, 64 clés par objet et 1 000 éléments par tableau au plus (opération groupée : tableau de premier niveau borné par la taille du corps). Valeur hors du schéma : 400 invalid_field ; null n'est admis nulle part. La longueur d'une chaîne reçue se compte en octets UTF-8 (x-cloison-max-bytes), maxLength en caractères : les deux sont tenus. Tailles : 4 Kio pour la session, 64 Kio pour un objet, 2 Mio pour une opération groupée ; aucun corps de plus de 64 Kio sans en-tête d'opération groupée (CloisonOS-API-Force-Create: true ou CloisonOS-API-Force-Delete: true, valeur insensible à la casse), plafond absolu compilé de 2 Mio ; contrôle avant le routage et l'authentification, 413 payload_too_large avec max_bytes. Un en-tête de groupe sur une route qui n'admet pas d'opération groupée n'ouvre rien. Aucune route v0 n'admet encore d'opération groupée (en-têtes déclarés dans components/parameters). Dates RFC 3339 UTC, durées ISO 8601, binaire en base64url.\n\nEn-têtes (A43) : standard quand une norme existe ; sinon CloisonOS-<DOMAINE>-<Nom>, jamais X- (RFC 6648). Noms insensibles à la casse (RFC 9110), forme canonique donnée ici. Seuls CloisonOS-API-Force-Create, CloisonOS-API-Force-Delete et CloisonOS-API-CSRF-Token viennent d'un client ; tout autre en-tête CloisonOS-* (CloisonOS-HTTP-* et CloisonOS-ALLOY-*, réservés à nos services, compris ; CloisonOS-API-Version tant que les révisions ne sont pas servies), ou l'un d'eux répété, reçoit 400 invalid_header (son nom dans errors[].parameter), sur tout chemin, après le contrôle des tailles et avant le routage et l'authentification. Les anciens noms X-Force-Create, X-Force-Delete et X-CSRF-Token n'ont aucun effet. CORS jamais ouvert : aucun en-tête Access-Control-*, jamais Vary: Origin. Compression : jamais sur une réponse authentifiée qui porte un secret (BREACH) ; aucune réponse n'est compressée aujourd'hui.\n\nErreurs (RFC 9457) : application/problem+json, code stable (seul lu par les clients), type propre à chaque code (lien vers sa page de la base de connaissances ; about:blank pour not_found et method_not_allowed). Appliance non initialisée : toute route reçoit 503 not_initialized (Retry-After: 30), sauf un corps annoncé au-delà de sa limite (413 d'abord) ou un en-tête CloisonOS-* non admis (400 invalid_header d'abord). GET /status a un autre 503, en application/json : l'état unhealthy, avec son corps.\n\nAuthentification : jeton Bearer (POST /session, transport bearer), ou cookie de session __Host-cloison-session avec CloisonOS-API-CSRF-Token sur toute méthode non sûre (transport cookie, interface web, A33) ; Authorization l'emporte sur le cookie. Certificat client mTLS des automates : DÉCIDÉ, pas encore accepté.",
     "license": {
       "name": "BSD-2-Clause",
       "identifier": "BSD-2-Clause"
@@ -28,7 +28,11 @@
     },
     {
       "name": "enclaves",
-      "description": "Enclaves et interfaces, en lecture seule (ADR-0025, A46)."
+      "description": "Enclaves et interfaces : lecture (ADR-0025, A46)."
+    },
+    {
+      "name": "network",
+      "description": "Alias de la plateforme et cases des interfaces (ADR-0037)."
     },
     {
       "name": "automatic",
@@ -165,7 +169,7 @@
       "get": {
         "operationId": "listAutomatic",
         "summary": "Objets automatiques de toutes les Enclaves",
-        "description": "Alias et règles en lecture seule, regroupés par parent (ADR-0034). Aucun paramètre de requête admis.",
+        "description": "Alias et règles en lecture seule, regroupés par parent (ADR-0034), et règles de chaque Enclave (rules). Aucun paramètre de requête admis.",
         "tags": [
           "automatic"
         ],
@@ -241,7 +245,7 @@
             }
           },
           "503": {
-            "description": "not_initialized : Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After).",
+            "description": "enclaves_unavailable : État des Enclaves absent (image sans Enclaves, ou création pas encore passée depuis le démarrage), illisible, invalide ou sans l'UUID demandé : l'API ne peut pas répondre. not_initialized : Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After).",
             "headers": {
               "Retry-After": {
                 "$ref": "#/components/headers/Retry-After",
@@ -251,7 +255,14 @@
             "content": {
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem.not_initialized"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.enclaves_unavailable"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.not_initialized"
+                    }
+                  ]
                 }
               }
             }
@@ -401,11 +412,514 @@
         ]
       }
     },
+    "/enclaves/{enclave}/aliases": {
+      "get": {
+        "operationId": "listAliases",
+        "summary": "Alias d'une Enclave",
+        "description": "Alias lisibles depuis l'Enclave, triés par nom. Ceux de la plateforme (RFC_…, NET_…, SYS_…) sont à system et partagés : les autres Enclaves les lisent sans pouvoir les modifier.",
+        "tags": [
+          "network"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/enclave"
+          },
+          {
+            "$ref": "#/components/parameters/limit"
+          },
+          {
+            "$ref": "#/components/parameters/cursor"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Alias.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AliasList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_parameter : Paramètre de requête non admis par la route, répété, ou de valeur invalide (errors[].parameter). invalid_header : En-tête CloisonOS-* qu'un client n'a pas à envoyer, ou répété (errors[].parameter : son nom, jamais sa valeur). invalid_reference : Désignation illisible : ni nom valide, ni UUID, ni identifiant dans ses bornes (errors[].parameter). reserved_name : Mot réservé employé comme nom ou désignation (errors[].parameter).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_parameter"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_header"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_reference"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.reserved_name"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated : Aucune session présentée (WWW-Authenticate). invalid_token : Session inconnue, expirée ou fermée (WWW-Authenticate avec error=\"invalid_token\" ; par cookie : cookie effacé).",
+            "headers": {
+              "Set-Cookie": {
+                "$ref": "#/components/headers/Set-Cookie",
+                "description": "Avec invalid_token."
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate",
+                "description": "Avec invalid_token, unauthenticated."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.unauthenticated"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_token"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found : Route ou objet inconnu (générique).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.not_found"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "payload_too_large : Corps au-delà de sa limite (max_bytes : la limite dépassée).",
+            "headers": {
+              "Connection": {
+                "$ref": "#/components/headers/Connection",
+                "description": "Avec payload_too_large."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.payload_too_large"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "enclaves_unavailable : État des Enclaves absent (image sans Enclaves, ou création pas encore passée depuis le démarrage), illisible, invalide ou sans l'UUID demandé : l'API ne peut pas répondre. config_unavailable : Configuration réseau indisponible, ou non enregistrée : rien n'a été modifié. not_initialized : Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After).",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After",
+                "description": "Avec not_initialized."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.enclaves_unavailable"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.config_unavailable"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.not_initialized"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "cookie": []
+          }
+        ]
+      }
+    },
+    "/enclaves/{enclave}/aliases/{alias}": {
+      "get": {
+        "operationId": "getAlias",
+        "summary": "Un alias",
+        "description": "Alias désigné par son nom. Ceux de la plateforme n'ont ni UUID ni identifiant : ces formes, bien écrites, reçoivent 404.",
+        "tags": [
+          "network"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/enclave"
+          },
+          {
+            "$ref": "#/components/parameters/alias"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Alias.",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Alias"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_parameter : Paramètre de requête non admis par la route, répété, ou de valeur invalide (errors[].parameter). invalid_header : En-tête CloisonOS-* qu'un client n'a pas à envoyer, ou répété (errors[].parameter : son nom, jamais sa valeur). invalid_reference : Désignation illisible : ni nom valide, ni UUID, ni identifiant dans ses bornes (errors[].parameter). reserved_name : Mot réservé employé comme nom ou désignation (errors[].parameter).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_parameter"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_header"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_reference"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.reserved_name"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated : Aucune session présentée (WWW-Authenticate). invalid_token : Session inconnue, expirée ou fermée (WWW-Authenticate avec error=\"invalid_token\" ; par cookie : cookie effacé).",
+            "headers": {
+              "Set-Cookie": {
+                "$ref": "#/components/headers/Set-Cookie",
+                "description": "Avec invalid_token."
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate",
+                "description": "Avec invalid_token, unauthenticated."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.unauthenticated"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_token"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found : Route ou objet inconnu (générique).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.not_found"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "payload_too_large : Corps au-delà de sa limite (max_bytes : la limite dépassée).",
+            "headers": {
+              "Connection": {
+                "$ref": "#/components/headers/Connection",
+                "description": "Avec payload_too_large."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.payload_too_large"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "enclaves_unavailable : État des Enclaves absent (image sans Enclaves, ou création pas encore passée depuis le démarrage), illisible, invalide ou sans l'UUID demandé : l'API ne peut pas répondre. config_unavailable : Configuration réseau indisponible, ou non enregistrée : rien n'a été modifié. not_initialized : Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After).",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After",
+                "description": "Avec not_initialized."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.enclaves_unavailable"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.config_unavailable"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.not_initialized"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "cookie": []
+          }
+        ]
+      },
+      "patch": {
+        "operationId": "updateAlias",
+        "summary": "Modifier un alias",
+        "description": "Remplace tous les membres (spec), ou revient aux valeurs d'origine (reset) : l'un des deux. Seuls les groupes NET_… et SYS_…, hors NET_PUBLIC, se modifient, depuis system. status.application dit où en est l'application : un échec n'annule pas la modification, il est rejoué. ?dry_run=true contrôle tout sans rien écrire.",
+        "tags": [
+          "network"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/enclave"
+          },
+          {
+            "$ref": "#/components/parameters/alias"
+          },
+          {
+            "$ref": "#/components/parameters/dry_run"
+          },
+          {
+            "$ref": "#/components/parameters/If-Match"
+          }
+        ],
+        "requestBody": {
+          "description": "Objet JSON, 65536 octets au plus (413 au-delà).",
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AliasPatch"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Alias modifié.",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Alias"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_body : Corps refusé par l'analyse stricte (ADR-0041) : JSON mal formé ou vide, UTF-8 invalide, octet nul, clé en double, champ inconnu ou interdit, nombre hors des entiers sûrs, racine qui n'est pas un objet, donnée après elle, profondeur ou nombre d'éléments dépassés (errors[].pointer : le champ, s'il est connu). invalid_field : Valeur d'un champ refusée par le schéma de la route : type, null, longueur, motif, énumération, borne, ou champ obligatoire absent (errors[].pointer, jamais la valeur). invalid_parameter : Paramètre de requête non admis par la route, répété, ou de valeur invalide (errors[].parameter). invalid_header : En-tête CloisonOS-* qu'un client n'a pas à envoyer, ou répété (errors[].parameter : son nom, jamais sa valeur). invalid_reference : Désignation illisible : ni nom valide, ni UUID, ni identifiant dans ses bornes (errors[].parameter). reserved_name : Mot réservé employé comme nom ou désignation (errors[].parameter).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_body"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_field"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_parameter"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_header"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_reference"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.reserved_name"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated : Aucune session présentée (WWW-Authenticate). invalid_token : Session inconnue, expirée ou fermée (WWW-Authenticate avec error=\"invalid_token\" ; par cookie : cookie effacé).",
+            "headers": {
+              "Set-Cookie": {
+                "$ref": "#/components/headers/Set-Cookie",
+                "description": "Avec invalid_token."
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate",
+                "description": "Avec invalid_token, unauthenticated."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.unauthenticated"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_token"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "csrf_failed : Écriture par cookie sans jeton anti-CSRF valable (CloisonOS-API-CSRF-Token). read_only : Objet en lecture seule : alias RFC_… ou calculé, alias de system désigné par une autre Enclave, cases d'un lien entre Enclaves.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.csrf_failed"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.read_only"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found : Route ou objet inconnu (générique).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.not_found"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "precondition_failed : Objet modifié depuis sa lecture : If-Match ne porte pas son ETag. Relire, puis recommencer.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.precondition_failed"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "payload_too_large : Corps au-delà de sa limite (max_bytes : la limite dépassée).",
+            "headers": {
+              "Connection": {
+                "$ref": "#/components/headers/Connection",
+                "description": "Avec payload_too_large."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.payload_too_large"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "unsupported_media_type : Corps d'un autre type que application/json (seul paramètre toléré : charset=utf-8).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.unsupported_media_type"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "precondition_required : Modification sans If-Match : l'ETag de l'objet lu est exigé (ou *).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.precondition_required"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "enclaves_unavailable : État des Enclaves absent (image sans Enclaves, ou création pas encore passée depuis le démarrage), illisible, invalide ou sans l'UUID demandé : l'API ne peut pas répondre. config_unavailable : Configuration réseau indisponible, ou non enregistrée : rien n'a été modifié. not_initialized : Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After).",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After",
+                "description": "Avec not_initialized."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.enclaves_unavailable"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.config_unavailable"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.not_initialized"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "cookie": [],
+            "csrf": []
+          }
+        ],
+        "x-cloison-max-body": 65536
+      }
+    },
     "/enclaves/{enclave}/automatic": {
       "get": {
         "operationId": "listEnclaveAutomatic",
         "summary": "Objets automatiques d'une Enclave",
-        "description": "Enclave désignée par son nom, son UUID (forme longue ou courte) ou son identifiant numérique (A32.1).",
+        "description": "Enclave désignée par son nom, son UUID (forme longue ou courte) ou son identifiant numérique (A32.1). rules : ses règles, dans l'ordre d'évaluation.",
         "tags": [
           "automatic"
         ],
@@ -502,7 +1016,7 @@
             }
           },
           "503": {
-            "description": "not_initialized : Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After).",
+            "description": "enclaves_unavailable : État des Enclaves absent (image sans Enclaves, ou création pas encore passée depuis le démarrage), illisible, invalide ou sans l'UUID demandé : l'API ne peut pas répondre. not_initialized : Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After).",
             "headers": {
               "Retry-After": {
                 "$ref": "#/components/headers/Retry-After",
@@ -512,7 +1026,14 @@
             "content": {
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem.not_initialized"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.enclaves_unavailable"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.not_initialized"
+                    }
+                  ]
                 }
               }
             }
@@ -662,7 +1183,7 @@
       "get": {
         "operationId": "listInterfaces",
         "summary": "Interfaces",
-        "description": "Interfaces de toutes les Enclaves, liens entre Enclaves compris, triées par nom. Lecture seule. Sans constat depuis le démarrage, les interfaces ne sont pas connues : 503 enclaves_unavailable, jamais une liste vide.",
+        "description": "Interfaces de toutes les Enclaves, liens entre Enclaves compris, triées par nom. Lecture seule. Sans constat depuis le démarrage, les interfaces ne sont pas connues : 503 enclaves_unavailable, jamais une liste vide. spec manque si les cases ne sont pas connues.",
         "tags": [
           "enclaves"
         ],
@@ -794,7 +1315,12 @@
         ],
         "responses": {
           "200": {
-            "description": "Interface.",
+            "description": "Interface ; ETag si spec y est.",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -911,6 +1437,218 @@
             "cookie": []
           }
         ]
+      },
+      "patch": {
+        "operationId": "updateInterface",
+        "summary": "Régler les cases d'une interface",
+        "description": "Classes de sources que l'interface refuse en entrée (ADR-0037). Une case absente du corps garde sa valeur. La configuration est enregistrée, puis appliquée ; cocher une case coupe les connexions qu'elle refuse. status.application dit où en est l'application : un échec n'annule pas la modification, il est rejoué. ?dry_run=true contrôle tout sans rien écrire. Avertissements sans blocage : status.warnings.",
+        "tags": [
+          "network"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/interface"
+          },
+          {
+            "$ref": "#/components/parameters/dry_run"
+          },
+          {
+            "$ref": "#/components/parameters/If-Match"
+          }
+        ],
+        "requestBody": {
+          "description": "Objet JSON, 65536 octets au plus (413 au-delà).",
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InterfacePatch"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Interface modifiée.",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Interface"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_body : Corps refusé par l'analyse stricte (ADR-0041) : JSON mal formé ou vide, UTF-8 invalide, octet nul, clé en double, champ inconnu ou interdit, nombre hors des entiers sûrs, racine qui n'est pas un objet, donnée après elle, profondeur ou nombre d'éléments dépassés (errors[].pointer : le champ, s'il est connu). invalid_field : Valeur d'un champ refusée par le schéma de la route : type, null, longueur, motif, énumération, borne, ou champ obligatoire absent (errors[].pointer, jamais la valeur). invalid_parameter : Paramètre de requête non admis par la route, répété, ou de valeur invalide (errors[].parameter). invalid_header : En-tête CloisonOS-* qu'un client n'a pas à envoyer, ou répété (errors[].parameter : son nom, jamais sa valeur). invalid_reference : Désignation illisible : ni nom valide, ni UUID, ni identifiant dans ses bornes (errors[].parameter). reserved_name : Mot réservé employé comme nom ou désignation (errors[].parameter).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_body"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_field"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_parameter"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_header"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_reference"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.reserved_name"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated : Aucune session présentée (WWW-Authenticate). invalid_token : Session inconnue, expirée ou fermée (WWW-Authenticate avec error=\"invalid_token\" ; par cookie : cookie effacé).",
+            "headers": {
+              "Set-Cookie": {
+                "$ref": "#/components/headers/Set-Cookie",
+                "description": "Avec invalid_token."
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate",
+                "description": "Avec invalid_token, unauthenticated."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.unauthenticated"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_token"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "csrf_failed : Écriture par cookie sans jeton anti-CSRF valable (CloisonOS-API-CSRF-Token). read_only : Objet en lecture seule : alias RFC_… ou calculé, alias de system désigné par une autre Enclave, cases d'un lien entre Enclaves.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.csrf_failed"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.read_only"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found : Route ou objet inconnu (générique).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.not_found"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "precondition_failed : Objet modifié depuis sa lecture : If-Match ne porte pas son ETag. Relire, puis recommencer.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.precondition_failed"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "payload_too_large : Corps au-delà de sa limite (max_bytes : la limite dépassée).",
+            "headers": {
+              "Connection": {
+                "$ref": "#/components/headers/Connection",
+                "description": "Avec payload_too_large."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.payload_too_large"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "unsupported_media_type : Corps d'un autre type que application/json (seul paramètre toléré : charset=utf-8).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.unsupported_media_type"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "precondition_required : Modification sans If-Match : l'ETag de l'objet lu est exigé (ou *).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.precondition_required"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "enclaves_unavailable : État des Enclaves absent (image sans Enclaves, ou création pas encore passée depuis le démarrage), illisible, invalide ou sans l'UUID demandé : l'API ne peut pas répondre. config_unavailable : Configuration réseau indisponible, ou non enregistrée : rien n'a été modifié. not_initialized : Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After).",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After",
+                "description": "Avec not_initialized."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.enclaves_unavailable"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.config_unavailable"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.not_initialized"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "cookie": [],
+            "csrf": []
+          }
+        ],
+        "x-cloison-max-body": 65536
       }
     },
     "/openapi.json": {
@@ -1476,6 +2214,154 @@
   },
   "components": {
     "schemas": {
+      "Alias": {
+        "type": "object",
+        "description": "Groupe de réseaux (ADR-0037).",
+        "properties": {
+          "description": {
+            "type": "string",
+            "description": "Description."
+          },
+          "name": {
+            "type": "string",
+            "description": "Nom de l'alias.",
+            "pattern": "^[A-Z][A-Z0-9_]{0,30}$"
+          },
+          "read_only": {
+            "type": "boolean",
+            "description": "Non modifiable, du moins depuis l'Enclave désignée."
+          },
+          "shared": {
+            "type": "boolean",
+            "description": "Alias de system, lisible depuis toutes les Enclaves."
+          },
+          "spec": {
+            "$ref": "#/components/schemas/AliasSpec",
+            "description": "Ce qui se modifie."
+          },
+          "status": {
+            "$ref": "#/components/schemas/AliasStatus",
+            "description": "Constat."
+          }
+        },
+        "required": [
+          "description",
+          "name",
+          "read_only",
+          "shared",
+          "spec",
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "AliasList": {
+        "type": "object",
+        "description": "Alias, triés par nom.",
+        "properties": {
+          "items": {
+            "type": "array",
+            "description": "Alias de la page.",
+            "items": {
+              "$ref": "#/components/schemas/Alias"
+            },
+            "maxItems": 1000
+          },
+          "next_cursor": {
+            "type": "string",
+            "description": "Curseur de la page suivante, opaque, à rendre dans cursor ; absent à la dernière page.",
+            "pattern": "^[A-Za-z0-9_-]*$",
+            "minLength": 1,
+            "maxLength": 64
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "additionalProperties": false
+      },
+      "AliasPatch": {
+        "type": "object",
+        "description": "Modification d'un alias : spec, ou reset à true.",
+        "properties": {
+          "reset": {
+            "type": "boolean",
+            "description": "true : retour aux valeurs d'origine."
+          },
+          "spec": {
+            "$ref": "#/components/schemas/AliasPatchSpec",
+            "description": "Nouveau contenu."
+          }
+        },
+        "additionalProperties": false
+      },
+      "AliasPatchSpec": {
+        "type": "object",
+        "description": "Nouveau contenu d'un alias.",
+        "properties": {
+          "members": {
+            "type": "array",
+            "description": "Tous les membres : noms d'alias du même étage ou d'un étage inférieur, ou préfixes canoniques.",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 50,
+              "x-cloison-max-bytes": 50
+            },
+            "maxItems": 1000
+          }
+        },
+        "required": [
+          "members"
+        ],
+        "additionalProperties": false
+      },
+      "AliasRef": {
+        "type": "string",
+        "description": "Nom d'un alias de la plateforme : majuscules, chiffres et « _ ».",
+        "pattern": "^[A-Z][A-Z0-9_]{0,30}$",
+        "maxLength": 31
+      },
+      "AliasSpec": {
+        "type": "object",
+        "description": "Contenu d'un alias.",
+        "properties": {
+          "members": {
+            "type": "array",
+            "description": "Noms d'alias ou préfixes ; vide pour un alias calculé.",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 1000
+          }
+        },
+        "required": [
+          "members"
+        ],
+        "additionalProperties": false
+      },
+      "AliasStatus": {
+        "type": "object",
+        "description": "Constat sur un alias.",
+        "properties": {
+          "application": {
+            "$ref": "#/components/schemas/NetworkApplication",
+            "description": "Application de la configuration dans edge, toutes interfaces confondues ; absent d'un alias non modifiable, d'un essai (dry_run), et si les interfaces ne sont pas connues."
+          },
+          "computed": {
+            "type": "boolean",
+            "description": "Contenu déduit des autres alias (NET_PUBLIC)."
+          },
+          "modified": {
+            "type": "boolean",
+            "description": "Des membres ont été enregistrés ; reset les efface."
+          }
+        },
+        "required": [
+          "computed",
+          "modified"
+        ],
+        "additionalProperties": false
+      },
       "AnchorRef": {
         "type": "string",
         "description": "Désignation d'un objet à ancre pf (Enclave, tunnel, Perimeter) : nom, UUID ou identifiant numérique (A32.1 à A32.4). Les trois formes ne se recouvrent jamais.",
@@ -1488,6 +2374,7 @@
             "pattern": "^[a-z][a-z0-9_-]{0,30}$",
             "not": {
               "enum": [
+                "aliases",
                 "automatic",
                 "bindings",
                 "certificates",
@@ -1525,6 +2412,14 @@
             "description": "Parents, triés par identifiant numérique.",
             "items": {
               "$ref": "#/components/schemas/AutomaticParent"
+            },
+            "maxItems": 65536
+          },
+          "rules": {
+            "type": "array",
+            "description": "Règles que la plateforme pose dans chaque Enclave en place, dans l'ordre d'évaluation ; absent pour un tunnel, et si l'outil de création n'a rien publié depuis le démarrage.",
+            "items": {
+              "$ref": "#/components/schemas/AutomaticRule"
             },
             "maxItems": 65536
           }
@@ -1706,6 +2601,88 @@
         ],
         "additionalProperties": false
       },
+      "AutomaticRule": {
+        "type": "object",
+        "description": "Règle pf automatique, en lecture seule.",
+        "properties": {
+          "enclave": {
+            "$ref": "#/components/schemas/InterfaceEnclave",
+            "description": "Enclave de la règle."
+          },
+          "interface": {
+            "type": "string",
+            "description": "Interface qu'elle vise ; absente si elle vaut pour toutes."
+          },
+          "order": {
+            "type": "integer",
+            "description": "Rang dans le jeu de l'Enclave.",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "origin": {
+            "type": "string",
+            "description": "Ce qui a produit la règle : liste ouverte."
+          },
+          "read_only": {
+            "type": "boolean",
+            "description": "Toujours vrai."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Raison de la règle, pour un humain."
+          },
+          "section": {
+            "type": "string",
+            "description": "ether : filtrage Ethernet ; nat ; filter : filtrage IP. Évaluées dans cet ordre.",
+            "enum": [
+              "ether",
+              "nat",
+              "filter"
+            ]
+          },
+          "text": {
+            "type": "string",
+            "description": "Texte pf."
+          }
+        },
+        "required": [
+          "enclave",
+          "order",
+          "origin",
+          "read_only",
+          "reason",
+          "section",
+          "text"
+        ],
+        "additionalProperties": false
+      },
+      "Blocks": {
+        "type": "object",
+        "description": "Classes de sources refusées en entrée.",
+        "properties": {
+          "block_bogon_networks": {
+            "type": "boolean",
+            "description": "Refuse SYS_BOGON_DENY (défaut)."
+          },
+          "block_private_networks": {
+            "type": "boolean",
+            "description": "Refuse SYS_PRIVATE_DENY."
+          },
+          "block_private_networks_extended": {
+            "type": "boolean",
+            "description": "Refuse SYS_PRIVATE_DENY_EXT."
+          },
+          "block_public_networks": {
+            "type": "boolean",
+            "description": "Refuse SYS_PUBLIC_DENY."
+          },
+          "block_public_networks_extended": {
+            "type": "boolean",
+            "description": "Refuse SYS_PUBLIC_DENY_EXT."
+          }
+        },
+        "additionalProperties": false
+      },
       "Enclave": {
         "type": "object",
         "description": "Enclave, en lecture seule. system (0), mgmt (1) et edge (2) existent toujours et ne se suppriment jamais (ADR-0025).",
@@ -1855,7 +2832,7 @@
       },
       "Interface": {
         "type": "object",
-        "description": "Interface réseau, en lecture seule.",
+        "description": "Interface réseau. Seul spec se modifie.",
         "properties": {
           "enclave": {
             "$ref": "#/components/schemas/InterfaceEnclave",
@@ -1866,6 +2843,10 @@
             "description": "Nom de l'interface.",
             "pattern": "^[a-z][a-z0-9_-]{0,30}$",
             "maxLength": 15
+          },
+          "spec": {
+            "$ref": "#/components/schemas/InterfaceSpec",
+            "description": "Cases en vigueur, défauts compris ; absent d'un lien entre Enclaves, et si l'outil de création n'a rien publié depuis le démarrage."
           },
           "status": {
             "$ref": "#/components/schemas/InterfaceStatus",
@@ -1932,6 +2913,20 @@
         ],
         "additionalProperties": false
       },
+      "InterfacePatch": {
+        "type": "object",
+        "description": "Modification d'une interface.",
+        "properties": {
+          "spec": {
+            "$ref": "#/components/schemas/Blocks",
+            "description": "Cases à régler, une au moins ; une case absente garde sa valeur."
+          }
+        },
+        "required": [
+          "spec"
+        ],
+        "additionalProperties": false
+      },
       "InterfaceSelector": {
         "type": "object",
         "description": "Sélecteur d'interface (ADR-0025 § 3) : exactement un champ. by_order, by_name, by_mac et by_address sont byOrder, byName, byMAC et byAddress du namespace cloison:.",
@@ -1959,6 +2954,40 @@
         },
         "additionalProperties": false
       },
+      "InterfaceSpec": {
+        "type": "object",
+        "description": "Classes de sources que l'interface refuse en entrée (ADR-0037).",
+        "properties": {
+          "block_bogon_networks": {
+            "type": "boolean",
+            "description": "Refuse SYS_BOGON_DENY (défaut)."
+          },
+          "block_private_networks": {
+            "type": "boolean",
+            "description": "Refuse SYS_PRIVATE_DENY."
+          },
+          "block_private_networks_extended": {
+            "type": "boolean",
+            "description": "Refuse SYS_PRIVATE_DENY_EXT."
+          },
+          "block_public_networks": {
+            "type": "boolean",
+            "description": "Refuse SYS_PUBLIC_DENY."
+          },
+          "block_public_networks_extended": {
+            "type": "boolean",
+            "description": "Refuse SYS_PUBLIC_DENY_EXT."
+          }
+        },
+        "required": [
+          "block_bogon_networks",
+          "block_private_networks",
+          "block_private_networks_extended",
+          "block_public_networks",
+          "block_public_networks_extended"
+        ],
+        "additionalProperties": false
+      },
       "InterfaceStatus": {
         "type": "object",
         "description": "État constaté d'une interface.",
@@ -1970,6 +2999,10 @@
               "type": "string",
               "description": "Adresse IPv4 ou IPv6 en notation CIDR."
             }
+          },
+          "application": {
+            "$ref": "#/components/schemas/NetworkApplication",
+            "description": "Application des cases ; absent comme spec."
           },
           "enclave_link": {
             "type": "boolean",
@@ -1998,6 +3031,14 @@
           "up": {
             "type": "boolean",
             "description": "Interface active."
+          },
+          "warnings": {
+            "type": "array",
+            "description": "Avertissements, sans blocage ; absent s'il n'y en a pas.",
+            "items": {
+              "$ref": "#/components/schemas/InterfaceWarning"
+            },
+            "maxItems": 8
           }
         },
         "required": [
@@ -2005,6 +3046,53 @@
           "enclave_link",
           "observed_at",
           "up"
+        ],
+        "additionalProperties": false
+      },
+      "InterfaceWarning": {
+        "type": "object",
+        "description": "Avertissement sur les cases d'une interface.",
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "public_address_private_sources : adresse publique, et sources privées acceptées ; public_and_private_refused : presque plus aucune source admise.",
+            "enum": [
+              "public_address_private_sources",
+              "public_and_private_refused"
+            ]
+          },
+          "detail": {
+            "type": "string",
+            "description": "Explication pour un humain."
+          }
+        },
+        "required": [
+          "code",
+          "detail"
+        ],
+        "additionalProperties": false
+      },
+      "NetworkApplication": {
+        "type": "object",
+        "description": "Application d'une configuration enregistrée.",
+        "properties": {
+          "detail": {
+            "type": "string",
+            "description": "Interface, classe et cause de l'échec, pour un humain."
+          },
+          "state": {
+            "type": "string",
+            "description": "applied : en vigueur dans edge, connexions refusées coupées ; pending : en cours ; failed : en échec, rejouée (detail) ; periodic : interface de mgmt, filtrage posé par le contrôle de chaque minute, connexions ouvertes non coupées.",
+            "enum": [
+              "applied",
+              "pending",
+              "failed",
+              "periodic"
+            ]
+          }
+        },
+        "required": [
+          "state"
         ],
         "additionalProperties": false
       },
@@ -2020,6 +3108,7 @@
             "pattern": "^[a-z][a-z0-9_-]{0,30}$",
             "not": {
               "enum": [
+                "aliases",
                 "automatic",
                 "bindings",
                 "certificates",
@@ -2071,13 +3160,17 @@
               "invalid_token",
               "authentication_failed",
               "csrf_failed",
+              "read_only",
               "not_found",
               "method_not_allowed",
+              "precondition_failed",
               "payload_too_large",
               "unsupported_media_type",
+              "precondition_required",
               "too_many_attempts",
               "auth_unavailable",
               "enclaves_unavailable",
+              "config_unavailable",
               "not_initialized"
             ]
           },
@@ -2161,6 +3254,27 @@
               },
               "type": {
                 "const": "https://cloison-os.fr/api/problemes/authentication_failed"
+              }
+            }
+          }
+        ]
+      },
+      "Problem.config_unavailable": {
+        "description": "Configuration réseau indisponible, ou non enregistrée : rien n'a été modifié.",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Problem"
+          },
+          {
+            "properties": {
+              "code": {
+                "const": "config_unavailable"
+              },
+              "status": {
+                "const": 503
+              },
+              "type": {
+                "const": "https://cloison-os.fr/api/problemes/config_unavailable"
               }
             }
           }
@@ -2421,6 +3535,69 @@
             "required": [
               "max_bytes"
             ]
+          }
+        ]
+      },
+      "Problem.precondition_failed": {
+        "description": "Objet modifié depuis sa lecture : If-Match ne porte pas son ETag. Relire, puis recommencer.",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Problem"
+          },
+          {
+            "properties": {
+              "code": {
+                "const": "precondition_failed"
+              },
+              "status": {
+                "const": 412
+              },
+              "type": {
+                "const": "https://cloison-os.fr/api/problemes/precondition_failed"
+              }
+            }
+          }
+        ]
+      },
+      "Problem.precondition_required": {
+        "description": "Modification sans If-Match : l'ETag de l'objet lu est exigé (ou *).",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Problem"
+          },
+          {
+            "properties": {
+              "code": {
+                "const": "precondition_required"
+              },
+              "status": {
+                "const": 428
+              },
+              "type": {
+                "const": "https://cloison-os.fr/api/problemes/precondition_required"
+              }
+            }
+          }
+        ]
+      },
+      "Problem.read_only": {
+        "description": "Objet en lecture seule : alias RFC_… ou calculé, alias de system désigné par une autre Enclave, cases d'un lien entre Enclaves.",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Problem"
+          },
+          {
+            "properties": {
+              "code": {
+                "const": "read_only"
+              },
+              "status": {
+                "const": 403
+              },
+              "type": {
+                "const": "https://cloison-os.fr/api/problemes/read_only"
+              }
+            }
           }
         ]
       },
@@ -2877,6 +4054,24 @@
           "pattern": "^[Tt][Rr][Uu][Ee]$"
         }
       },
+      "If-Match": {
+        "name": "If-Match",
+        "in": "header",
+        "description": "ETag de l'objet lu, ou * pour écraser. Absent : 428 precondition_required ; périmé : 412 precondition_failed.",
+        "required": true,
+        "schema": {
+          "type": "string"
+        }
+      },
+      "alias": {
+        "name": "alias",
+        "in": "path",
+        "description": "Alias : nom.",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/AliasRef"
+        }
+      },
       "cursor": {
         "name": "cursor",
         "in": "query",
@@ -2886,6 +4081,15 @@
           "pattern": "^[A-Za-z0-9_-]*$",
           "minLength": 1,
           "maxLength": 64
+        }
+      },
+      "dry_run": {
+        "name": "dry_run",
+        "in": "query",
+        "description": "true : tout est contrôlé, rien n'est écrit ni appliqué.",
+        "schema": {
+          "type": "boolean",
+          "default": false
         }
       },
       "enclave": {
@@ -2929,7 +4133,7 @@
     },
     "headers": {
       "Allow": {
-        "description": "Méthodes admises sur le chemin (GET, HEAD ; DELETE, POST).",
+        "description": "Méthodes admises sur le chemin (GET, HEAD ; GET, HEAD, PATCH ; DELETE, POST).",
         "schema": {
           "type": "string"
         }
@@ -2939,6 +4143,13 @@
         "schema": {
           "type": "string",
           "const": "close"
+        }
+      },
+      "ETag": {
+        "description": "Étiquette de ce qui se modifie dans l'objet, à rendre dans If-Match.",
+        "schema": {
+          "type": "string",
+          "pattern": "^\"[0-9a-f]{32}\"$"
         }
       },
       "Retry-After": {

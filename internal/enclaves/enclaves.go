@@ -66,11 +66,41 @@ type EnclaveStatus struct {
 
 // Interface est une interface réseau telle que l'API la rend.
 type Interface struct {
-	UUID    string          `json:"uuid,omitempty"`
-	Name    string          `json:"name"`
-	Enclave EnclaveRef      `json:"enclave"`
-	Status  InterfaceStatus `json:"status"`
+	UUID    string     `json:"uuid,omitempty"`
+	Name    string     `json:"name"`
+	Enclave EnclaveRef `json:"enclave"`
+	// Spec : cases en vigueur ; nil pour un lien, ou si elles ne sont pas connues. L'état
+	// des Enclaves ne les donne pas : l'API les ajoute (paquet netapply).
+	Spec   *InterfaceSpec  `json:"spec,omitempty"`
+	Status InterfaceStatus `json:"status"`
 }
+
+// InterfaceSpec porte les cases d'une interface (ADR-0037), défauts compris.
+type InterfaceSpec struct {
+	Public     bool `json:"block_public_networks"`
+	PublicExt  bool `json:"block_public_networks_extended"`
+	Private    bool `json:"block_private_networks"`
+	PrivateExt bool `json:"block_private_networks_extended"`
+	Bogon      bool `json:"block_bogon_networks"`
+}
+
+// Application dit où en est l'application d'une configuration (paquet netapply).
+type Application struct {
+	State  string `json:"state"`
+	Detail string `json:"detail,omitempty"`
+}
+
+// Warning signale une configuration admise, mais sans doute pas voulue.
+type Warning struct {
+	Code   string `json:"code"`
+	Detail string `json:"detail"`
+}
+
+// Avertissements sur les cases d'une interface (ADR-0037).
+const (
+	WarnPrivateSources   = "public_address_private_sources"
+	WarnPublicAndPrivate = "public_and_private_refused"
+)
 
 // EnclaveRef désigne l'Enclave qui porte une interface.
 type EnclaveRef struct {
@@ -88,6 +118,9 @@ type InterfaceStatus struct {
 	Selector    *Selector `json:"selector,omitempty"`
 	Source      string    `json:"source,omitempty"`
 	ObservedAt  time.Time `json:"observed_at"`
+	// Application et Warnings : comme Interface.Spec.
+	Application *Application `json:"application,omitempty"`
+	Warnings    []Warning    `json:"warnings,omitempty"`
 }
 
 // Selector est le sélecteur appliqué : un seul champ, comme dans le namespace cloison:.

@@ -5,6 +5,8 @@ package enclaves
 import (
 	"github.com/Cloison-OS/cloisonos/internal/cinit/ifsel"
 	"github.com/Cloison-OS/cloisonos/internal/naming"
+	"github.com/Cloison-OS/cloisonos/internal/netapply"
+	"github.com/Cloison-OS/cloisonos/internal/netclass"
 	"github.com/Cloison-OS/cloisonos/internal/schema"
 )
 
@@ -50,12 +52,14 @@ func (EnclaveStatus) Schema() schema.Object {
 
 // Schema déclare le schéma d'Interface.
 func (Interface) Schema() schema.Object {
-	return schema.Object{Name: "Interface", Description: "Interface réseau, en lecture seule.",
+	return schema.Object{Name: "Interface", Description: "Interface réseau. Seul spec se modifie.",
 		Fields: map[string]schema.Field{
 			"name":    ifName,
 			"uuid":    uuidField("l'interface ; il suit le nom de l'interface"),
 			"enclave": {Description: "Enclave qui porte l'interface."},
-			"status":  {Description: "État constaté."},
+			"spec": {Description: "Cases en vigueur, défauts compris ; absent d'un lien entre Enclaves, et si l'outil de création " +
+				"n'a rien publié depuis le démarrage."},
+			"status": {Description: "État constaté."},
 		}}
 }
 
@@ -80,6 +84,38 @@ func (InterfaceStatus) Schema() schema.Object {
 			"source": {Description: "Origine du rattachement : default (aucune déclaration), declared (namespace cloison:), ou nom " +
 				"de l'outil qui l'a fait (console) ; liste ouverte. Absente comme selector.", Pattern: `^[a-z][a-z0-9_-]{0,30}$`, MaxLength: 31},
 			"observed_at": observedAt,
+			"application": {Description: "Application des cases ; absent comme spec."},
+			"warnings":    {Description: "Avertissements, sans blocage ; absent s'il n'y en a pas.", MaxItems: 8},
+		}}
+}
+
+// Schema déclare le schéma d'InterfaceSpec.
+func (InterfaceSpec) Schema() schema.Object {
+	f := map[string]schema.Field{}
+	for name, fl := range (netclass.Blocks{}).Schema().Fields {
+		f[name] = schema.Field{Description: fl.Description}
+	}
+	return schema.Object{Name: "InterfaceSpec", Description: "Classes de sources que l'interface refuse en entrée (ADR-0037).", Fields: f}
+}
+
+// Schema déclare le schéma d'Application.
+func (Application) Schema() schema.Object {
+	return schema.Object{Name: "NetworkApplication", Description: "Application d'une configuration enregistrée.",
+		Fields: map[string]schema.Field{
+			"state": {Description: "applied : en vigueur dans edge, connexions refusées coupées ; pending : en cours ; failed : en échec, " +
+				"rejouée (detail) ; periodic : interface de mgmt, filtrage posé par le contrôle de chaque minute, connexions " +
+				"ouvertes non coupées.", Enum: []string{netapply.Applied, netapply.Pending, netapply.Failed, netapply.Periodic}},
+			"detail": {Description: "Interface, classe et cause de l'échec, pour un humain."},
+		}}
+}
+
+// Schema déclare le schéma de Warning.
+func (Warning) Schema() schema.Object {
+	return schema.Object{Name: "InterfaceWarning", Description: "Avertissement sur les cases d'une interface.",
+		Fields: map[string]schema.Field{
+			"code": {Description: "public_address_private_sources : adresse publique, et sources privées acceptées ; " +
+				"public_and_private_refused : presque plus aucune source admise.", Enum: []string{WarnPrivateSources, WarnPublicAndPrivate}},
+			"detail": {Description: "Explication pour un humain."},
 		}}
 }
 

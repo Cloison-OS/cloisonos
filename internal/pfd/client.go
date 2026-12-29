@@ -2,8 +2,9 @@
 
 // Package pfd parle à cloison-pfd (dépôt helpers), seul composant privilégié de
 // l'application des règles de pare-feu automatiques (ADR-0034, ADR-0013). L'API
-// calcule les règles (internal/tunnelrules) ; le helper les charge dans pf, après
-// les avoir reconnues mot à mot.
+// calcule les règles (internal/tunnelrules) ; le helper les charge dans le pf de
+// l'Enclave visée, après les avoir reconnues mot à mot. Il y tient aussi à jour le
+// contenu des classes d'adresses (ADR-0037).
 package pfd
 
 import (
@@ -23,7 +24,26 @@ const (
 	AnchorMax = 63
 	TableMax  = 31
 	BodyMax   = 65536
+	IfaceMax  = 15
 )
+
+// Class est une classe d'adresses d'une interface (ADR-0037).
+type Class string
+
+const (
+	Public          Class = "PUBLIC"
+	PublicExtended  Class = "PUBLIC_EXT"
+	Private         Class = "PRIVATE"
+	PrivateExtended Class = "PRIVATE_EXT"
+	Bogon           Class = "BOGON"
+)
+
+// ClassEntry est une entrée d'une classe. Not la nie (« ! ») : réservé à Public, qui
+// se dit « tout, sauf les autres groupes ».
+type ClassEntry struct {
+	Prefix netip.Prefix
+	Not    bool
+}
 
 // Error est une réponse négative du helper.
 type Error struct {
@@ -158,6 +178,46 @@ func (c *Client) Expire(ctx context.Context, anchor, table string, seconds int) 
 // LimitAnchors fixe la limite du nombre d'ancres de pf (set limit anchors).
 func (c *Client) LimitAnchors(ctx context.Context, n int) error {
 	return c.do(ctx, "", "LIMIT", "anchors", strconv.Itoa(n))
+}
+
+// SetClass remplace le contenu complet d'une classe d'adresses d'une interface ;
+// aucune entrée : case décochée. Le helper coupe ensuite les connexions entrantes que
+// la classe refuse désormais, sans toucher aux flux sortants ni aux règles
+// indispensables. Après un échec, l'appel se rejoue tel quel.
+func (c *Client) SetClass(ctx context.Context, enclave uint32, iface string, class Class, entries []ClassEntry) error {
+	body, err := ClassText(class, entries)
+	if err != nil || len(iface) > IfaceMax {
+		return &Error{Refused: true, Reason: "champ invalide"}
+	}
+	return c.do(ctx, body, "CLASS", strconv.FormatUint(uint64(enclave), 10), iface, string(class))
+}
+
+// ClassText écrit le corps de SetClass : un préfixe canonique par ligne. Sont refusés
+// une route par défaut ou une entrée niée hors de Public, une route par défaut niée,
+// et un préfixe répété, quel que soit son signe (pf n'en garderait qu'un).
+func ClassText(class Class, entries []ClassEntry) (string, error) {
+	switch class {
+	case Public, PublicExtended, Private, PrivateExtended, Bogon:
+	default:
+		return "", errField
+	}
+	var b strings.Builder
+	seen := make(map[netip.Prefix]bool, len(entries))
+	for _, e := range entries {
+		if !e.Prefix.IsValid() {
+			return "", errField
+		}
+		p := e.Prefix.Masked()
+		if seen[p] || (class != Public && (e.Not || p.Bits() == 0)) || (e.Not && p.Bits() == 0) {
+			return "", errField
+		}
+		seen[p] = true
+		if e.Not {
+			b.WriteByte('!')
+		}
+		fmt.Fprintln(&b, p)
+	}
+	return b.String(), nil
 }
 
 // Prefixes met des préfixes au format du corps de Replace, sans contrôle de

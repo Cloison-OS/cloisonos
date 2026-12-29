@@ -51,11 +51,14 @@ type Server struct {
 	Start       time.Duration
 	Lifetime    time.Duration // durée maximale d'une connexion
 	DialTimeout time.Duration
+	// Dial joint l'API ; nil : par le chemin Upstream. En mode capacité, un chemin ne
+	// s'ouvre plus : UnixDialer fournit la connexion.
+	Dial func() (net.Conn, error)
 
 	mu        sync.Mutex
 	active    int
 	perOrigin map[netip.Addr]int
-	rejects   sync.Map // motif → *atomic.Int64
+	rejects   counters
 	served    atomic.Int64
 }
 
@@ -104,15 +107,22 @@ func ListenAddrs(addrs []net.Addr, zone string) []netip.Addr {
 	return out
 }
 
-func (s *Server) reject(reason string) {
-	v, _ := s.rejects.LoadOrStore(reason, new(atomic.Int64))
+func (s *Server) reject(reason string) { s.rejects.add(reason) }
+
+// Rejections renvoie et remet à zéro les compteurs de refus (journal par lots).
+func (s *Server) Rejections() map[string]int64 { return s.rejects.take() }
+
+// counters compte les refus par motif.
+type counters struct{ m sync.Map } // motif → *atomic.Int64
+
+func (c *counters) add(reason string) {
+	v, _ := c.m.LoadOrStore(reason, new(atomic.Int64))
 	v.(*atomic.Int64).Add(1)
 }
 
-// Rejections renvoie et remet à zéro les compteurs de refus (journal par lots).
-func (s *Server) Rejections() map[string]int64 {
+func (c *counters) take() map[string]int64 {
 	out := map[string]int64{}
-	s.rejects.Range(func(k, v any) bool {
+	c.m.Range(func(k, v any) bool {
 		if n := v.(*atomic.Int64).Swap(0); n > 0 {
 			out[k.(string)] = n
 		}
@@ -200,7 +210,11 @@ func (s *Server) handle(c net.Conn) {
 	defer s.release(src.Addr())
 
 	dst, _ := addrPort(c.LocalAddr())
-	up, err := net.DialTimeout("unix", s.Upstream, s.DialTimeout)
+	dial := s.Dial
+	if dial == nil {
+		dial = func() (net.Conn, error) { return net.DialTimeout("unix", s.Upstream, s.DialTimeout) }
+	}
+	up, err := dial()
 	if err != nil {
 		s.reject(RejectUpstream)
 		abort(c)

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -79,6 +80,25 @@ type AssignmentFile struct {
 	Unassigned []ifsel.Interface `json:"unassigned"`
 	// Enclaves : route par défaut de chaque Enclave.
 	Enclaves []EnclaveRoute `json:"enclaves"`
+	// Network : adressage de chaque interface rattachée, appliqué par cloison-enclave
+	// dans la jail. Absent (nil) : fichier écrit par une version antérieure.
+	Network []InterfaceNetwork `json:"network"`
+}
+
+// InterfaceNetwork est l'adressage d'une interface rattachée à une Enclave. Les
+// adresses refusées (hors des plages privées sur mgmt) n'y sont pas.
+type InterfaceNetwork struct {
+	Name      string         `json:"name"`
+	DHCP4     bool           `json:"dhcp4,omitempty"`
+	Addresses []netip.Prefix `json:"addresses"`
+	MTU       int            `json:"mtu,omitempty"`
+	Routes    []Route        `json:"routes,omitempty"`
+}
+
+// Route est une route statique.
+type Route struct {
+	To  netip.Prefix `json:"to"`
+	Via netip.Addr   `json:"via"`
 }
 
 // Routes par défaut d'une Enclave (EnclaveRoute.DefaultRoute).
@@ -97,9 +117,9 @@ const (
 // Pour gateway : Gateway4 et Gateway6 sont les passerelles statiques déclarées ;
 // DHCP4 dit que la passerelle IPv4 vient du bail DHCP de Interface.
 //
-// Tant que les Enclaves n'existent pas dans l'image, l'hôte porte tout le réseau
-// et n'a qu'une route par défaut par famille (celle de edge d'abord) : ces
-// routes sont écrites ici pour le jalon Enclaves, qui les appliquera.
+// cloison-enclave les applique. Sans Enclaves dans l'image (chemin de compatibilité),
+// l'hôte porte tout le réseau et n'a qu'une route par défaut par famille, celle de
+// edge d'abord.
 type EnclaveRoute struct {
 	Name         string `json:"name"`
 	DefaultRoute string `json:"default_route"`
@@ -180,6 +200,26 @@ func LoadAssignments(stateDir string) (*AssignmentFile, error) {
 			return nil, errors.New("interfaces.json : interface attribuée deux fois")
 		}
 		seen[a.Name] = true
+	}
+	configured := make(map[string]bool)
+	for _, n := range af.Network {
+		if !seen[n.Name] || configured[n.Name] {
+			return nil, errors.New("interfaces.json : adressage d'une interface non attribuée, ou en double")
+		}
+		configured[n.Name] = true
+		if n.MTU < 0 || n.MTU > 65535 {
+			return nil, errors.New("interfaces.json : MTU invalide")
+		}
+		for _, a := range n.Addresses {
+			if !a.IsValid() {
+				return nil, errors.New("interfaces.json : adresse invalide")
+			}
+		}
+		for _, r := range n.Routes {
+			if !r.To.IsValid() || !r.Via.IsValid() || r.To.Addr().Is4() != r.Via.Is4() {
+				return nil, errors.New("interfaces.json : route invalide")
+			}
+		}
 	}
 	return &af, nil
 }

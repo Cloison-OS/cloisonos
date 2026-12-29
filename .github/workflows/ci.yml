@@ -106,6 +106,7 @@ jobs:
           go build -trimpath -tags locked -ldflags "-s -w -X main.version=${GITHUB_SHA::12}" -o cloison-secretd-locked ./cmd/cloison-secretd
           go build -trimpath -ldflags "-s -w -X main.version=${GITHUB_SHA::12}" -o cloison-init ./cmd/cloison-init
           go build -trimpath -ldflags "-s -w -X main.version=${GITHUB_SHA::12}" -o cloison-console ./cmd/cloison-console
+          go build -trimpath -ldflags "-s -w -X main.version=${GITHUB_SHA::12}" -o cloison-enclave ./cmd/cloison-enclave
           go build -trimpath -tags locked -ldflags "-s -w -X main.version=${GITHUB_SHA::12}" -o cloison-init-locked ./cmd/cloison-init
           GOOS=freebsd go test -tags e2e -c -o e2e.test ./test/e2e
 

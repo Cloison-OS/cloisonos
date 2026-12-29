@@ -3,6 +3,7 @@
 package audit
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -30,7 +31,7 @@ const (
 type Sandboxed struct {
 	tag string
 	pid int
-	dir *os.File
+	dir *os.File // nil : une seule connexion, sans reprise (NewJailed)
 
 	mu sync.Mutex
 	fd int // -1 : non connecté
@@ -58,7 +59,29 @@ func NewSandboxed(tag string) (Logger, error) {
 	return s, nil
 }
 
+// NewJailed ouvre le journal de system pour un processus qui va entrer dans une jail :
+// aucun répertoire de l'hôte ne reste ouvert (le noyau refuserait d'ailleurs l'entrée).
+// Après un redémarrage de syslogd, les événements passent donc par la sortie d'erreur,
+// que daemon(8) porte au journal.
+func NewJailed(tag string) (Logger, error) {
+	s := &Sandboxed{tag: tag, pid: os.Getpid(), fd: -1}
+	_ = time.Now().Local().Format(time.Stamp)
+	fd, err := syscall.Socket(syscall.AF_UNIX, syscall.SOCK_DGRAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Connect(fd, &syscall.SockaddrUnix{Name: logDir + "/" + logSocket}); err != nil {
+		_ = syscall.Close(fd)
+		return nil, fmt.Errorf("connexion au journal : %w", err)
+	}
+	s.fd = fd
+	return s, nil
+}
+
 func (s *Sandboxed) dial() error {
+	if s.dir == nil {
+		return errors.New("journal perdu")
+	}
 	if s.fd >= 0 {
 		_ = syscall.Close(s.fd)
 		s.fd = -1

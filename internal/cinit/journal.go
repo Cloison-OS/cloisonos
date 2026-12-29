@@ -29,6 +29,8 @@ type Journal struct {
 	Sys     audit.Logger
 	Console io.Writer
 	Now     func() time.Time
+	// Tag : nom du programme sur la console ; vide : cloison-init.
+	Tag string
 
 	mu sync.Mutex
 }
@@ -50,9 +52,13 @@ func (j *Journal) emit(alert bool, name string, kv []string) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	if j.Console != nil {
-		prefix := "cloison-init: "
+		prefix := j.Tag
+		if prefix == "" {
+			prefix = "cloison-init"
+		}
+		prefix += ": "
 		if alert {
-			prefix = "cloison-init: ALERTE "
+			prefix += "ALERTE "
 		}
 		fmt.Fprintln(j.Console, prefix+audit.Format(name, kv...))
 	}

@@ -8,7 +8,46 @@ import (
 	"os/exec"
 	"syscall"
 	"testing"
+	"unsafe"
 )
+
+// L'interdiction de tracer survit au lancement d'un autre programme.
+func TestNoTraceAll(t *testing.T) {
+	switch os.Getenv("NOTRACE_STEP") {
+	case "":
+		cmd := exec.Command(os.Args[0], "-test.run=^TestNoTraceAll$")
+		cmd.Env = append(os.Environ(), "NOTRACE_STEP=pose")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+	case "pose":
+		if s := traceStatus(t); s != 0 {
+			t.Fatalf("témoin : état %d avant l'interdiction", s)
+		}
+		if err := NoTraceAll(); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(os.Args[0], "-test.run=^TestNoTraceAll$")
+		cmd.Env = append(os.Environ(), "NOTRACE_STEP=enfant")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+	case "enfant":
+		if s := traceStatus(t); s != -1 {
+			t.Fatalf("programme lancé traçable : état %d", s)
+		}
+	}
+}
+
+func traceStatus(t *testing.T) int32 {
+	var s int32
+	const procTraceStatus = 8 // PROC_TRACE_STATUS
+	if _, _, errno := syscall.Syscall6(sysProcctl, pPID, uintptr(os.Getpid()), procTraceStatus,
+		uintptr(unsafe.Pointer(&s)), 0, 0); errno != 0 {
+		t.Fatal(errno)
+	}
+	return s
+}
 
 // Le mode capacité est sans retour : essayé dans un processus à part.
 func TestEnter(t *testing.T) {

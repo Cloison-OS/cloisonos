@@ -9,9 +9,12 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Cloison-OS/cloisonos/internal/relay"
 )
 
 type rr struct {
@@ -213,6 +216,32 @@ func TestStub(t *testing.T) {
 	}
 	if _, err := s.Lookup(ctx, "pas un nom", false); err == nil {
 		t.Error("nom invalide accepté")
+	}
+	// Par le relais DNS de mgmt : mêmes réponses, sans repli TCP.
+	sock := filepath.Join(t.TempDir(), "d")
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	up, err := net.Dial("udp", pc.LocalAddr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer up.Close()
+	go (&relay.DNS{Upstreams: []net.Conn{up}}).Serve(l)
+	u := &Stub{Server: UnixPrefix + sock, Timeout: 2 * time.Second}
+	if ans, err := u.Lookup(ctx, "pair.example.net", true); err != nil || len(ans.Addrs) != 1 || ans.Addrs[0].String() != "2001:db8::10" {
+		t.Errorf("relais : %+v %v", ans, err)
+	}
+	if _, err := u.Lookup(ctx, "absent.example.net", false); !errors.Is(err, ErrNotFound) {
+		t.Errorf("relais, nom absent : %v", err)
+	}
+	if _, err := u.Lookup(ctx, "grand.example.net", false); err == nil {
+		t.Error("relais : réponse tronquée acceptée")
+	}
+	if _, err := (&Stub{Server: UnixPrefix + sock + "x"}).Lookup(ctx, "pair.example.net", false); err == nil {
+		t.Error("relais absent : réponse inattendue")
 	}
 	pc.Close()
 	if _, err := (&Stub{Server: pc.LocalAddr().String(), Timeout: 200 * time.Millisecond}).Lookup(ctx, "pair.example.net", false); err == nil {

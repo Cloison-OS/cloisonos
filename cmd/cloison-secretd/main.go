@@ -23,12 +23,14 @@ import (
 	"os"
 	"os/signal"
 	"os/user"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/Cloison-OS/cloisonos/internal/audit"
+	"github.com/Cloison-OS/cloisonos/internal/enclavestate"
 	"github.com/Cloison-OS/cloisonos/internal/flavor"
 	"github.com/Cloison-OS/cloisonos/internal/lockmem"
 	"github.com/Cloison-OS/cloisonos/internal/sandbox"
@@ -48,6 +50,7 @@ func main() {
 		dataDir    = flag.String("data", "/var/db/cloison-secretd", "répertoire de données, 0700 : cache scellé (seal/), racine publique (root.crt)")
 		keyDir     = flag.String("local-key-dir", "/var/db/cloison-secretd-key", "répertoire de la clé locale, 0700, sur son propre dataset ; Flex seulement")
 		hosts      = flag.String("hosts", "", "noms, adresses et plages de l'appliance, séparés par des virgules (certificat de l'API, contraintes de noms)")
+		enclaves   = flag.String("enclaves", enclavestate.Path, "état des Enclaves : les adresses d'administration de mgmt s'ajoutent à -hosts ; sans effet s'il est absent")
 		osRelease  = flag.String("os-release", "/var/run/os-release", "fichier os-release (rotation de la KEK à chaque version)")
 		flavorFile = flag.String("flavor", flavor.DefaultFile, "fichier de flavor (Flex ou Locked ; Locked s'il est absent ou douteux)")
 		showVer    = flag.Bool("version", false, "affiche la version")
@@ -71,6 +74,8 @@ func main() {
 		log.Fatalf("-api-user : %v", err)
 	}
 	root := os.Geteuid() == 0
+	// Lu en root : l'état n'est ouvert qu'au groupe de l'API.
+	names := certNames(*hosts, *enclaves)
 	var self account
 	if root {
 		if self, err = lookup(*runAs); err != nil {
@@ -131,7 +136,7 @@ func main() {
 		log.Fatalf("mode capacité : %v", err)
 	}
 	vault, err := server.Open(server.Config{Data: data, Seal: sealDir, Factors: factors,
-		OSVersion: osVersion, Hosts: splitList(*hosts), Audit: aud})
+		OSVersion: osVersion, Hosts: names, Audit: aud})
 	if err != nil {
 		audit.Alert(aud, "secretd.refused_to_start", "reason", err.Error(), "flavor", string(fl))
 		log.Fatal(err)
@@ -172,6 +177,26 @@ func main() {
 		log.Fatal(err)
 	}
 	aud.Event("secretd.stopped")
+}
+
+// certNames rend les noms de l'appliance : ceux de -hosts, puis les adresses
+// d'administration de mgmt. Elles viennent d'une jail : seules celles des plages
+// compilées sont gardées (AdminAddrs), un nom n'en vient jamais.
+func certNames(hosts, statePath string) []string {
+	out := splitList(hosts)
+	st, err := enclavestate.Load(statePath)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Printf("adresses de mgmt ignorées : %v", err)
+		}
+		return out
+	}
+	for _, a := range st.AdminAddrs() {
+		if s := a.String(); !slices.Contains(out, s) {
+			out = append(out, s)
+		}
+	}
+	return out
 }
 
 // factorsOf rend les facteurs de scellement disponibles. Un nouveau facteur, ou un

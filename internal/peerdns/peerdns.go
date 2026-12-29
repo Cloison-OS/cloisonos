@@ -197,13 +197,19 @@ func parse(q, resp []byte, qtype uint16) (ans Answer, truncated bool, err error)
 	return ans, false, nil
 }
 
+// UnixPrefix annonce, dans une adresse de résolveur, le relais DNS de l'Enclave mgmt
+// (cloison-relayd -dns-listen) : « unix: » puis le chemin du socket.
+const UnixPrefix = "unix:"
+
 // Stub interroge un résolveur récursif, par défaut celui de la plateforme.
 type Stub struct {
-	Server  string        // hôte:port ; vide : 127.0.0.1:53
+	Server  string        // hôte:port, ou unix:chemin ; vide : 127.0.0.1:53
 	Timeout time.Duration // par échange ; zéro : 5 s
 }
 
-// Lookup résout name en UDP, puis en TCP si la réponse est tronquée.
+// Lookup résout name en UDP, puis en TCP si la réponse est tronquée. Le relais de mgmt
+// n'a pas de TCP : une réponse tronquée (plus d'une quarantaine d'adresses IPv6) y est
+// une erreur.
 func (s *Stub) Lookup(ctx context.Context, name string, v6 bool) (Answer, error) {
 	qtype := uint16(typeA)
 	if v6 {
@@ -243,6 +249,15 @@ func (s *Stub) exchange(ctx context.Context, network string, q []byte) ([]byte, 
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	return Exchange(ctx, network, server, q)
+}
+
+// Exchange pose une requête déjà construite à server (hôte:port, ou unix:chemin, qui
+// l'emporte sur network) et rend la réponse brute, jusqu'à l'échéance de ctx.
+func Exchange(ctx context.Context, network, server string, q []byte) ([]byte, error) {
+	if path, ok := strings.CutPrefix(server, UnixPrefix); ok {
+		network, server = "unix", path
+	}
 	var d net.Dialer
 	c, err := d.DialContext(ctx, network, server)
 	if err != nil {

@@ -106,17 +106,17 @@ func TestResolve(t *testing.T) {
 		reqs []Request
 		want string
 	}{
-		{"pilotes différents", []Request{{Edge, Selector{Kind: ByOrder, Order: 0}}}, "byorder_mixed_drivers"},
-		{"nom absent", []Request{{Edge, Selector{Kind: ByName, Name: "em0"}}}, "selector_no_match"},
-		{"MAC absente", []Request{{Edge, Selector{Kind: ByMAC, MAC: "52:54:00:00:00:99"}}}, "selector_no_match"},
+		{"pilotes différents", []Request{{Enclave: Edge, Selector: Selector{Kind: ByOrder, Order: 0}}}, "byorder_mixed_drivers"},
+		{"nom absent", []Request{{Enclave: Edge, Selector: Selector{Kind: ByName, Name: "em0"}}}, "selector_no_match"},
+		{"MAC absente", []Request{{Enclave: Edge, Selector: Selector{Kind: ByMAC, MAC: "52:54:00:00:00:99"}}}, "selector_no_match"},
 		{"double revendication", []Request{
-			{Edge, Selector{Kind: ByName, Name: "vtnet0"}},
-			{Mgmt, Selector{Kind: ByMAC, MAC: "52:54:00:00:00:01"}},
+			{Enclave: Edge, Selector: Selector{Kind: ByName, Name: "vtnet0"}},
+			{Enclave: Mgmt, Selector: Selector{Kind: ByMAC, MAC: "52:54:00:00:00:01"}},
 		}, "interface_claimed_twice"},
-		{"system", []Request{{System, Selector{Kind: ByName, Name: "vtnet0"}}}, "system_has_no_interface"},
-		{"byAddress", []Request{{Mgmt, Selector{Kind: ByAddress, Address: "172.16.0.0/12"}}}, "byaddress_unsupported"},
-		{"sorte inconnue", []Request{{Mgmt, Selector{Kind: "byMagic"}}}, "selector_kind_invalid"},
-		{"MAC non normalisée", []Request{{Mgmt, Selector{Kind: ByMAC, MAC: "52:54:00:00:00:0A"}}}, "selector_mac_invalid"},
+		{"system", []Request{{Enclave: System, Selector: Selector{Kind: ByName, Name: "vtnet0"}}}, "system_has_no_interface"},
+		{"byAddress", []Request{{Enclave: Mgmt, Selector: Selector{Kind: ByAddress, Address: "172.16.0.0/12"}}}, "byaddress_unsupported"},
+		{"sorte inconnue", []Request{{Enclave: Mgmt, Selector: Selector{Kind: "byMagic"}}}, "selector_kind_invalid"},
+		{"MAC non normalisée", []Request{{Enclave: Mgmt, Selector: Selector{Kind: ByMAC, MAC: "52:54:00:00:00:0A"}}}, "selector_mac_invalid"},
 	}
 	for _, c := range cases {
 		if _, err := Resolve(ifs, c.reqs); code(err) != c.want {
@@ -125,10 +125,10 @@ func TestResolve(t *testing.T) {
 	}
 
 	same := ifs[:2]
-	if _, err := Resolve(same, []Request{{Edge, Selector{Kind: ByOrder, Order: 2}}}); code(err) != "selector_no_match" {
+	if _, err := Resolve(same, []Request{{Enclave: Edge, Selector: Selector{Kind: ByOrder, Order: 2}}}); code(err) != "selector_no_match" {
 		t.Errorf("rang hors bornes : %v", err)
 	}
-	a, err = Resolve(same, []Request{{Mgmt, Selector{Kind: ByOrder, Order: 0}}, {Edge, Selector{Kind: ByOrder, Order: 1}}})
+	a, err = Resolve(same, []Request{{Enclave: Mgmt, Selector: Selector{Kind: ByOrder, Order: 0}}, {Enclave: Edge, Selector: Selector{Kind: ByOrder, Order: 1}}})
 	if err != nil || a[0].Name != "vtnet0" || a[0].Enclave != Mgmt || a[1].Name != "vtnet1" {
 		t.Fatalf("byOrder : %+v %v", a, err)
 	}

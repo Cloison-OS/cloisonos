@@ -25,6 +25,7 @@ var secretKeys = map[string]bool{
 //	    - name: edge
 //	      interfaces:
 //	        - byOrder: 0
+//	          block_private_networks: true
 //	      tunnels:
 //	        - name: ipsec-lyon
 //	          profile: fortinet-fortigate-route@7.4
@@ -118,11 +119,11 @@ func readEnclave(n *yaml.Node) (*Enclave, *Error) {
 				return nil, fail("enclave_too_large", e.val)
 			}
 			for _, it := range list {
-				sel, err := readSelector(it)
+				i, err := readInterface(it)
 				if err != nil {
 					return nil, err
 				}
-				enc.Interfaces = append(enc.Interfaces, sel)
+				enc.Interfaces = append(enc.Interfaces, i)
 			}
 		case "tunnels":
 			list, err := items(e.val)
@@ -149,13 +150,36 @@ func readEnclave(n *yaml.Node) (*Enclave, *Error) {
 	return enc, nil
 }
 
-func readSelector(n *yaml.Node) (ifsel.Selector, *Error) {
-	var s ifsel.Selector
+// readInterface lit un sélecteur, un seul, et les cases block_… de l'interface
+// (ADR-0037), facultatives.
+func readInterface(n *yaml.Node) (Interface, *Error) {
+	var i Interface
 	kv, err := pairs(n)
-	if err != nil || len(kv) != 1 {
-		return s, fail("selector_invalid", n)
+	if err != nil {
+		return i, fail("selector_invalid", n)
 	}
-	e := kv[0]
+	var sel []pair
+	for _, e := range kv {
+		f := i.Blocks.Field(e.key)
+		if f == nil {
+			sel = append(sel, e)
+			continue
+		}
+		v, ok := boolean(e.val)
+		if !ok {
+			return i, fail("block_invalid", e.val)
+		}
+		*f = &v
+	}
+	if len(sel) != 1 {
+		return i, fail("selector_invalid", n)
+	}
+	i.Selector, err = readSelector(sel[0])
+	return i, err
+}
+
+func readSelector(e pair) (ifsel.Selector, *Error) {
+	var s ifsel.Selector
 	switch e.key {
 	case ifsel.ByOrder:
 		v, ok := integer(e.val)

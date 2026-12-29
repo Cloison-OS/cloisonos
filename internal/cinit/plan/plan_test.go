@@ -8,6 +8,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/Cloison-OS/cloisonos/internal/cinit/ifsel"
 )
 
 const meta = "instance-id: iid-test-01\nlocal-hostname: meta-host\n"
@@ -368,6 +370,11 @@ cloison:
 		"cloison:\n  enclaves:\n    - {name: edge, interfaces: [{byOrder: -1}]}\n":                                   "selector_order_invalid",
 		"cloison:\n  enclaves:\n    - {name: edge, interfaces: [{byOrder: 256}]}\n":                                  "selector_order_invalid",
 		"cloison:\n  enclaves:\n    - {name: edge, interfaces: [{byOrder: 0, byName: vtnet0}]}\n":                    "selector_invalid",
+		"cloison:\n  enclaves:\n    - {name: edge, interfaces: [{block_bogon_networks: true}]}\n":                    "selector_invalid",
+		"cloison:\n  enclaves:\n    - {name: edge, interfaces: [{byOrder: 0, block_bogon_networks: 1}]}\n":           "block_invalid",
+		"cloison:\n  enclaves:\n    - {name: edge, interfaces: [{byOrder: 0, block_bogon_networks: 'true'}]}\n":      "block_invalid",
+		"cloison:\n  enclaves:\n    - {name: edge, interfaces: [{byOrder: 0, block_bogon_networks: null}]}\n":        "block_invalid",
+		"cloison:\n  enclaves:\n    - {name: edge, interfaces: [{byOrder: 0, block_lan: true}]}\n":                   "selector_invalid",
 		"cloison:\n  enclaves:\n    - {name: edge, interfaces: [{byName: 'vtnet0; reboot'}]}\n":                      "selector_name_invalid",
 		"cloison:\n  enclaves:\n    - {name: edge, interfaces: [{byMAC: '52:54:00'}]}\n":                             "selector_mac_invalid",
 		"cloison:\n  enclaves:\n    - {name: edge, interfaces: [{byAddress: 10.0.0.1/8}]}\n":                         "selector_address_invalid",
@@ -635,5 +642,38 @@ func TestPlanJSONRoundTrip(t *testing.T) {
 	}
 	if !reflect.DeepEqual(p, &q) {
 		t.Fatalf("aller-retour JSON différent :\n%+v\n%+v", p, &q)
+	}
+}
+
+// Cases d'une interface : analyse, puis aller-retour JSON, forme sans case comprise.
+func TestInterfaceBlocks(t *testing.T) {
+	p := parseNoCloud(t, "#cloud-config\ncloison:\n  enclaves:\n    - name: edge\n      interfaces:\n"+
+		"        - block_public_networks: true\n          byName: vtnet0\n          block_public_networks_extended: yes\n          block_bogon_networks: false\n"+
+		"        - byOrder: 1\n", "")
+	if p.Cloison == nil {
+		t.Fatalf("refusée : %s", p.CloisonRefused)
+	}
+	b, err := json.Marshal(p.Cloison)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = `{"enclaves":[{"name":"edge","interfaces":[{"block_bogon_networks":false,"block_public_networks":true,"block_public_networks_extended":true,"byName":"vtnet0"},{"byOrder":1}]}]}`
+	if string(b) != want {
+		t.Errorf("JSON : %s", b)
+	}
+	var d Declaration
+	if err := json.Unmarshal(b, &d); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range [][]ifsel.Request{p.Cloison.Requests(), d.Requests()} {
+		if len(r) != 2 || r[0].Selector.String() != "byName:vtnet0" || r[0].Blocks.Refused() != "PUBLIC PUBLIC_EXT" ||
+			r[1].Selector.String() != "byOrder:1" || r[1].Blocks.Refused() != "BOGON" {
+			t.Errorf("demandes : %+v", r)
+		}
+	}
+	for _, bad := range []string{`{"byOrder":0,"block_lan":true}`, `{"block_bogon_networks":true}`, `{"byOrder":0,"block_bogon_networks":"x"}`} {
+		if err := json.Unmarshal([]byte(bad), &Interface{}); err == nil {
+			t.Errorf("%s : admis", bad)
+		}
 	}
 }

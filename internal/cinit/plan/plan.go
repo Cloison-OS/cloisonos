@@ -12,6 +12,7 @@
 package plan
 
 import (
+	"encoding/json"
 	"errors"
 	"net/netip"
 	"path"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/Cloison-OS/cloisonos/internal/cinit/ifsel"
 	"github.com/Cloison-OS/cloisonos/internal/naming"
+	"github.com/Cloison-OS/cloisonos/internal/netclass"
 )
 
 // Tailles maximales des données d'entrée et du plan.
@@ -138,9 +140,53 @@ type Declaration struct {
 
 // Enclave est une Enclave déclarée : interfaces à rattacher, tunnels à transmettre à l'API.
 type Enclave struct {
-	Name       string           `json:"name"`
-	Interfaces []ifsel.Selector `json:"interfaces,omitempty"`
-	Tunnels    []Tunnel         `json:"tunnels,omitempty"`
+	Name       string      `json:"name"`
+	Interfaces []Interface `json:"interfaces,omitempty"`
+	Tunnels    []Tunnel    `json:"tunnels,omitempty"`
+}
+
+// Interface est une interface à rattacher : son sélecteur et ses cases. En JSON, un seul
+// objet, comme dans la déclaration : {"byOrder": 0, "block_private_networks": true}.
+type Interface struct {
+	Selector ifsel.Selector
+	Blocks   netclass.Blocks
+}
+
+// MarshalJSON réunit le sélecteur et les cases.
+func (i Interface) MarshalJSON() ([]byte, error) {
+	m := map[string]any{}
+	for _, v := range []any{i.Selector, i.Blocks} {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(b, &m); err != nil {
+			return nil, err
+		}
+	}
+	return json.Marshal(m)
+}
+
+// UnmarshalJSON sépare les cases du sélecteur, seul autre champ admis.
+func (i *Interface) UnmarshalJSON(b []byte) error {
+	*i = Interface{}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(b, &m); err != nil {
+		return err
+	}
+	for k, v := range m {
+		if f := i.Blocks.Field(k); f != nil {
+			if err := json.Unmarshal(v, f); err != nil {
+				return err
+			}
+			delete(m, k)
+		}
+	}
+	rest, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(rest, &i.Selector)
 }
 
 // Tunnel est une déclaration de tunnel, appliquée par l'API.
@@ -153,8 +199,8 @@ type Tunnel struct {
 func (d *Declaration) Requests() []ifsel.Request {
 	var out []ifsel.Request
 	for _, e := range d.Enclaves {
-		for _, s := range e.Interfaces {
-			out = append(out, ifsel.Request{Enclave: e.Name, Selector: s})
+		for _, i := range e.Interfaces {
+			out = append(out, ifsel.Request{Enclave: e.Name, Selector: i.Selector, Blocks: i.Blocks})
 		}
 	}
 	return out
@@ -470,8 +516,8 @@ func (d *Declaration) Validate() error {
 		if len(e.Interfaces) > MaxInterfaces || len(e.Tunnels) > MaxTunnels {
 			return &Error{Code: "enclave_too_large"}
 		}
-		for _, s := range e.Interfaces {
-			if err := s.Validate(); err != nil {
+		for _, i := range e.Interfaces {
+			if err := i.Selector.Validate(); err != nil {
 				return &Error{Code: err.Error()}
 			}
 		}

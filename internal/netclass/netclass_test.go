@@ -139,12 +139,12 @@ func checkTable(t *testing.T, s *Set, c Class) {
 
 func TestTables(t *testing.T) {
 	for name, ch := range map[string][]Change{
-		"origine":             nil,
-		"vides":               {{Name: "SYS_BOGON_DENY", Members: []string{}}, {Name: "NET_PRIVATE", Members: []string{}}},
-		"nombreux CIDR":       {{Name: "NET_BOGON", Members: long(0)}},
-		"public et privé":     {{Name: "SYS_PUBLIC_DENY", Members: []string{"NET_PUBLIC", "NET_PRIVATE"}}},
-		"public sans calcul":  {{Name: "SYS_PUBLIC_DENY", Members: []string{"RFC_1918"}}},
-		"plus de public v4":   {{Name: "NET_BOGON", Members: []string{"0.0.0.0/1"}}, {Name: "NET_PRIVATE", Members: []string{"RFC_1918"}}},
+		"origine":            nil,
+		"vides":              {{Name: "SYS_BOGON_DENY", Members: []string{}}, {Name: "NET_PRIVATE", Members: []string{}}},
+		"nombreux CIDR":      {{Name: "NET_BOGON", Members: long(0)}},
+		"public et privé":    {{Name: "SYS_PUBLIC_DENY", Members: []string{"NET_PUBLIC", "NET_PRIVATE"}}},
+		"public sans calcul": {{Name: "SYS_PUBLIC_DENY", Members: []string{"RFC_1918"}}},
+		"plus de public v4":  {{Name: "NET_BOGON", Members: []string{"0.0.0.0/1"}}, {Name: "NET_PRIVATE", Members: []string{"RFC_1918"}}},
 		"CIDR partout": {{Name: "NET_PRIVATE", Members: []string{"10.0.0.0/8"}}, {Name: "NET_PRIVATE_EXT", Members: []string{"RFC_6598", "9.9.9.0/24"}},
 			{Name: "SYS_PRIVATE_DENY", Members: []string{"NET_PRIVATE", "8.8.4.0/24"}}, {Name: "SYS_PUBLIC_DENY", Members: []string{"NET_PUBLIC", "10.1.0.0/16"}}},
 		"non spécifiée seule": {{Name: "SYS_PUBLIC_DENY", Members: []string{"NET_PUBLIC", "::1/128", "0.0.0.1/32", "0.0.0.2/31", "0.0.0.4/30"}}},

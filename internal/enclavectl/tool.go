@@ -792,7 +792,43 @@ func (t *Tool) observe(ctx context.Context, old *enclavestate.File) error {
 	if err := t.write(st); err != nil {
 		return err
 	}
+	if p != nil {
+		if err := t.publish(p, st); err != nil {
+			return err
+		}
+	}
 	return bad
+}
+
+// networkFile : filtrage publié, à côté de l'état.
+func (t *Tool) networkFile() string {
+	return filepath.Join(filepath.Dir(t.StateFile), filepath.Base(enclavestate.NetworkPath))
+}
+
+// publish écrit pour l'API la configuration en vigueur, les cases déclarées et les règles
+// des Enclaves en place, dans l'ordre d'évaluation.
+func (t *Tool) publish(p *plan, st *enclavestate.File) error {
+	pol := t.policy()
+	n := &enclavestate.Network{Version: enclavestate.Version, UpdatedAt: st.UpdatedAt, BootID: st.BootID, Applied: pol.Config(),
+		Interfaces: []enclavestate.NetworkInterface{}, Rules: []enclavestate.Rule{}}
+	for _, e := range []*enclave{&p.Mgmt, &p.Edge} {
+		for _, pt := range e.Ports {
+			n.Interfaces = append(n.Interfaces, enclavestate.NetworkInterface{Name: pt.Name, Enclave: e.ID, Declared: pt.Declared})
+		}
+		if s, ok := st.Find(e.Name); !ok || s.Status != enclavestate.Up {
+			continue
+		}
+		rules := p.ruleset(e, pol, tunnelrules.DefaultAnchorLimit).Rules
+		for _, sec := range sectionOrder {
+			for _, r := range rules {
+				if r.Section == sec {
+					n.Rules = append(n.Rules, enclavestate.Rule{Enclave: e.ID, Section: string(sec), Origin: string(r.Origin),
+						Reason: r.Reason, Interface: r.Interface, Text: r.Text})
+				}
+			}
+		}
+	}
+	return enclavestate.WriteNetwork(t.networkFile(), n)
 }
 
 func prior(old *enclavestate.File, name string) (enclavestate.Enclave, bool) {
@@ -968,6 +1004,10 @@ func (t *Tool) state() *enclavestate.File {
 }
 
 func (t *Tool) writeFailed(causes map[string]string) error {
+	// Aucune Enclave en place, donc aucune règle.
+	if err := os.Remove(t.networkFile()); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	st := t.state()
 	for i, n := range []string{enclavestate.Mgmt, enclavestate.Edge} {
 		st.Enclaves = append(st.Enclaves, enclavestate.Enclave{ID: uint32(i + 1), Name: n, Status: enclavestate.Failed,
@@ -1001,7 +1041,7 @@ func (t *Tool) write(st *enclavestate.File) error {
 }
 
 // Rulesets rend les jeux pf que donnent l'attribution et la configuration enregistrée, sans
-// rien toucher. Configuration refusée : jeux d'origine, avec l'erreur.
+// rien toucher. Configuration refusée : jeux de la dernière valide, avec l'erreur.
 func (t *Tool) Rulesets() ([]*Ruleset, error) {
 	af, err := cinit.LoadAssignments(t.StateDir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -1014,9 +1054,9 @@ func (t *Tool) Rulesets() ([]*Ruleset, error) {
 	if err != nil {
 		return nil, err
 	}
-	pol, err := netclass.Load(t.Config)
+	pol, from, err := netclass.Recall(t.Config, filepath.Join(t.StateDir, LastConfig))
 	if err != nil {
-		err = fmt.Errorf("configuration enregistrée refusée, valeurs d'origine : %w", err)
+		err = fmt.Errorf("configuration enregistrée refusée, règles tirées de « %s » : %w", from, err)
 	}
 	var out []*Ruleset
 	for _, e := range p.enclaves() {

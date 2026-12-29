@@ -64,6 +64,16 @@ func (b Blocks) Refuses(c Class) bool {
 	return c == Bogon
 }
 
+// Effective rend les cinq cases avec leur valeur, défauts compris.
+func (b Blocks) Effective() Blocks {
+	var out Blocks
+	for _, c := range Classes() {
+		v := b.Refuses(c)
+		*out.of(c) = &v
+	}
+	return out
+}
+
 // Refused rend les classes refusées, séparées par des espaces (audit).
 func (b Blocks) Refused() string {
 	var out []string

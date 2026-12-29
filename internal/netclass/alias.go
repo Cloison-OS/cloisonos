@@ -8,7 +8,7 @@
 // classe, SYS_…_DENY ce qu'une case refuse.
 //
 // Le paquet ne fait que calculer : cloison-enclave en tire les tables pf au démarrage et
-// à chaque contrôle ; l'API et la CLI s'en serviront pour valider et afficher.
+// à chaque contrôle ; l'API s'en sert pour valider, afficher et appliquer.
 package netclass
 
 import (
@@ -153,13 +153,22 @@ var (
 	ErrTooLong     = errors.New("trop de préfixes pour une classe")
 )
 
-// refused désigne l'alias fautif, et le membre s'il y en a un.
-func refused(alias, member string, err error) error {
-	if member == "" {
-		return fmt.Errorf("%.40q : %w", alias, err)
-	}
-	return fmt.Errorf("%.40q, membre %.50q : %w", alias, member, err)
+// Refusal désigne l'alias fautif, et le membre s'il y en a un.
+type Refusal struct {
+	Alias, Member string
+	Err           error
 }
+
+func (r *Refusal) Error() string {
+	if r.Member == "" {
+		return fmt.Sprintf("%.40q : %v", r.Alias, r.Err)
+	}
+	return fmt.Sprintf("%.40q, membre %.50q : %v", r.Alias, r.Member, r.Err)
+}
+
+func (r *Refusal) Unwrap() error { return r.Err }
+
+func refused(alias, member string, err error) error { return &Refusal{alias, member, err} }
 
 // Reserved dit si un nom est réservé à la plateforme : préfixes RFC_, NET_ et SYS_, sans
 // tenir compte de la casse, et tout nom sans minuscule.
@@ -364,6 +373,12 @@ func (s *Set) exceptions(name string) []netip.Prefix {
 		out = append(out, subtract(p, s.groups[name])...)
 	}
 	return merge(out)
+}
+
+// Public dit si une adresse est publique : dans aucun groupe ni aucun alias RFC.
+func (s *Set) Public(a netip.Addr) bool {
+	a = a.Unmap().WithZone("")
+	return !slices.ContainsFunc(s.named, func(p netip.Prefix) bool { return p.Contains(a) })
 }
 
 // unspecified désigne 0.0.0.0/32 et ::/128 : pf les ignore dans une table, sans erreur, et

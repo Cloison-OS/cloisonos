@@ -5,10 +5,12 @@ package tunnelrules
 import (
 	"errors"
 	"flag"
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -197,6 +199,40 @@ func TestInjectionNom(t *testing.T) {
 	}
 	if !tableRe.MatchString(r.Tunnels[0].Overload) {
 		t.Errorf("table overload : %q", r.Tunnels[0].Overload)
+	}
+}
+
+// Chaque règle pass finit par la marque, sans quoi le filtrage Ethernet de l'Enclave
+// retient tout ce qu'elle admet ; la redirection ne dispense jamais du filtrage.
+func TestMarque(t *testing.T) {
+	var ts []Tunnel
+	for i, tr := range []Transport{UDP, TCP} {
+		ts = append(ts,
+			Tunnel{ID: uint32(10 + i), UUID: fmt.Sprintf("00000000-0000-4000-8000-0000000000%d", 10+i), Name: "site", Role: SiteToSite, Transport: tr, Local: local, Remote: []string{"192.0.2.1"}},
+			Tunnel{ID: uint32(20 + i), UUID: fmt.Sprintf("00000000-0000-4000-8000-0000000000%d", 20+i), Name: "nomades", Role: Nomad, Transport: tr, Local: local, Remote: []string{"*"}})
+	}
+	ts[3].PortForward = 443
+	er, err := Generate(edge, ts, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, tr := range er.Tunnels {
+		for _, r := range append(slices.Clone(tr.Rules), tr.ProbeRules...) {
+			pass := strings.HasPrefix(r.Text, "pass ")
+			if pass != strings.HasSuffix(r.Text, " tag ENCLAVE") {
+				t.Errorf("tunnel %d : %q", tr.ParentID, r.Text)
+			}
+			if strings.HasPrefix(r.Text, "rdr pass") {
+				t.Errorf("tunnel %d : redirection sans filtrage : %q", tr.ParentID, r.Text)
+			}
+			if pass {
+				n++
+			}
+		}
+	}
+	if n != 13 {
+		t.Errorf("%d règles pass vues, 13 attendues", n)
 	}
 }
 

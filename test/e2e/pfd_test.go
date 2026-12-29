@@ -8,8 +8,9 @@
 //
 //	E2E_HELPERS=/chemin/helpers (compilé) go test -tags e2e -count=1 -run TestPfd -v ./test/e2e
 //
-// Le module pf est chargé s'il ne l'est pas, sans activer le filtrage. Le test
-// n'écrit que sous l'ancre cloison/enclaves/64999 et la vide à la fin.
+// Le test crée une jail VNET nommée « edge », avec son propre pf, et la supprime à la
+// fin ; il échoue si une jail de ce nom existe déjà. Le module pf est chargé s'il ne
+// l'est pas ; le pf de l'hôte n'est ni activé ni modifié, ce que le test vérifie.
 //
 // cloison-pfd ne sert que l'utilisateur de l'API : le test, en root, relance donc
 // son propre binaire sous un compte sans privilège (TestPfdChild), qui joue l'API
@@ -51,13 +52,35 @@ const (
 	pu4     = "f1e2d3c4-b5a6-4978-8a9b-0c1d2e3f4a5b" // site, TCP, IPv6, pair nommé
 )
 
-// Enclave et Perimeter de test : identifiants hors de toute plage réelle du banc.
-var pfdEnclave = tunnelrules.Enclave{ID: 64999, UUID: "5d0c7a1e-9b2f-4c3d-8e4a-6f1b2c3d4e5f", Name: "e2e", DefaultPerimeter: 64998}
+// Seule Enclave que sert cloison-pfd : edge (ADR-0025, ADR-0034).
+var pfdEnclave = tunnelrules.Enclave{ID: 2, UUID: "5d0c7a1e-9b2f-4c3d-8e4a-6f1b2c3d4e5f", Name: "edge", DefaultPerimeter: 1}
 
 const (
-	pfdTun   = "cloison/enclaves/64999/tunnels/"
-	pfdProbe = "cloison/enclaves/64999/perimeters/64998/probes/"
+	pfdTun   = "cloison/enclaves/2/tunnels/"
+	pfdProbe = "cloison/enclaves/2/perimeters/1/probes/"
 )
+
+// Jeu principal réduit d'edge : une classe par interface d'essai et le point d'appel
+// des tunnels. pf n'a pas besoin que wan0 existe.
+const pfdMain = `set state-policy if-bound
+set limit anchors 700
+table <IF_PUBLIC_wan0> persist { }
+table <IF_BOGON_wan0> persist { }
+rdr-anchor "cloison/enclaves/2/tunnels/*"
+block drop all
+block in log quick on wan0 from <IF_PUBLIC_wan0> to any label "class:wan0:PUBLIC"
+block in log quick on wan0 from <IF_BOGON_wan0> to any label "class:wan0:BOGON"
+anchor "cloison/enclaves/2/tunnels/*"
+`
+
+func pfdClass(prefixes ...string) []pfd.ClassEntry {
+	var es []pfd.ClassEntry
+	for _, s := range prefixes {
+		p, not := strings.CutPrefix(s, "!")
+		es = append(es, pfd.ClassEntry{Prefix: netip.MustParsePrefix(p), Not: not})
+	}
+	return es
+}
 
 func pfdTunnels() []tunnelrules.Tunnel {
 	l4, l6 := netip.MustParseAddr("198.51.100.1"), netip.MustParseAddr("2001:db8::1")
@@ -133,11 +156,14 @@ func TestPfdChild(t *testing.T) {
 			var pe *pfd.Error
 			for anchor, text := range map[string]string{
 				pfdTun + "41":                   "pass in quick all\n",
-				pfdTun + "42":                   "pass in quick inet proto esp from any to 198.51.100.1 keep state\n",
+				pfdTun + "42":                   "pass in quick inet proto esp from any to 198.51.100.1 keep state tag ENCLAVE\n",
+				pfdTun + "44":                   "pass in quick inet proto esp from any to 198.51.100.1 keep state (source-track rule, max-src-states 32) max-pkt-rate 1000/1\n",
+				pfdTun + "43":                   "rdr pass inet proto tcp from any to 198.51.100.1 port 443 -> 198.51.100.1 port 4500\n",
 				pfdProbe + "41":                 "pass out quick all\n",
-				"cloison/enclaves/64999":        "pass in quick inet proto icmp from any to 203.0.113.254 icmp-type echoreq keep state max-pkt-rate 100/1\n",
-				"cloison/e2e/tunnel/" + pu1:     "pass in quick inet proto esp from any to 198.51.100.1 keep state (source-track rule, max-src-states 32) max-pkt-rate 1000/1\n",
-				"cloison/enclaves/2/tunnels/01": "pass in quick inet proto icmp from any to 203.0.113.254 icmp-type echoreq keep state max-pkt-rate 100/1\n",
+				"cloison/enclaves/2":            "pass in quick inet proto icmp from any to 203.0.113.254 icmp-type echoreq keep state max-pkt-rate 100/1 tag ENCLAVE\n",
+				"cloison/e2e/tunnel/" + pu1:     "pass in quick inet proto esp from any to 198.51.100.1 keep state (source-track rule, max-src-states 32) max-pkt-rate 1000/1 tag ENCLAVE\n",
+				"cloison/enclaves/1/tunnels/41": "pass in quick inet proto esp from any to 198.51.100.1 keep state (source-track rule, max-src-states 32) max-pkt-rate 1000/1 tag ENCLAVE\n",
+				"cloison/enclaves/2/tunnels/01": "pass in quick inet proto icmp from any to 203.0.113.254 icmp-type echoreq keep state max-pkt-rate 100/1 tag ENCLAVE\n",
 			} {
 				if e := client.Load(ctx, anchor, text); !errors.As(e, &pe) || !pe.Refused {
 					err = fmt.Errorf("%s : %q non refusé (%v)", anchor, text, e)
@@ -146,6 +172,19 @@ func TestPfdChild(t *testing.T) {
 			if e := client.Flush(ctx, pfdTun+"*"); !errors.As(e, &pe) || !pe.Refused {
 				err = fmt.Errorf("vidage par motif non refusé (%v)", e)
 			}
+			if e := client.SetClass(ctx, 1, "wan0", pfd.Bogon, nil); !errors.As(e, &pe) || !pe.Refused {
+				err = fmt.Errorf("classe d'une autre Enclave non refusée (%v)", e)
+			}
+			if e := client.SetClass(ctx, 2, "wan1", pfd.Bogon, nil); !errors.As(e, &pe) || !pe.Refused {
+				err = fmt.Errorf("classe d'une interface inconnue non refusée (%v)", e)
+			}
+		case "class":
+			err = client.SetClass(ctx, 2, "wan0", pfd.Bogon, pfdClass("0.0.0.0/8", "::ffff:0:0/96", "2001:db8::/32"))
+			if err == nil {
+				err = client.SetClass(ctx, 2, "wan0", pfd.Public, pfdClass("0.0.0.0/0", "::/0", "!10.0.0.0/8", "!fc00::/7"))
+			}
+		case "unclass":
+			err = client.SetClass(ctx, 2, "wan0", pfd.Public, nil)
 		case "limit":
 			err = client.LimitAnchors(ctx, 1024)
 		case "remove":
@@ -166,13 +205,22 @@ func TestPfd(t *testing.T) {
 	if os.Geteuid() != 0 || helpers == "" {
 		t.Skip("à lancer en root avec E2E_HELPERS")
 	}
-	pfctl := func(args ...string) string {
+	hostpf := func(args ...string) string {
 		out, _ := exec.Command("/sbin/pfctl", args...).Output()
 		return string(out)
 	}
+	pfctl := func(args ...string) string {
+		out, _ := exec.Command("/usr/sbin/jexec", append([]string{"edge", "/sbin/pfctl"}, args...)...).Output()
+		return string(out)
+	}
+	host := func() string { return hostpf("-sr") + hostpf("-sA") + hostpf("-sT") + hostpf("-sm") }
 	lines := func(s string) int { return strings.Count(s, "\n") }
-	table := func(anchor, name string) string {
-		return strings.Join(strings.Fields(pfctl("-a", anchor, "-t", name, "-T", "show")), " ")
+	table := func(anchor, name string) string { // anchor vide : jeu principal
+		args := []string{"-t", name, "-T", "show"}
+		if anchor != "" {
+			args = append([]string{"-a", anchor}, args...)
+		}
+		return strings.Join(strings.Fields(pfctl(args...)), " ")
 	}
 	limit := func() string {
 		for _, l := range strings.Split(pfctl("-sm"), "\n") {
@@ -189,7 +237,11 @@ func TestPfd(t *testing.T) {
 	}
 
 	run(t, "", "kldload", "-n", "pf")
-	limit0 := limit()
+	host0 := host()
+	run(t, "", "jail", "-c", "name=edge", "path=/", "vnet", "persist", "securelevel=1", "children.max=0")
+	t.Cleanup(func() { _ = exec.Command("/usr/sbin/jail", "-r", "edge").Run() })
+	run(t, pfdMain, "jexec", "edge", "pfctl", "-q", "-f", "-")
+	main0 := pfctl("-sr")
 	_ = os.RemoveAll(pfdDir)
 	if err := os.Mkdir(pfdDir, 0o755); err != nil {
 		t.Fatal(err)
@@ -203,16 +255,6 @@ func TestPfd(t *testing.T) {
 	t.Cleanup(func() {
 		_ = helper.Process.Kill()
 		_, _ = helper.Process.Wait()
-		for _, a := range anchors {
-			for _, w := range []string{"rules", "nat", "Tables"} {
-				_ = exec.Command("/sbin/pfctl", "-q", "-a", a, "-F", w).Run()
-			}
-		}
-		if limit0 != "" {
-			c := exec.Command("/sbin/pfctl", "-m", "-O", "-f", "-")
-			c.Stdin = strings.NewReader("set limit anchors " + limit0 + "\n")
-			_ = c.Run()
-		}
 		_ = os.RemoveAll(pfdDir)
 	})
 	for i := 0; ; i++ {
@@ -306,6 +348,13 @@ func TestPfd(t *testing.T) {
 	count("site UDP : règles après les refus", lines(pfctl("-a", t1, "-sr")), 6)
 	count("nomade UDP : règles après les refus", lines(pfctl("-a", t2, "-sr")), 3)
 
+	order("class")
+	check("classe Bogon", table("", "IF_BOGON_wan0"), "0.0.0.0/8 ::ffff:0.0.0.0/96 2001:db8::/32")
+	check("classe Public", table("", "IF_PUBLIC_wan0"), "0.0.0.0/0 !10.0.0.0/8 ::/0 !fc00::/7")
+	order("unclass")
+	check("classe Public décochée", table("", "IF_PUBLIC_wan0"), "")
+
+	check("limite des ancres du jeu principal", limit(), "700")
 	order("limit")
 	check("limite des ancres", limit(), "1024")
 
@@ -314,4 +363,6 @@ func TestPfd(t *testing.T) {
 	for _, a := range anchors {
 		count("vidage de "+a, lines(pfctl("-a", a, "-sr"))+lines(pfctl("-a", a, "-sn"))+lines(pfctl("-a", a, "-sT")), 0)
 	}
+	check("jeu principal d'edge", pfctl("-sr"), main0)
+	check("pf de l'hôte", host(), host0)
 }

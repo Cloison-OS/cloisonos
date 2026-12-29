@@ -53,6 +53,11 @@ const (
 	maxTableLen = 31 // PF_TABLE_NAME_SIZE (32) moins le NUL final
 )
 
+// PassTag marque les paquets admis par une règle pass. Le filtrage Ethernet de
+// l'Enclave ne laisse sortir que les paquets marqués (ADR-0034, révision du
+// 2026-12-29) ; cloison-pfd refuse une règle pass sans cette marque.
+const PassTag = "ENCLAVE"
+
 // MaxAnchorLen : longueur maximale du chemin d'une ancre chargée par pfctl -a, qui
 // copie le chemin entier dans un nom de 64 octets (PF_ANCHOR_NAME_SIZE). Relevé
 // sur FreeBSD 15.2 : à 64 caractères, « pfctl: pfctl_rules: strlcpy ».
@@ -216,8 +221,8 @@ func (e Enclave) ProbesAnchor() string {
 // EnclaveRules est le résultat pour une Enclave.
 type EnclaveRules struct {
 	Enclave Enclave
-	// Hooks : à placer dans le jeu de règles principal de l'Enclave, avant les
-	// règles saisies, pour que les ancres automatiques soient évaluées d'abord.
+	// Hooks : à placer dans le jeu de règles principal de l'Enclave, après les
+	// classes d'adresses (ADR-0037) et avant les règles saisies.
 	Hooks []string
 	// ProbeHooks : idem, dans le jeu de règles du Perimeter default.
 	ProbeHooks []string
@@ -332,8 +337,8 @@ func Generate(enclave Enclave, tunnels []Tunnel, opt Options) (*EnclaveRules, er
 		tr.Rules = tunnelRules(p.t, tr, lim)
 		tr.ProbeRules = []Rule{{
 			Description: "Sonde : echo-request vers " + probe.String() + ", trafic déchiffré, débit limité",
-			Text: fmt.Sprintf("pass in quick inet proto icmp from any to %s icmp-type echoreq keep state max-pkt-rate %d/%d",
-				probe, lim.ProbeMaxPktRate, lim.ProbePktRateSecs),
+			Text: fmt.Sprintf("pass in quick inet proto icmp from any to %s icmp-type echoreq keep state max-pkt-rate %d/%d tag %s",
+				probe, lim.ProbeMaxPktRate, lim.ProbePktRateSecs, PassTag),
 		}}
 		out.Tunnels = append(out.Tunnels, tr)
 	}
@@ -473,6 +478,7 @@ func tunnelRules(t Tunnel, tr TunnelRules, lim Limits) []Rule {
 	from := "any"
 	var rs []Rule
 	add := func(d, f string, a ...any) { rs = append(rs, Rule{d, fmt.Sprintf(f, a...)}) }
+	pass := func(d, f string, a ...any) { add(d, "pass "+f+" tag "+PassTag, a...) }
 
 	if tr.Alias != "" {
 		from = "<" + tr.Alias + ">"
@@ -506,16 +512,16 @@ func tunnelRules(t Tunnel, tr TunnelRules, lim Limits) []Rule {
 	}
 	switch t.Transport {
 	case UDP:
-		add("ESP entrant", "pass in quick %s proto esp from %s to %s keep state%s%s", af, from, l, st, rate)
-		add("IKE entrant (UDP 500 et 4500)", "pass in quick %s proto udp from %s to %s port { %d %d } keep state%s%s", af, from, l, portIKE, portNATT, st, rate)
+		pass("ESP entrant", "in quick %s proto esp from %s to %s keep state%s%s", af, from, l, st, rate)
+		pass("IKE entrant (UDP 500 et 4500)", "in quick %s proto udp from %s to %s port { %d %d } keep state%s%s", af, from, l, portIKE, portNATT, st, rate)
 		if t.Role == SiteToSite {
-			add("ESP sortant vers le pair", "pass out quick %s proto esp from %s to %s keep state", af, l, from)
-			add("IKE sortant vers le pair", "pass out quick %s proto udp from %s to %s port { %d %d } keep state", af, l, from, portIKE, portNATT)
+			pass("ESP sortant vers le pair", "out quick %s proto esp from %s to %s keep state", af, l, from)
+			pass("IKE sortant vers le pair", "out quick %s proto udp from %s to %s port { %d %d } keep state", af, l, from, portIKE, portNATT)
 		}
 	case TCP:
-		add("IKE et ESP sur TCP entrants (RFC 9329, port 4500)", "pass in quick %s proto tcp from %s to %s port %d flags S/SA keep state%s%s", af, from, l, portTCPIKE, st, rate)
+		pass("IKE et ESP sur TCP entrants (RFC 9329, port 4500)", "in quick %s proto tcp from %s to %s port %d flags S/SA keep state%s%s", af, from, l, portTCPIKE, st, rate)
 		if t.Role == SiteToSite {
-			add("IKE et ESP sur TCP sortants vers le pair", "pass out quick %s proto tcp from %s to %s port %d flags S/SA keep state", af, l, from, portTCPIKE)
+			pass("IKE et ESP sur TCP sortants vers le pair", "out quick %s proto tcp from %s to %s port %d flags S/SA keep state", af, l, from, portTCPIKE)
 		}
 	}
 	return rs

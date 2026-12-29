@@ -765,7 +765,7 @@ func TestAutomatic(t *testing.T) {
 		{ID: 41, UUID: u1, Kind: "tunnel", Name: "paris-lyon", Enclave: enc, Objects: []tunnelapply.Object{
 			{Kind: "alias", Name: "tun_paris_lyon", Anchor: "cloison/enclaves/2/tunnels/41", ManagedBy: u1, ManagedByID: 41,
 				ReadOnly: true, Entries: []string{"192.0.2.0/28"}},
-			{Kind: "rule", Name: "pass in quick inet proto esp from <tun_paris_lyon> to 198.51.100.1 keep state",
+			{Kind: "rule", Name: "pass in quick inet proto esp from <tun_paris_lyon> to 198.51.100.1 keep state tag ENCLAVE",
 				Description: "ESP entrant", Anchor: "cloison/enclaves/2/tunnels/41", ManagedBy: u1, ManagedByID: 41, ReadOnly: true}}},
 		{ID: 43, UUID: u2, Kind: "tunnel", Name: "nomades", Enclave: enc, Any: true, Objects: []tunnelapply.Object{}},
 	}}

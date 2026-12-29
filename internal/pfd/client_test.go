@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-const anchor = "cloison/edge/tunnel/0b6f2c1e-4d3a-4f5b-9c2d-1e0f3a4b5c6d"
+const anchor = "cloison/enclaves/2/tunnels/41"
 
 func TestEncode(t *testing.T) {
 	b, err := Encode("pass in\n", "LOAD", anchor)
@@ -64,6 +64,44 @@ func TestPrefixes(t *testing.T) {
 	}
 }
 
+func entry(s string) ClassEntry {
+	p, not := strings.CutPrefix(s, "!")
+	return ClassEntry{Prefix: netip.MustParsePrefix(p), Not: not}
+}
+
+func TestClassText(t *testing.T) {
+	for _, c := range []struct {
+		class   Class
+		entries []string
+		want    string // "refus" : refusé
+	}{
+		{Private, nil, ""},
+		{Private, []string{"10.0.0.0/8", "fc00::/7"}, "10.0.0.0/8\nfc00::/7\n"},
+		{Private, []string{"10.1.2.3/8"}, "10.0.0.0/8\n"},
+		{Public, []string{"0.0.0.0/0", "::/0", "!10.0.0.0/8"}, "0.0.0.0/0\n::/0\n!10.0.0.0/8\n"},
+		// Forme attendue par le helper pour les adresses IPv4 logées dans IPv6.
+		{Bogon, []string{"::ffff:0:0/96", "::/128", "::102:304/128"}, "::ffff:0.0.0.0/96\n::/128\n::102:304/128\n"},
+		{Private, []string{"!10.0.0.0/8"}, "refus"},
+		{PublicExtended, []string{"0.0.0.0/0"}, "refus"},
+		{Public, []string{"!::/0"}, "refus"},
+		{Public, []string{"10.0.0.0/8", "!10.0.0.0/8"}, "refus"},
+		{Private, []string{"10.0.0.0/8", "10.9.0.0/8"}, "refus"},
+		{"AUTRE", nil, "refus"},
+	} {
+		var es []ClassEntry
+		for _, s := range c.entries {
+			es = append(es, entry(s))
+		}
+		got, err := ClassText(c.class, es)
+		if (err != nil) != (c.want == "refus") || (err == nil && got != c.want) {
+			t.Errorf("%s %v : %q %v", c.class, c.entries, got, err)
+		}
+	}
+	if _, err := ClassText(Private, []ClassEntry{{}}); err == nil {
+		t.Error("préfixe nul accepté")
+	}
+}
+
 // fake joue cloison-pfd : il lit la requête jusqu'à la demi-fermeture, la rend à
 // l'essai et répond.
 func fake(t *testing.T, answer string) (string, <-chan string) {
@@ -104,6 +142,8 @@ func TestClient(t *testing.T) {
 		{func() error { return c.Replace(ctx, anchor, "tun_a", "192.0.2.0/24\n") }, "REPLACE " + anchor + " tun_a\n192.0.2.0/24\n"},
 		{func() error { return c.Expire(ctx, anchor, "ovl_a", 3600) }, "EXPIRE " + anchor + " ovl_a 3600\n"},
 		{func() error { return c.LimitAnchors(ctx, 1024) }, "LIMIT anchors 1024\n"},
+		{func() error { return c.SetClass(ctx, 2, "vtnet0", Private, []ClassEntry{entry("10.0.0.0/8")}) }, "CLASS 2 vtnet0 PRIVATE\n10.0.0.0/8\n"},
+		{func() error { return c.SetClass(ctx, 2, "vtnet0", Bogon, nil) }, "CLASS 2 vtnet0 BOGON\n"},
 	}
 	for _, s := range steps {
 		if err := s.call(); err != nil {
@@ -117,6 +157,17 @@ func TestClient(t *testing.T) {
 	var e *Error
 	if err := c.Flush(ctx, anchor+"\nx"); !errors.As(err, &e) || !e.Refused {
 		t.Errorf("champ invalide : %v", err)
+	}
+	for name, err := range map[string]error{
+		"interface trop longue":      c.SetClass(ctx, 2, "abcdefghijklmn99", Private, nil),
+		"interface vide":             c.SetClass(ctx, 2, "", Private, nil),
+		"interface avec une espace":  c.SetClass(ctx, 2, "vt net0", Private, nil),
+		"route par défaut en privé":  c.SetClass(ctx, 2, "vtnet0", Private, []ClassEntry{entry("::/0")}),
+		"classe d'un autre alphabet": c.SetClass(ctx, 2, "vtnet0", "private", nil),
+	} {
+		if !errors.As(err, &e) || !e.Refused {
+			t.Errorf("%s : %v", name, err)
+		}
 	}
 	select {
 	case g := <-got:

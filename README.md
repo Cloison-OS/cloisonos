@@ -217,9 +217,9 @@ Paquet `internal/netclass` (ADR-0037, révision du 2026-12-29). Chaque interface
 | `block_private_networks_extended` | `false` | `SYS_PRIVATE_DENY_EXT` | `PRIVATE_EXT` |
 | `block_bogon_networks` | `true` | `SYS_BOGON_DENY` | `BOGON` |
 
-- **Alias** : `SYS_…_DENY` → `NET_…` → `RFC_…`, valeurs d'origine compilées. `RFC_…` et `NET_PUBLIC` (calculé) ne se modifient pas. Un alias n'emploie que son étage et ceux du dessous ; seul `NET_BOGON` reçoit des préfixes ; seul `SYS_PUBLIC_DENY` peut contenir `NET_PUBLIC`.
+- **Alias** : `SYS_…_DENY` → `NET_…` → `RFC_…`, valeurs d'origine compilées. `RFC_…` et `NET_PUBLIC` (calculé) ne se modifient pas. Un alias n'emploie que son étage et ceux du dessous ; les alias modifiables `NET_…` et `SYS_…_DENY` reçoivent aussi des préfixes ; seul `SYS_PUBLIC_DENY` peut contenir `NET_PUBLIC`.
 - **`RFC_4291_RESERVED`** : tout l'IPv6 hors de `2000::/3` qui n'est dans aucun autre alias `RFC_…`. Il est calculé à la compilation, et membre de `NET_BOGON`.
-- **Refusés** : préfixe non canonique, `0.0.0.0/0`, `::/0` et tout groupe qui couvre une famille entière, boucle, nom réservé (préfixes `RFC_`, `NET_`, `SYS_`, noms sans minuscule), membre inconnu ou en double, plus de 1 000 membres.
+- **Refusés** : préfixe non canonique, `0.0.0.0/0`, `::/0` et tout groupe qui couvre une famille entière, boucle, nom réservé (préfixes `RFC_`, `NET_`, `SYS_`, noms sans minuscule), membre inconnu ou en double, plus de 1 000 membres, plus de 64 Kio de préfixes pour une classe. `0.0.0.0/32` et `::/128` seuls sont refusés aussi : pf ne les enregistre pas dans une table, sans le signaler ; saisir un préfixe plus large, comme `0.0.0.0/8` ou `::/127`.
 - **Table de `PUBLIC`** : `0.0.0.0/0`, `::/0`, puis `!` devant ce qui n'est pas public ; pf retient le préfixe le plus précis. Les autres tables n'ont que des préfixes.
 
 **Priorité d'une case** : configuration enregistrée, puis déclaration `cloison:` (`interfaces.json`), puis défaut. Une case absente laisse parler la suivante.

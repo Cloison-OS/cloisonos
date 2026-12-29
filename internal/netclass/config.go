@@ -51,7 +51,7 @@ func (Config) Schema() schema.Object {
 func (Change) Schema() schema.Object {
 	return schema.Object{Name: "AliasChange", Description: "Membres d'un alias modifiable.", Fields: map[string]schema.Field{
 		"name": {Description: "Nom de l'alias.", MinLength: 1, MaxLength: 31},
-		"members": {Description: "Noms d'alias, ou préfixes canoniques pour NET_BOGON.", MaxItems: MaxMembers,
+		"members": {Description: "Noms d'alias ou préfixes canoniques.", MaxItems: MaxMembers,
 			Items: &schema.Field{MinLength: 1, MaxLength: 50}},
 	}}
 }

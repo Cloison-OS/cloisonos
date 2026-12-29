@@ -50,6 +50,10 @@ const netPublic = "NET_PUBLIC"
 // MaxMembers borne les membres d'un alias.
 const MaxMembers = 1000
 
+// MaxTable borne la table d'une classe, en octets de Lines : le corps d'une requête de
+// cloison-pfd.
+const MaxTable = 64 << 10
+
 // Alias est un groupe de réseaux de la plateforme.
 type Alias struct {
 	Name        string
@@ -145,6 +149,8 @@ var (
 	ErrTooWide     = errors.New("couvre toute une famille d'adresses")
 	ErrLoop        = errors.New("boucle entre groupes")
 	ErrTooMany     = errors.New("trop de membres")
+	ErrUnspecified = errors.New("adresse non spécifiée seule, que pf n'enregistre pas")
+	ErrTooLong     = errors.New("trop de préfixes pour une classe")
 )
 
 // refused désigne l'alias fautif, et le membre s'il y en a un.
@@ -236,6 +242,11 @@ func New(changes []Change) (*Set, error) {
 		}
 	}
 	s.named = merge(s.named)
+	for _, c := range Classes() {
+		if len(s.Table(c).Lines()) > MaxTable {
+			return nil, refused(c.Deny(), "", ErrTooLong)
+		}
+	}
 	return s, nil
 }
 
@@ -248,16 +259,15 @@ func (s *Set) checkMembers(c Change) error {
 		}
 		seen[m] = true
 		if strings.ContainsRune(m, '/') {
-			// Seul NET_BOGON reçoit des préfixes saisis directement.
-			if c.Name != "NET_BOGON" {
-				return refused(c.Name, m, ErrMember)
-			}
 			p, err := netip.ParsePrefix(m)
 			if err != nil || p.Masked() != p || p.String() != m || p.Addr().Is4In6() {
 				return refused(c.Name, m, ErrPrefix)
 			}
 			if p.Bits() == 0 {
 				return refused(c.Name, m, ErrTooWide)
+			}
+			if unspecified(p) {
+				return refused(c.Name, m, ErrUnspecified)
 			}
 			continue
 		}
@@ -356,7 +366,12 @@ func (s *Set) exceptions(name string) []netip.Prefix {
 	return merge(out)
 }
 
-// Table rend le contenu de la table pf d'une classe cochée.
+// unspecified désigne 0.0.0.0/32 et ::/128 : pf les ignore dans une table, sans erreur, et
+// le contrôle y verrait un écart permanent. Un préfixe plus large les couvre.
+func unspecified(p netip.Prefix) bool { return p.IsSingleIP() && p.Addr().IsUnspecified() }
+
+// Table rend le contenu de la table pf d'une classe cochée. Une exclusion réduite à
+// l'adresse non spécifiée est omise : cette source est alors refusée avec les publiques.
 func (s *Set) Table(c Class) Table {
 	name := c.Deny()
 	var out Table
@@ -375,7 +390,7 @@ func (s *Set) Table(c Class) Table {
 		}
 		out = append(out, Entry{Prefix: all})
 		for _, p := range except {
-			if p.Addr().Is4() == all.Addr().Is4() {
+			if p.Addr().Is4() == all.Addr().Is4() && !unspecified(p) {
 				out = append(out, Entry{Prefix: p, Not: true})
 			}
 		}

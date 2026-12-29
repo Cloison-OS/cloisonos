@@ -124,6 +124,9 @@ func checkTable(t *testing.T, s *Set, c Class) {
 			t.Errorf("%s : %s non canonique, ou présent deux fois", c, e)
 		}
 		seen[e.Prefix] = true
+		if unspecified(e.Prefix) {
+			t.Errorf("%s : pf n'enregistre pas %s", c, e)
+		}
 		if c != Public && (e.Not || e.Prefix.Bits() == 0) {
 			t.Errorf("%s : %s réservé à PUBLIC", c, e)
 		}
@@ -135,17 +138,16 @@ func checkTable(t *testing.T, s *Set, c Class) {
 }
 
 func TestTables(t *testing.T) {
-	var many []string
-	for i := range MaxMembers {
-		many = append(many, fmt.Sprintf("2a01:%x:ffff:ffff:ffff:ffff:ffff:%x/128", 0x1000+i*7, 0x1000+i*2))
-	}
 	for name, ch := range map[string][]Change{
 		"origine":             nil,
 		"vides":               {{Name: "SYS_BOGON_DENY", Members: []string{}}, {Name: "NET_PRIVATE", Members: []string{}}},
-		"nombreux CIDR":       {{Name: "NET_BOGON", Members: many}},
+		"nombreux CIDR":       {{Name: "NET_BOGON", Members: long(0)}},
 		"public et privé":     {{Name: "SYS_PUBLIC_DENY", Members: []string{"NET_PUBLIC", "NET_PRIVATE"}}},
 		"public sans calcul":  {{Name: "SYS_PUBLIC_DENY", Members: []string{"RFC_1918"}}},
 		"plus de public v4":   {{Name: "NET_BOGON", Members: []string{"0.0.0.0/1"}}, {Name: "NET_PRIVATE", Members: []string{"RFC_1918"}}},
+		"CIDR partout": {{Name: "NET_PRIVATE", Members: []string{"10.0.0.0/8"}}, {Name: "NET_PRIVATE_EXT", Members: []string{"RFC_6598", "9.9.9.0/24"}},
+			{Name: "SYS_PRIVATE_DENY", Members: []string{"NET_PRIVATE", "8.8.4.0/24"}}, {Name: "SYS_PUBLIC_DENY", Members: []string{"NET_PUBLIC", "10.1.0.0/16"}}},
+		"non spécifiée seule": {{Name: "SYS_PUBLIC_DENY", Members: []string{"NET_PUBLIC", "::1/128", "0.0.0.1/32", "0.0.0.2/31", "0.0.0.4/30"}}},
 		"CIDR dans un public": {{Name: "NET_BOGON", Members: []string{"RFC_1122", "8.8.8.0/24"}}, {Name: "SYS_PUBLIC_DENY", Members: []string{"NET_PUBLIC", "NET_BOGON"}}},
 	} {
 		s, err := New(ch)
@@ -160,6 +162,9 @@ func TestTables(t *testing.T) {
 			}
 			tb := s.Table(c)
 			for _, a := range samples(s, 100) {
+				if c == Public && a.IsUnspecified() {
+					continue // exclusion parfois omise, voir Table
+				}
 				if tb.Contains(a) != inAny(got, a) {
 					t.Fatalf("%s, %s : table et alias diffèrent sur %s", name, c, a)
 				}
@@ -179,11 +184,36 @@ func TestTables(t *testing.T) {
 			t.Errorf("ULA retirée de NET_PRIVATE : dans %s", c)
 		}
 	}
+	// Un préfixe saisi dans SYS_…_DENY est refusé sans changer de groupe ; dans NET_…, il
+	// quitte les adresses publiques.
+	s, err := New([]Change{{Name: "SYS_PRIVATE_DENY", Members: []string{"10.0.0.0/8", "8.8.8.0/24"}}, {Name: "NET_PRIVATE_EXT", Members: []string{"9.9.9.0/24"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		a    string
+		c    Class
+		want bool
+	}{{"10.1.1.1", Private, true}, {"192.168.1.1", Private, false}, {"8.8.8.8", Private, true}, {"8.8.8.8", Public, true},
+		{"9.9.9.9", PrivateExt, true}, {"9.9.9.9", Public, false}} {
+		if s.Table(c.c).Contains(netip.MustParseAddr(c.a)) != c.want {
+			t.Errorf("%s dans %s : attendu %v", c.a, c.c, c.want)
+		}
+	}
 	// Une plage bogon ajoutée n'est plus publique.
 	s, _ = New([]Change{{Name: "NET_BOGON", Members: []string{"8.8.8.0/24"}}})
 	if a := netip.MustParseAddr("8.8.8.8"); s.Table(Public).Contains(a) || !s.Table(Bogon).Contains(a) {
 		t.Error("CIDR ajouté à NET_BOGON : encore public")
 	}
+}
+
+// long rend MaxMembers préfixes parmi les plus longs à écrire, disjoints d'un n à l'autre.
+func long(n int) []string {
+	var out []string
+	for i := range MaxMembers {
+		out = append(out, fmt.Sprintf("2a0%d:%x:ffff:ffff:ffff:ffff:ffff:%x/128", n+1, 0x1000+i*7, 0x1000+i*2))
+	}
+	return out
 }
 
 func TestRefusals(t *testing.T) {
@@ -212,8 +242,11 @@ func TestRefusals(t *testing.T) {
 		{[]Change{{"NET_BOGON", []string{"::ffff:10.0.0.0/104"}}}, ErrPrefix},
 		{[]Change{{"NET_BOGON", []string{"!8.8.8.0/24"}}}, ErrPrefix},
 		{[]Change{{"NET_BOGON", []string{"8.8.8.0/24 }"}}}, ErrPrefix},
-		{[]Change{{"NET_PRIVATE", []string{"8.8.8.0/24"}}}, ErrMember},
-		{[]Change{{"SYS_BOGON_DENY", []string{"8.8.8.0/24"}}}, ErrMember},
+		{[]Change{{"NET_PRIVATE", []string{"0.0.0.0/32"}}}, ErrUnspecified},
+		{[]Change{{"SYS_BOGON_DENY", []string{"::/128"}}}, ErrUnspecified},
+		{[]Change{{"SYS_PRIVATE_DENY", []string{"0.0.0.0/1", "128.0.0.0/1"}}}, ErrTooWide},
+		{[]Change{{"RFC_1918", []string{"10.0.0.0/8"}}}, ErrNotEditable},
+		{[]Change{{"NET_PRIVATE", long(0)}, {"NET_BOGON", long(1)}}, ErrTooLong},
 		{[]Change{{"NET_BOGON", []string{"SYS_BOGON_DENY"}}}, ErrMember},
 		{[]Change{{"SYS_BOGON_DENY", []string{"NET_PUBLIC"}}}, ErrMember},
 		{[]Change{{"SYS_BOGON_DENY", []string{"SYS_PUBLIC_DENY"}}}, ErrMember},

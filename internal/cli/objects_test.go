@@ -92,6 +92,15 @@ func TestEnclaveAndInterface(t *testing.T) {
 	}
 }
 
+func TestBlockNames(t *testing.T) {
+	fields := (netclass.Blocks{}).Schema().Fields
+	for _, n := range blockNames {
+		if _, ok := fields[n]; !ok || len(fields) != len(blockNames) {
+			t.Errorf("%s : cases de la CLI et de l'API différentes", n)
+		}
+	}
+}
+
 func TestSelectorText(t *testing.T) {
 	for raw, want := range map[string]string{
 		`{"by_order":0}`: "byOrder: 0", `{"by_name":"vtnet1"}`: "byName: vtnet1", `{"by_mac":"52:54:00:12:34:57"}`: "byMAC: 52:54:00:12:34:57",

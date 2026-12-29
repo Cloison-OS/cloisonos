@@ -8,13 +8,13 @@ import (
 	"flag"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"text/tabwriter"
 	"time"
 
 	"github.com/Cloison-OS/cloisonos/internal/apiclient"
 	"github.com/Cloison-OS/cloisonos/internal/naming"
-	"github.com/Cloison-OS/cloisonos/internal/netclass"
 )
 
 var objectUsage = map[string]string{
@@ -128,7 +128,7 @@ func parseBlocks(args []string) (map[string]bool, error) {
 	out := map[string]bool{}
 	for _, s := range args {
 		name, v, _ := strings.Cut(s, "=")
-		if new(netclass.Blocks).Field(name) == nil || (v != "true" && v != "false") {
+		if !slices.Contains(blockNames, name) || (v != "true" && v != "false") {
 			return nil, errors.New("case attendue sous la forme block_…=true ou block_…=false")
 		}
 		if _, dup := out[name]; dup {
@@ -259,7 +259,8 @@ func (a *app) rules(ctx context.Context, token string) error {
 	return nil
 }
 
-// blockNames : cases, dans l'ordre d'affichage.
+// blockNames : cases, dans l'ordre d'affichage. netclass n'est pas importé : il ne compile
+// pas pour Windows.
 var blockNames = []string{"block_public_networks", "block_public_networks_extended", "block_private_networks",
 	"block_private_networks_extended", "block_bogon_networks"}
 

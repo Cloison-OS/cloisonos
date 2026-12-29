@@ -10,6 +10,7 @@ import (
 	"github.com/Cloison-OS/cloisonos/internal/authd"
 	"github.com/Cloison-OS/cloisonos/internal/enclaves"
 	"github.com/Cloison-OS/cloisonos/internal/naming"
+	"github.com/Cloison-OS/cloisonos/internal/netclass"
 	"github.com/Cloison-OS/cloisonos/internal/openapi"
 	"github.com/Cloison-OS/cloisonos/internal/schema"
 	"github.com/Cloison-OS/cloisonos/internal/status"
@@ -44,6 +45,8 @@ type route struct {
 	// query : paramètres de requête admis (queryParams) ; tout autre reçoit 400
 	// invalid_parameter, à déclarer dans errors.
 	query []string
+	// conditional : modification qui exige If-Match, déclaré dans la spécification.
+	conditional bool
 	// anonymous : prototype du corps rendu sans session (optional) ; others : autres
 	// réponses qui ne sont pas des erreurs RFC 9457, par statut.
 	anonymous any
@@ -85,6 +88,9 @@ func (rt route) codes() []string {
 	}
 	if len(rt.params()) > 0 {
 		set[apiv0.CodeInvalidReference], set[apiv0.CodeReservedName], set[apiv0.CodeNotFound] = true, true, true
+	}
+	if rt.conditional {
+		set[apiv0.CodePreconditionRequired], set[apiv0.CodePreconditionFailed] = true, true
 	}
 	for _, c := range rt.errors {
 		set[c] = true
@@ -139,6 +145,7 @@ const (
 	tagStatus    = "status"
 	tagAutomatic = "automatic"
 	tagEnclaves  = "enclaves"
+	tagNetwork   = "network"
 	tagSpec      = "openapi"
 )
 
@@ -197,7 +204,8 @@ var routes = []route{
 	{method: "GET", path: apiv0.PathInterfaces, id: "listInterfaces", tag: tagEnclaves,
 		summary: "Interfaces",
 		description: "Interfaces de toutes les Enclaves, liens entre Enclaves compris, triées par nom. Lecture seule. Sans constat " +
-			"depuis le démarrage, les interfaces ne sont pas connues : 503 enclaves_unavailable, jamais une liste vide.",
+			"depuis le démarrage, les interfaces ne sont pas connues : 503 enclaves_unavailable, jamais une liste vide. " +
+			"spec manque si les cases ne sont pas connues.",
 		session: (*Server).listInterfaces, status: http.StatusOK, response: interfaceList{}, okDesc: "Interfaces.",
 		query: []string{paramLimit, paramCursor}, errors: []string{apiv0.CodeInvalidParameter, apiv0.CodeEnclavesUnavailable}},
 	{method: "GET", path: apiv0.PathInterface, id: "getInterface", tag: tagEnclaves,
@@ -205,18 +213,46 @@ var routes = []route{
 		description: "Interface désignée par son nom ou son UUID (forme longue ou courte). Une interface n'a pas d'identifiant " +
 			"numérique : cette forme, bien écrite, reçoit 404. UUID sans correspondance : 404 si toutes les Enclaves sont en place " +
 			"et l'UUID de toutes les interfaces connu, 503 enclaves_unavailable sinon.",
-		session: (*Server).getInterface, status: http.StatusOK, response: enclaves.Interface{}, okDesc: "Interface.",
-		errors: []string{apiv0.CodeInvalidParameter, apiv0.CodeEnclavesUnavailable}},
+		session: (*Server).getInterface, status: http.StatusOK, response: enclaves.Interface{}, okDesc: "Interface ; ETag si spec y est.",
+		headers: []string{hdrETag},
+		errors:  []string{apiv0.CodeInvalidParameter, apiv0.CodeEnclavesUnavailable}},
+	{method: "PATCH", path: apiv0.PathInterface, id: "updateInterface", tag: tagNetwork,
+		summary: "Régler les cases d'une interface",
+		description: "Classes de sources que l'interface refuse en entrée (ADR-0037). Une case absente du corps garde sa valeur. " +
+			"La configuration est enregistrée, puis appliquée ; cocher une case coupe les connexions qu'elle refuse. " +
+			applyDescription + " Avertissements sans blocage : status.warnings.",
+		session: (*Server).patchInterface, request: interfacePatch{}, maxBody: MaxObjectBody, conditional: true,
+		status: http.StatusOK, response: enclaves.Interface{}, okDesc: "Interface modifiée.", headers: []string{hdrETag},
+		query: []string{paramDryRun}, errors: []string{apiv0.CodeInvalidParameter, apiv0.CodeReadOnly, apiv0.CodeEnclavesUnavailable, apiv0.CodeConfigUnavailable}},
+	{method: "GET", path: apiv0.PathAliases, id: "listAliases", tag: tagNetwork,
+		summary: "Alias d'une Enclave",
+		description: "Alias lisibles depuis l'Enclave, triés par nom. Ceux de la plateforme (RFC_…, NET_…, SYS_…) sont à system et " +
+			"partagés : les autres Enclaves les lisent sans pouvoir les modifier.",
+		session: (*Server).listAliases, status: http.StatusOK, response: aliasList{}, okDesc: "Alias.",
+		query: []string{paramLimit, paramCursor}, errors: []string{apiv0.CodeInvalidParameter, apiv0.CodeEnclavesUnavailable, apiv0.CodeConfigUnavailable}},
+	{method: "GET", path: apiv0.PathAlias, id: "getAlias", tag: tagNetwork,
+		summary:     "Un alias",
+		description: "Alias désigné par son nom. Ceux de la plateforme n'ont ni UUID ni identifiant : ces formes, bien écrites, reçoivent 404.",
+		session:     (*Server).getAlias, status: http.StatusOK, response: alias{}, okDesc: "Alias.", headers: []string{hdrETag},
+		errors: []string{apiv0.CodeInvalidParameter, apiv0.CodeEnclavesUnavailable, apiv0.CodeConfigUnavailable}},
+	{method: "PATCH", path: apiv0.PathAlias, id: "updateAlias", tag: tagNetwork,
+		summary: "Modifier un alias",
+		description: "Remplace tous les membres (spec), ou revient aux valeurs d'origine (reset) : l'un des deux. Seuls les groupes " +
+			"NET_… et SYS_…, hors NET_PUBLIC, se modifient, depuis system. " + applyDescription,
+		session: (*Server).patchAlias, request: aliasPatch{}, maxBody: MaxObjectBody, conditional: true,
+		status: http.StatusOK, response: alias{}, okDesc: "Alias modifié.", headers: []string{hdrETag},
+		query: []string{paramDryRun}, errors: []string{apiv0.CodeInvalidParameter, apiv0.CodeReadOnly, apiv0.CodeEnclavesUnavailable, apiv0.CodeConfigUnavailable}},
 	{method: "GET", path: apiv0.PathAutomatic, id: "listAutomatic", tag: tagAutomatic,
 		summary:     "Objets automatiques de toutes les Enclaves",
-		description: "Alias et règles en lecture seule, regroupés par parent (ADR-0034). Aucun paramètre de requête admis.",
+		description: "Alias et règles en lecture seule, regroupés par parent (ADR-0034), et règles de chaque Enclave (rules). Aucun paramètre de requête admis.",
 		session:     (*Server).automatic, status: http.StatusOK, response: automaticResponse{}, okDesc: "Objets automatiques.",
-		errors: []string{apiv0.CodeInvalidParameter}},
+		errors: []string{apiv0.CodeInvalidParameter, apiv0.CodeEnclavesUnavailable}},
 	{method: "GET", path: apiv0.PathEnclaveAutomatic, id: "listEnclaveAutomatic", tag: tagAutomatic,
-		summary:     "Objets automatiques d'une Enclave",
-		description: "Enclave désignée par son nom, son UUID (forme longue ou courte) ou son identifiant numérique (A32.1).",
-		session:     (*Server).automatic, status: http.StatusOK, response: automaticResponse{}, okDesc: "Objets automatiques.",
-		errors: []string{apiv0.CodeInvalidParameter}},
+		summary: "Objets automatiques d'une Enclave",
+		description: "Enclave désignée par son nom, son UUID (forme longue ou courte) ou son identifiant numérique (A32.1). " +
+			"rules : ses règles, dans l'ordre d'évaluation.",
+		session: (*Server).automatic, status: http.StatusOK, response: automaticResponse{}, okDesc: "Objets automatiques.",
+		errors: []string{apiv0.CodeInvalidParameter, apiv0.CodeEnclavesUnavailable}},
 	{method: "GET", path: apiv0.PathTunnelAutomatic, id: "listTunnelAutomatic", tag: tagAutomatic,
 		summary:     "Objets automatiques d'un tunnel",
 		description: "Enclave et tunnel désignés chacun par son nom, son UUID ou son identifiant numérique (A32.1).",
@@ -229,9 +265,16 @@ var routes = []route{
 		session: (*Server).spec, status: http.StatusOK, response: openAPIDocument{}, okDesc: "Spécification OpenAPI 3.1."},
 }
 
+const applyDescription = "status.application dit où en est l'application : un échec n'annule pas la modification, il est rejoué. " +
+	"?dry_run=true contrôle tout sans rien écrire."
+
+// aliasPattern : nom d'un alias de la plateforme.
+const aliasPattern = `^[A-Z][A-Z0-9_]{0,30}$`
+
 // Paramètres de chemin et désignation qu'ils admettent (A32.1 à A32.4).
 var pathParams = map[string]pathParam{
 	"enclave": {"AnchorRef", "Enclave : nom, UUID (forme longue ou courte, casse indifférente) ou identifiant numérique (0 à 65 535)."},
+	"alias":   {"AliasRef", "Alias : nom."},
 	"interface": {"ObjectRef", "Interface : nom, UUID (forme longue ou courte, casse indifférente) ou identifiant numérique " +
 		"(0 à 4 294 967 295)."},
 	"tunnel": {"AnchorRef", "Tunnel de l'Enclave : nom, UUID (forme longue ou courte, casse indifférente) ou identifiant numérique (0 à 65 535)."},
@@ -244,6 +287,7 @@ type pathParam struct{ schema, desc string }
 const (
 	paramLimit  = "limit"
 	paramCursor = "cursor"
+	paramDryRun = "dry_run" // de toute écriture (A32)
 )
 
 var queryParams = map[string]*openapi.Parameter{
@@ -252,6 +296,8 @@ var queryParams = map[string]*openapi.Parameter{
 	paramCursor: {Name: paramCursor, In: "query", Description: "Page suivante : next_cursor de la page précédente. Opaque ; " +
 		"reste juste si la collection change entre deux pages.",
 		Schema: &schema.Schema{Type: "string", Pattern: schema.Base64URLPattern, MinLength: 1, MaxLength: maxCursor}},
+	paramDryRun: {Name: paramDryRun, In: "query", Description: "true : tout est contrôlé, rien n'est écrit ni appliqué.",
+		Schema: &schema.Schema{Type: "boolean", Default: false}},
 }
 
 // refSchema : schéma d'une désignation (identifiant de 0 à maxID), depuis les motifs
@@ -324,7 +370,77 @@ func (automaticResponse) Schema() schema.Object {
 	return schema.Object{Name: "AutomaticList", Description: "Objets automatiques, regroupés par parent.",
 		Fields: map[string]schema.Field{
 			"parents": {Description: "Parents, triés par identifiant numérique.", MaxItems: 65536},
+			"rules": {Description: "Règles que la plateforme pose dans chaque Enclave en place, dans l'ordre d'évaluation ; absent " +
+				"pour un tunnel, et si l'outil de création n'a rien publié depuis le démarrage.", MaxItems: 65536},
 		}}
+}
+
+func (automaticRule) Schema() schema.Object {
+	return schema.Object{Name: "AutomaticRule", Description: "Règle pf automatique, en lecture seule.",
+		Fields: map[string]schema.Field{
+			"enclave":   {Description: "Enclave de la règle."},
+			"order":     {Description: "Rang dans le jeu de l'Enclave.", Min: schema.Int(1)},
+			"section":   {Description: "ether : filtrage Ethernet ; nat ; filter : filtrage IP. Évaluées dans cet ordre.", Enum: []string{"ether", "nat", "filter"}},
+			"origin":    {Description: "Ce qui a produit la règle : liste ouverte."},
+			"reason":    {Description: "Raison de la règle, pour un humain."},
+			"interface": {Description: "Interface qu'elle vise ; absente si elle vaut pour toutes."},
+			"text":      {Description: "Texte pf."},
+			"read_only": {Description: "Toujours vrai."},
+		}}
+}
+
+func (alias) Schema() schema.Object {
+	return schema.Object{Name: "Alias", Description: "Groupe de réseaux (ADR-0037).",
+		Fields: map[string]schema.Field{
+			"name":        {Description: "Nom de l'alias.", Pattern: aliasPattern},
+			"description": {Description: "Description."},
+			"shared":      {Description: "Alias de system, lisible depuis toutes les Enclaves."},
+			"read_only":   {Description: "Non modifiable, du moins depuis l'Enclave désignée."},
+			"spec":        {Description: "Ce qui se modifie."},
+			"status":      {Description: "Constat."},
+		}}
+}
+
+func (aliasSpec) Schema() schema.Object {
+	return schema.Object{Name: "AliasSpec", Description: "Contenu d'un alias.", Fields: map[string]schema.Field{
+		"members": {Description: "Noms d'alias ou préfixes ; vide pour un alias calculé.", MaxItems: netclass.MaxMembers},
+	}}
+}
+
+func (aliasStatus) Schema() schema.Object {
+	return schema.Object{Name: "AliasStatus", Description: "Constat sur un alias.", Fields: map[string]schema.Field{
+		"computed": {Description: "Contenu déduit des autres alias (NET_PUBLIC)."},
+		"modified": {Description: "Des membres ont été enregistrés ; reset les efface."},
+		"application": {Description: "Application de la configuration dans edge, toutes interfaces confondues ; absent d'un alias non " +
+			"modifiable, d'un essai (dry_run), et si les interfaces ne sont pas connues."},
+	}}
+}
+
+func (aliasList) Schema() schema.Object {
+	return schema.Object{Name: "AliasList", Description: "Alias, triés par nom.", Fields: map[string]schema.Field{
+		"items":       {Description: "Alias de la page.", MaxItems: maxLimit},
+		"next_cursor": nextCursorField,
+	}}
+}
+
+func (aliasPatch) Schema() schema.Object {
+	return schema.Object{Name: "AliasPatch", Description: "Modification d'un alias : spec, ou reset à true.", Fields: map[string]schema.Field{
+		"spec":  {Description: "Nouveau contenu."},
+		"reset": {Description: "true : retour aux valeurs d'origine."},
+	}}
+}
+
+func (aliasPatchSpec) Schema() schema.Object {
+	return schema.Object{Name: "AliasPatchSpec", Description: "Nouveau contenu d'un alias.", Fields: map[string]schema.Field{
+		"members": {Description: "Tous les membres : noms d'alias du même étage ou d'un étage inférieur, ou préfixes canoniques.",
+			MaxItems: netclass.MaxMembers, Items: &schema.Field{MinLength: 1, MaxLength: 50}},
+	}}
+}
+
+func (interfacePatch) Schema() schema.Object {
+	return schema.Object{Name: "InterfacePatch", Description: "Modification d'une interface.", Fields: map[string]schema.Field{
+		"spec": {Description: "Cases à régler, une au moins ; une case absente garde sa valeur."},
+	}}
 }
 
 // openAPIDocument : corps de GET /api/v0/openapi.json, ce document lui-même.

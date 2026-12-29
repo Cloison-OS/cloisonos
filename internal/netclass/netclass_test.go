@@ -305,8 +305,7 @@ func TestBlocks(t *testing.T) {
 
 func TestLoad(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "network.json")
-	origin := OriginPolicy().Aliases.Table(Bogon).Lines()
-	if p, err := Load(path); err != nil || p.Blocks("vtnet0", Blocks{}).Refused() != "BOGON" {
+	if p, err := Load(path); !errors.Is(err, os.ErrNotExist) || p != nil {
 		t.Fatalf("absente : %v", err)
 	}
 	write := func(s string) {
@@ -358,7 +357,7 @@ func TestLoad(t *testing.T) {
 	for name, s := range bad {
 		write(s)
 		p, err := Load(path)
-		if err == nil || p == nil || p.Aliases.Table(Bogon).Lines() != origin || p.Blocks("vtnet0", Blocks{}).Refused() != "BOGON" {
+		if err == nil || p != nil || errors.Is(err, os.ErrNotExist) {
 			t.Errorf("%s : %v", name, err)
 		}
 	}
@@ -404,4 +403,97 @@ func FuzzParse(f *testing.F) {
 			checkTable(t, p.Aliases, c)
 		}
 	})
+}
+
+// Refusée ou disparue, la configuration laisse place à la dernière valide ; aux valeurs
+// d'origine seulement s'il n'y en a jamais eu.
+func TestRecall(t *testing.T) {
+	dir := t.TempDir()
+	path, last := filepath.Join(dir, "network.json"), filepath.Join(dir, "last.json")
+	const saved = `{"version":1,"interfaces":[{"name":"vtnet0","blocks":{"block_private_networks":true}}]}`
+	check := func(name string, from Source, failed bool, refused string) {
+		t.Helper()
+		p, got, err := Recall(path, last)
+		if p == nil || got != from || (err != nil) != failed || p.Blocks("vtnet0", Blocks{}).Refused() != refused {
+			t.Fatalf("%s : %s, %v", name, got, err)
+		}
+	}
+	write := func(path, s string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(s), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check("jamais écrite", FromOrigin, false, "BOGON")
+	write(path, "{")
+	check("refusée, aucune valide", FromOrigin, true, "BOGON")
+	write(path, saved)
+	check("valide", FromFile, false, "PRIVATE BOGON")
+	write(last, saved)
+	write(path, "{")
+	check("refusée", FromLast, true, "PRIVATE BOGON")
+	os.Remove(path)
+	check("disparue", FromLast, true, "PRIVATE BOGON")
+	write(last, "{")
+	check("les deux refusées", FromOrigin, true, "BOGON")
+}
+
+func TestConfigEdit(t *testing.T) {
+	yes, no := true, false
+	c := OriginPolicy().Config()
+	c.SetAlias("NET_BOGON", []string{})
+	c.SetBlocks("vtnet0", Blocks{Private: &yes})
+	c.SetBlocks("vtnet0", Blocks{Bogon: &no})
+	b, p, err := c.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if q, err := Parse(b); err != nil || q.Aliases.Table(Bogon).Lines() != "" || p.Aliases.Table(Bogon).Lines() != "" {
+		t.Errorf("alias vidé : %v", err)
+	}
+	if got := p.Blocks("vtnet0", Blocks{}).Refused(); got != "PRIVATE" {
+		t.Errorf("cases : %s", got)
+	}
+	d := p.Config()
+	d.SetAlias("NET_BOGON", nil)
+	d.SetBlocks("vtnet0", Blocks{Private: &no})
+	if len(d.Aliases) != 0 || len(p.Config().Aliases) != 1 || p.Config().Interfaces[0].Blocks.Refused() != "PRIVATE" {
+		t.Error("retour à l'origine, ou copie partagée")
+	}
+	d.SetAlias("NET_PRIVATE", []string{"NET_PRIVATE_EXT"})
+	d.SetAlias("NET_PRIVATE_EXT", []string{"NET_PRIVATE"})
+	var r *Refusal
+	if _, _, err := d.Encode(); !errors.As(err, &r) || !errors.Is(err, ErrLoop) {
+		t.Errorf("boucle : %v", err)
+	}
+}
+
+func TestPublic(t *testing.T) {
+	s := Origin()
+	for a, want := range map[string]bool{"8.8.8.8": true, "::ffff:8.8.8.8": true, "2606:4700::1": true, "10.0.3.15": false,
+		"100.64.0.1": false, "fe80::1%vtnet0": false, "192.0.2.1": false, "2002::1": false} {
+		if got := s.Public(netip.MustParseAddr(a)); got != want {
+			t.Errorf("%s : %v", a, got)
+		}
+	}
+}
+
+// Pair d'un tunnel dans une classe refusée (ADR-0037, § 2), même en partie.
+func TestPeerRefused(t *testing.T) {
+	yes, no := true, false
+	p := OriginPolicy()
+	for _, c := range []struct {
+		blocks Blocks
+		peer   string
+		want   Class
+	}{
+		{Blocks{}, "8.8.8.8/32", ""}, {Blocks{Public: &yes}, "8.8.8.8/32", Public}, {Blocks{Public: &yes}, "10.1.0.0/16", ""},
+		{Blocks{Private: &yes}, "10.1.0.0/16", Private}, {Blocks{Private: &yes}, "8.0.0.0/6", Private}, {Blocks{}, "10.1.0.0/16", ""},
+		{Blocks{Private: &yes}, "fd00::1/128", Private}, {Blocks{}, "192.0.2.1/32", Bogon}, {Blocks{Bogon: &no}, "192.0.2.1/32", ""},
+		{Blocks{PrivateExt: &yes}, "100.64.1.0/24", PrivateExt},
+	} {
+		if got := p.PeerRefused(c.blocks, netip.MustParsePrefix(c.peer)); got != c.want {
+			t.Errorf("%s (%s) : %q", c.peer, c.blocks.Refused(), got)
+		}
+	}
 }

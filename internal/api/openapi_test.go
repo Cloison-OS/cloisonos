@@ -138,7 +138,7 @@ func TestSpecRoutesReachHandlers(t *testing.T) {
 		rel := strings.TrimPrefix(path, apiv0.Base)
 		op := get(d, "paths", rel, strings.ToLower(method))
 		sec, _ := get(op, "security").([]any)
-		concrete := strings.NewReplacer("{enclave}", "edge", "{tunnel}", "1", "{interface}", "vtnet1").Replace(path)
+		concrete := strings.NewReplacer("{enclave}", "edge", "{tunnel}", "1", "{interface}", "vtnet1", "{alias}", "NET_BOGON").Replace(path)
 		w := hz.do(method, concrete, "", "")
 		var p apiv0.Problem
 		_ = json.Unmarshal(w.Body.Bytes(), &p)

@@ -37,6 +37,9 @@ const (
 	SectionFilter Section = "filter" // filtrage IP
 )
 
+// sectionOrder : ordre d'écriture, et d'évaluation.
+var sectionOrder = []Section{SectionEther, SectionNAT, SectionFilter}
+
 // Origin dit quel parent a produit une règle.
 type Origin string
 
@@ -104,7 +107,7 @@ func (r *Ruleset) text(contents bool) string {
 		}
 		b.WriteString(" }\n")
 	}
-	for _, s := range []Section{SectionEther, SectionNAT, SectionFilter} {
+	for _, s := range sectionOrder {
 		for _, l := range r.Rules {
 			if l.Section == s {
 				b.WriteString(l.Text + "\n")

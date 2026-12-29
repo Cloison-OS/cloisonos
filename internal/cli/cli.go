@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 // Package cli porte la CLI cloison minimale (squelette v0, cloisonos#21) :
-// login, whoami, status, enclave, interface, logout, forget-root, profile. Lecture seule, aucune commande de configuration.
+// login, whoami, status, enclave, interface, alias, logout,
+// forget-root, profile. Seules commandes de configuration : alias set, alias reset et
+// interface set (ADR-0037).
 //
 // Session (ADR-0018, révision du 2026-12-24) : « cloison login » ouvre la session
 // et range son jeton dans un fichier propre à l'utilisateur (paquet tokenstore) ;
@@ -80,8 +82,9 @@ Commandes :
   whoami    compte, second facteur et expiration de la session
   status    état de l'appliance, en lecture seule ; « cloison -public status » :
             état de santé seul, sans session
-  enclave   Enclaves, en lecture seule : list, show <Enclave>
-  interface interfaces réseau, en lecture seule : list, show <interface>
+  enclave   Enclaves : list, show <Enclave>, rules <Enclave>
+  interface interfaces réseau : list, show <interface>, set <interface> <case>=true|false…
+  alias     groupes de réseaux : list, show, set, reset (« cloison alias -h »)
   logout    révoque la session et supprime son jeton
   forget-root
             oublie la racine enregistrée pour cette API (et sa session locale)
@@ -134,7 +137,12 @@ type app struct {
 	public  bool // status sans session
 	stdin   bool
 	timeout time.Duration
-	object  string // enclave show, interface show : désignation ; vide : list
+	object  string          // enclave, interface, alias : désignation ; vide : list
+	action  string          // list, show, rules, set, reset
+	enc     string          // alias : Enclave d'où il est vu
+	members []string        // alias set
+	blocks  map[string]bool // interface set
+	dry     bool            // set, reset : essai, rien n'est écrit
 
 	name            string             // profil en vigueur ; vide : aucun (premier contact)
 	prof            tokenstore.Profile // son contenu
@@ -166,7 +174,7 @@ func Run(e Env) int {
 		caFile  = fs.String("ca", e.Getenv("CLOISON_CA"), "racine de l'appliance en PEM (root.crt, profil), au lieu de -fingerprint ou avec lui (ou CLOISON_CA)")
 		server  = fs.String("server-name", e.Getenv("CLOISON_SERVER_NAME"), "nom vérifié dans le certificat de l'API, si -api n'en est pas un (ou CLOISON_SERVER_NAME)")
 		user    = fs.String("user", e.Getenv("CLOISON_USER"), "compte local (ou CLOISON_USER ; à défaut, le compte du profil ; demandé sinon)")
-		asJSON  = fs.Bool("json", false, "réponses de whoami, status, enclave, interface, profile list et profile show en JSON")
+		asJSON  = fs.Bool("json", false, "réponses de whoami, status, enclave, interface, alias, profile list et profile show en JSON")
 		public  = fs.Bool("public", false, "status : état de santé minimal, sans session ni identifiants")
 		timeout = fs.Duration("timeout", 30*time.Second, "délai d'une requête")
 	)
@@ -180,7 +188,7 @@ func Run(e Env) int {
 		return ExitUsage
 	}
 	a.json, a.public, a.timeout, a.user = *asJSON, *public, *timeout, *user
-	object := fs.Arg(0) == "enclave" || fs.Arg(0) == "interface"
+	object := fs.Arg(0) == "enclave" || fs.Arg(0) == "interface" || fs.Arg(0) == "alias"
 	if fs.NArg() == 0 || (fs.Arg(0) != "profile" && !object && fs.NArg() != 1) {
 		fs.Usage()
 		return ExitUsage
@@ -194,7 +202,7 @@ func Run(e Env) int {
 		fs.Usage()
 		return ExitOK
 	case "login", "whoami", "status", "logout", "forget-root", "profile":
-	case "enclave", "interface":
+	case "enclave", "interface", "alias":
 		if err := a.parseObject(cmd, fs.Args()[1:]); err != nil {
 			if errors.Is(err, flag.ErrHelp) {
 				return ExitOK
@@ -679,7 +687,7 @@ func (a *app) cmdLogin() int {
 	return ExitOK
 }
 
-// cmdRead : whoami, status, enclave ou interface, avec la session gardée ; les identifiants ne sont
+// cmdRead : whoami, status, enclave, interface ou alias, avec la session gardée ; les identifiants ne sont
 // demandés que si elle manque, a expiré ou est refusée par l'API.
 func (a *app) cmdRead(cmd string) int {
 	if a.public {
@@ -758,6 +766,8 @@ func (a *app) exec(cmd, token string) error {
 		return a.enclave(ctx, token)
 	case "interface":
 		return a.iface(ctx, token)
+	case "alias":
+		return a.alias(ctx, token)
 	case "whoami":
 		w, raw, err := a.client.Whoami(ctx, token)
 		if err != nil {

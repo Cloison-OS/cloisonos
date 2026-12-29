@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
+	"slices"
 	"syscall"
 
 	"github.com/Cloison-OS/cloisonos/internal/ijson"
@@ -77,13 +79,58 @@ func (Blocks) Schema() schema.Object {
 type Policy struct {
 	Aliases *Set
 	blocks  map[string]Blocks
+	config  Config
 }
 
 // OriginPolicy : valeurs d'origine, aucune case enregistrée.
-func OriginPolicy() *Policy { return &Policy{Aliases: Origin()} }
+func OriginPolicy() *Policy {
+	return &Policy{Aliases: Origin(), config: Config{Version: ConfigVersion}}
+}
+
+// Config rend une copie de la configuration dont la politique est tirée.
+func (p *Policy) Config() Config {
+	c := p.config
+	c.Aliases = slices.Clone(c.Aliases)
+	c.Interfaces = slices.Clone(c.Interfaces)
+	return c
+}
 
 // Blocks rend les cases d'une interface : enregistrées, sinon celles de sa déclaration.
 func (p *Policy) Blocks(name string, declared Blocks) Blocks { return p.blocks[name].Over(declared) }
+
+// SetAlias remplace les membres d'un alias ; nil : retour aux valeurs d'origine.
+func (c *Config) SetAlias(name string, members []string) {
+	c.Aliases = slices.DeleteFunc(c.Aliases, func(a Change) bool { return a.Name == name })
+	if members != nil {
+		c.Aliases = append(c.Aliases, Change{Name: name, Members: members})
+	}
+}
+
+// SetBlocks règle les cases données d'une interface ; les autres restent inchangées.
+func (c *Config) SetBlocks(name string, b Blocks) {
+	i := slices.IndexFunc(c.Interfaces, func(i InterfaceConfig) bool { return i.Name == name })
+	if i < 0 {
+		c.Interfaces = append(c.Interfaces, InterfaceConfig{Name: name, Blocks: b})
+		return
+	}
+	c.Interfaces[i].Blocks = b.Over(c.Interfaces[i].Blocks)
+}
+
+// PeerRefused dit quelle classe refusée par l'interface atteint un pair de tunnel, même
+// en partie (ADR-0037, § 2) ; vide si aucune. blocks : cases de l'interface. Un tunnel
+// ouvert à toute source (mode ANY) n'a pas de pair à contrôler.
+func (p *Policy) PeerRefused(blocks Blocks, peer netip.Prefix) Class {
+	for _, c := range Classes() {
+		if !blocks.Refuses(c) {
+			continue
+		}
+		ps, _ := p.Aliases.Resolve(c.Deny()) // alias de la plateforme : toujours connu
+		if slices.ContainsFunc(ps, peer.Overlaps) {
+			return c
+		}
+	}
+	return ""
+}
 
 // Policy contrôle la configuration en entier : un seul écart la refuse toute.
 func (c *Config) Policy() (*Policy, error) {
@@ -94,7 +141,7 @@ func (c *Config) Policy() (*Policy, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &Policy{Aliases: s, blocks: map[string]Blocks{}}
+	p := &Policy{Aliases: s, blocks: map[string]Blocks{}, config: *c}
 	for _, i := range c.Interfaces {
 		if _, dup := p.blocks[i.Name]; dup {
 			return nil, fmt.Errorf("interface %.15q : %w", i.Name, ErrDuplicate)
@@ -128,24 +175,56 @@ func Parse(b []byte) (*Policy, error) {
 	return c.Policy()
 }
 
-// Load lit la configuration enregistrée. Absente : valeurs d'origine, sans erreur.
-// Illisible ou refusée : valeurs d'origine et l'erreur, à signaler. Le résultat n'est
-// jamais nil.
+// Load lit la configuration enregistrée. L'erreur satisfait os.ErrNotExist si elle est
+// absente ; toute autre : illisible ou refusée.
 //
 // Le répertoire appartient à un compte sans privilège : aucun lien suivi, aucune attente
 // sur un tube, lecture bornée.
 func Load(path string) (*Policy, error) {
 	b, err := read(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return OriginPolicy(), nil
+	if err != nil {
+		return nil, err
 	}
+	return Parse(b)
+}
+
+// Source dit d'où vient une politique rendue par Recall.
+type Source string
+
+const (
+	FromFile   Source = "file"       // configuration enregistrée
+	FromLast   Source = "last_valid" // dernière configuration valide
+	FromOrigin Source = "origin"     // valeurs d'origine
+)
+
+// Recall lit la configuration enregistrée. Absente, illisible ou refusée, elle laisse
+// place à la dernière valide (last, tenue par cloison-enclave), avec l'erreur à signaler ;
+// aux valeurs d'origine s'il n'y en a pas. Aucune configuration, ni maintenant ni avant :
+// valeurs d'origine, sans erreur. La politique n'est jamais nil.
+func Recall(path, last string) (*Policy, Source, error) {
+	p, err := Load(path)
 	if err == nil {
-		var p *Policy
-		if p, err = Parse(b); err == nil {
-			return p, nil
-		}
+		return p, FromFile, nil
 	}
-	return OriginPolicy(), err
+	p, lerr := Load(last)
+	if lerr == nil {
+		return p, FromLast, err
+	}
+	if errors.Is(err, os.ErrNotExist) && errors.Is(lerr, os.ErrNotExist) {
+		err = nil
+	}
+	return OriginPolicy(), FromOrigin, err
+}
+
+// Encode écrit la configuration, après le contrôle complet que refera son lecteur.
+func (c Config) Encode() ([]byte, *Policy, error) {
+	b, err := json.MarshalIndent(c, "", " ")
+	if err != nil {
+		return nil, nil, err
+	}
+	b = append(b, '\n')
+	p, err := Parse(b)
+	return b, p, err
 }
 
 func read(path string) ([]byte, error) {

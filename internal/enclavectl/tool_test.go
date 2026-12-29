@@ -675,7 +675,8 @@ func TestGuardPFWithoutAssignment(t *testing.T) {
 	}
 }
 
-// Configuration refusée : valeurs d'origine, une alerte par changement de cause.
+// Configuration refusée alors qu'aucune n'a été valide : valeurs d'origine, une alerte par
+// changement de cause.
 func TestConfigRefused(t *testing.T) {
 	b := newBench(t, dual())
 	if err := os.WriteFile(b.Config, []byte(`{"version":1,"interfaces":[{"name":"vtnet0","blocks":{"block_bogon_networks":false}}],"autre":1}`), 0o600); err != nil {
@@ -699,6 +700,115 @@ func TestConfigRefused(t *testing.T) {
 	b = newBench(t, dual())
 	if err := b.Up(t.Context()); err != nil || b.events("network.config.refused")+b.events("network.config.accepted") != 0 {
 		t.Errorf("configuration absente : %v", err)
+	}
+}
+
+// Fichier refusé, disparu ou illisible : la dernière configuration valide reste en
+// vigueur, avec alerte, y compris après un redémarrage.
+func TestLastConfigKept(t *testing.T) {
+	const saved = `{"version":1,"interfaces":[{"name":"vtnet0","blocks":{"block_private_networks":true}}]}`
+	synctest.Test(t, func(t *testing.T) {
+		b := newBench(t, dual())
+		write := func(s string) {
+			t.Helper()
+			if err := os.WriteFile(b.Config, []byte(s), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		kept := func(name string, alerts int) {
+			t.Helper()
+			if !strings.Contains(b.pf["edge"], "<IF_PRIVATE_vtnet0> persist { 10.0.0.0/8 ") || b.events("network.config.refused") != alerts {
+				t.Errorf("%s : %d alertes\n%s", name, b.events("network.config.refused"), b.pf["edge"])
+			}
+		}
+		if err := b.Up(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		write(saved)
+		if err := b.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		kept("valide", 0)
+		// Changement voulu : dit, sans alerte d'altération.
+		if b.events("enclave.pf.updated") != 1 || b.events("enclave.pf.drift") != 0 {
+			t.Errorf("changement pris pour une altération : %v", b.Audit.(*audit.Memory).Snapshot())
+		}
+		write("{")
+		if err := b.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		kept("refusée", 1)
+		os.Remove(b.Config)
+		if err := b.Refresh(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		kept("disparue", 2)
+		if err := b.Down(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		b.pf = map[string]string{}
+		if err := b.Up(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		kept("après redémarrage", 2)
+		// Une altération reste une altération.
+		b.pf["edge"] = strings.Replace(b.pf["edge"], " 127.0.0.0/8", "", 1)
+		if err := b.Refresh(t.Context()); err != nil || b.events("enclave.pf.drift") != 1 {
+			t.Errorf("altération : %v, %d alertes", err, b.events("enclave.pf.drift"))
+		}
+		if fi, err := os.Stat(filepath.Join(b.StateDir, LastConfig)); err != nil || fi.Mode().Perm() != 0o600 {
+			t.Errorf("dernière configuration : %v", err)
+		}
+	})
+}
+
+// Ce que l'API lit : configuration en vigueur, cases déclarées, règles dans l'ordre.
+func TestPublish(t *testing.T) {
+	b := newBench(t, dual())
+	if err := b.Up(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(filepath.Dir(b.StateFile), "network.json")
+	n, err := enclavestate.LoadNetwork(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if i, ok := n.Find("vtnet0"); !ok || i.Enclave != 2 {
+		t.Errorf("vtnet0 : %+v", n.Interfaces)
+	}
+	if _, ok := n.Find("epair0a"); ok {
+		t.Error("lien publié")
+	}
+	last, order := map[uint32]string{}, map[string]int{"": 0, "ether": 1, "nat": 2, "filter": 3}
+	seen := map[string]bool{}
+	for _, r := range n.Rules {
+		if order[r.Section] == 0 || order[r.Section] < order[last[r.Enclave]] || r.Origin == "" || r.Reason == "" || r.Text == "" {
+			t.Errorf("règle %+v", r)
+		}
+		last[r.Enclave] = r.Section
+		seen[fmt.Sprint(r.Enclave, " ", r.Section)] = true
+	}
+	if !seen["1 ether"] || !seen["2 ether"] || !seen["2 nat"] || !seen["1 filter"] || !seen["2 filter"] {
+		t.Errorf("sections : %v", seen)
+	}
+	if fi, _ := os.Stat(path); fi.Mode().Perm() != 0o640 {
+		t.Errorf("droits : %v", fi.Mode())
+	}
+	// Règles laissées par un démarrage précédent.
+	b = newBench(t, dual())
+	path = filepath.Join(filepath.Dir(b.StateFile), "network.json")
+	if err := errors.Join(os.MkdirAll(filepath.Dir(path), 0o755), enclavestate.WriteNetwork(path, n)); err != nil {
+		t.Fatal(err)
+	}
+	b.fail = func(c string) bool { return strings.Contains(c, "pfctl") }
+	if err := b.Up(t.Context()); err == nil {
+		t.Fatal("échec attendu")
+	}
+	if _, err := enclavestate.LoadNetwork(path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("règles publiées sans Enclave : %v", err)
 	}
 }
 

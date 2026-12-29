@@ -5,6 +5,8 @@ package enclavectl
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -104,7 +106,8 @@ func (t *Tool) checkPF(ctx context.Context, name string) error {
 // recharge le jeu s'il en diffère.
 //
 //   - pf inactif, ou sans refus par défaut (checkPF) : l'Enclave est coupée ;
-//   - écart confirmé par une seconde lecture : alerte et rechargement ;
+//   - écart confirmé par une seconde lecture : alerte et rechargement ; sans alerte si
+//     seule une table diffère et que la configuration vient de changer ;
 //   - écart toujours là après maxReloads rechargements réussis : l'Enclave est coupée ;
 //   - lecture ou rechargement en échec : rien n'est coupé, le relevé suivant reprend.
 func (t *Tool) guardPF(ctx context.Context, p *plan, e *enclave) error {
@@ -120,14 +123,17 @@ func (t *Tool) guardPF(ctx context.Context, p *plan, e *enclave) error {
 		unchecked("attribution des interfaces illisible")
 		return nil
 	}
+	alerted := false
 	for loads, confirmed := 0, false; ; {
 		// La limite des ancres suit le nombre de tunnels, que seul l'API connaît : jamais
 		// abaissée.
 		anchors, err := t.anchorLimit(ctx, e.Name)
 		var want *Ruleset
-		drift := ""
+		drift, digest := "", ""
 		if err == nil {
-			want = p.ruleset(e, t.policy(), anchors)
+			pol := t.policy()
+			digest = configDigest(pol)
+			want = p.ruleset(e, pol, anchors)
 			drift, err = t.diffPF(ctx, want)
 		}
 		if err != nil {
@@ -136,7 +142,8 @@ func (t *Tool) guardPF(ctx context.Context, p *plan, e *enclave) error {
 		}
 		if drift == "" {
 			unchecked("")
-			if loads > 0 {
+			t.changed("pf-config."+e.Name, digest)
+			if alerted {
 				t.Audit.Event("enclave.pf.restored", "enclave", e.Name)
 			}
 			return nil
@@ -153,7 +160,13 @@ func (t *Tool) guardPF(ctx context.Context, p *plan, e *enclave) error {
 		if loads == maxReloads {
 			return fmt.Errorf("%w : %s, malgré %d rechargements", errUnfiltered, drift, loads)
 		}
-		if loads == 0 {
+		switch known := t.note("pf-config." + e.Name); {
+		case loads > 0:
+		case known != "" && known != digest && strings.HasPrefix(drift, "table "):
+			// Configuration changée depuis le dernier contrôle : mise à jour, pas altération.
+			t.Audit.Event("enclave.pf.updated", "enclave", e.Name, "table", strings.TrimPrefix(drift, "table "))
+		default:
+			alerted = true
 			audit.Alert(t.Audit, "enclave.pf.drift", "enclave", e.Name, "drift", drift)
 		}
 		if err := t.pushPF(ctx, want); err != nil {
@@ -296,28 +309,65 @@ func (t *Tool) anchorLimit(ctx context.Context, name string) (int, error) {
 	return min(max(n, tunnelrules.DefaultAnchorLimit), tunnelrules.MaxAnchorLimit), nil
 }
 
-// policy lit la configuration enregistrée. Refusée, elle laisse place aux valeurs
-// d'origine, avec une alerte à chaque changement de cause.
+// LastConfig garde la dernière configuration valide, dans le répertoire d'état de
+// cloison-init (root, 0700), hors de portée de l'API.
+const LastConfig = "network-last.json"
+
+// policy lit la configuration enregistrée et en garde copie. Refusée, elle laisse place à
+// la dernière valide, avec une alerte à chaque changement de cause.
 func (t *Tool) policy() *netclass.Policy {
-	p, err := netclass.Load(t.Config)
+	last := filepath.Join(t.StateDir, LastConfig)
+	p, from, err := netclass.Recall(t.Config, last)
 	reason := ""
 	if err != nil {
 		reason = clip(err.Error(), 200)
 	}
 	if t.changed("network-config", reason) {
 		if reason != "" {
-			audit.Alert(t.Audit, "network.config.refused", "reason", reason, "applied", "origin")
+			audit.Alert(t.Audit, "network.config.refused", "reason", reason, "applied", string(from))
 		} else {
 			t.Audit.Event("network.config.accepted")
+		}
+	}
+	if from == netclass.FromFile {
+		if werr := keep(last, p); werr != nil {
+			audit.Alert(t.Audit, "network.config.not_kept", "reason", clip(werr.Error(), 200))
 		}
 	}
 	return p
 }
 
+// keep garde une configuration valide, si elle diffère de celle déjà gardée.
+func keep(last string, p *netclass.Policy) error {
+	b, _, err := p.Config().Encode()
+	if err != nil {
+		return err
+	}
+	if old, err := os.ReadFile(last); err == nil && bytes.Equal(old, b) {
+		return nil
+	}
+	return atomicfile.Write(last, b, 0o600)
+}
+
+func configDigest(p *netclass.Policy) string {
+	b, _ := json.Marshal(p.Config())
+	return fmt.Sprintf("%x", sha256.Sum256(b))
+}
+
+// note rend un constat gardé par changed.
+func (t *Tool) note(key string) string {
+	b, _ := os.ReadFile(t.notePath(key))
+	return string(b)
+}
+
+func (t *Tool) notePath(key string) string {
+	return filepath.Join(filepath.Dir(t.StateFile), "note."+key)
+}
+
 // changed dit si un constat diffère du précédent, et le garde : le relevé revient chaque
 // minute. Vide, un constat est l'absence de défaut.
 func (t *Tool) changed(key, value string) bool {
-	path := filepath.Join(filepath.Dir(t.StateFile), "note."+key)
+	path := t.notePath(key)
 	if old, err := os.ReadFile(path); (err != nil && value == "") || (err == nil && string(old) == value) {
 		return false
 	}

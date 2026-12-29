@@ -23,6 +23,8 @@ const (
 	hdrAllow           = "Allow"
 	hdrSetCookie       = "Set-Cookie"
 	hdrConnection      = "Connection"
+	hdrETag            = "ETag"
+	hdrIfMatch         = "If-Match"
 )
 
 // codeHeaders : en-têtes qui accompagnent un code d'erreur (référentiel, § 4).
@@ -53,6 +55,8 @@ Frontière : toutes les routes sont sous /api/v0/. Tout chemin sous /api/ relèv
 Désignation (A32.1 à A32.4) : un objet se désigne dans son parent par son nom, son UUID v7 (forme longue ou courte, casse indifférente en entrée ; rendu toujours en forme longue minuscule) ou son identifiant numérique.
 
 Pagination (A32.19) : une collection rend items, et next_cursor s'il reste des éléments ; limit (100 par défaut, 1 000 au plus) et cursor. Tout autre paramètre de requête, ou l'un d'eux répété ou de valeur invalide : 400 invalid_parameter. Filtres et tri : pas encore admis.
+
+Écriture : PATCH, champ absent inchangé. If-Match obligatoire, avec l'ETag de la lecture : 428 precondition_required sans lui, 412 precondition_failed si l'objet a changé. ?dry_run=true contrôle tout sans rien écrire. spec porte ce qui se modifie, status ce qui est constaté.
 
 Corps (A32.20, ADR-0041) : application/json seulement, charset=utf-8 toléré (415 sinon). I-JSON strict (RFC 7493), 400 invalid_body sinon : UTF-8 valide sans BOM, aucun octet nul, clé en double refusée, racine objet, rien après elle, entiers décimaux de ±(2^53-1) sans exposant ni -0, aucun champ inconnu, clés au motif ^[a-z][a-z0-9_]{0,62}$ (jamais __proto__, constructor ni prototype), 16 niveaux, 64 clés par objet et 1 000 éléments par tableau au plus (opération groupée : tableau de premier niveau borné par la taille du corps). Valeur hors du schéma : 400 invalid_field ; null n'est admis nulle part. La longueur d'une chaîne reçue se compte en octets UTF-8 (x-cloison-max-bytes), maxLength en caractères : les deux sont tenus. Tailles : 4 Kio pour la session, 64 Kio pour un objet, 2 Mio pour une opération groupée ; aucun corps de plus de 64 Kio sans en-tête d'opération groupée (` + ForceCreateHeader + `: true ou ` + ForceDeleteHeader + `: true, valeur insensible à la casse), plafond absolu compilé de 2 Mio ; contrôle avant le routage et l'authentification, 413 payload_too_large avec max_bytes. Un en-tête de groupe sur une route qui n'admet pas d'opération groupée n'ouvre rien. Aucune route v0 n'admet encore d'opération groupée (en-têtes déclarés dans components/parameters). Dates RFC 3339 UTC, durées ISO 8601, binaire en base64url.
 
@@ -85,7 +89,8 @@ func document() (*openapi.Document, error) {
 		Tags: []openapi.Tag{
 			{Name: tagSession, Description: "Sessions humaines : compte local et TOTP (A15, A33)."},
 			{Name: tagStatus, Description: "État de l'appliance."},
-			{Name: tagEnclaves, Description: "Enclaves et interfaces, en lecture seule (ADR-0025, A46)."},
+			{Name: tagEnclaves, Description: "Enclaves et interfaces : lecture (ADR-0025, A46)."},
+			{Name: tagNetwork, Description: "Alias de la plateforme et cases des interfaces (ADR-0037)."},
 			{Name: tagAutomatic, Description: "Objets automatiques en lecture seule (ADR-0034)."},
 			{Name: tagSpec, Description: "Cette spécification (A32.21)."},
 		},
@@ -129,6 +134,13 @@ func document() (*openapi.Document, error) {
 	if err := set.Add("ObjectRef", refSchema("sans ancre pf (interface)", naming.MaxID, "0 à 4 294 967 295")); err != nil {
 		return nil, err
 	}
+	if err := set.Add("AliasRef", &schema.Schema{Type: "string", Pattern: aliasPattern, MaxLength: 31,
+		Description: "Nom d'un alias de la plateforme : majuscules, chiffres et « _ »."}); err != nil {
+		return nil, err
+	}
+	d.Components.Parameters[hdrIfMatch] = &openapi.Parameter{Name: hdrIfMatch, In: "header", Required: true,
+		Description: "ETag de l'objet lu, ou * pour écraser. Absent : 428 precondition_required ; périmé : 412 precondition_failed.",
+		Schema:      &schema.Schema{Type: "string"}}
 	for name, p := range pathParams {
 		d.Components.Parameters[name] = &openapi.Parameter{Name: name, In: "path", Required: true, Description: p.desc,
 			Schema: &schema.Schema{Ref: schema.RefPrefix + p.schema}}
@@ -197,6 +209,9 @@ func operation(rt route, set *schema.Set) (*openapi.Operation, error) {
 			return nil, fmt.Errorf("paramètre de requête %s sans déclaration, ou sans %s", p, apiv0.CodeInvalidParameter)
 		}
 		op.Parameters = append(op.Parameters, &openapi.Parameter{Ref: "#/components/parameters/" + p})
+	}
+	if rt.conditional {
+		op.Parameters = append(op.Parameters, &openapi.Parameter{Ref: "#/components/parameters/" + hdrIfMatch})
 	}
 	if rt.request != nil {
 		sc, err := set.Of(rt.request, schema.Request)
@@ -305,8 +320,10 @@ func headers() map[string]*openapi.Header {
 			Schema: &schema.Schema{Type: "integer", Minimum: schema.Int(1), Maximum: schema.Int(schema.MaxSafeInt)}},
 		hdrWWWAuthenticate: {Description: `Défi Bearer (RFC 6750) : Bearer realm="cloisonos", avec error="invalid_token" pour une session inconnue ou expirée.`,
 			Schema: &schema.Schema{Type: "string"}},
-		hdrAllow: {Description: "Méthodes admises sur le chemin (GET, HEAD ; DELETE, POST).",
+		hdrAllow: {Description: "Méthodes admises sur le chemin (GET, HEAD ; GET, HEAD, PATCH ; DELETE, POST).",
 			Schema: &schema.Schema{Type: "string"}},
+		hdrETag: {Description: "Étiquette de ce qui se modifie dans l'objet, à rendre dans If-Match.",
+			Schema: &schema.Schema{Type: "string", Pattern: `^"[0-9a-f]{32}"$`}},
 		hdrConnection: {Description: "HTTP/1.1, 413 payload_too_large : close. La réponse part complète, puis le reste du corps " +
 			"refusé est lu et jeté (jamais au-delà du plafond absolu de 2 Mio, ni plus de 2 s) avant la fermeture : " +
 			"le client lit la réponse au lieu d'une connexion coupée en plein envoi.",

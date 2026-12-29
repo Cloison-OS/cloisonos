@@ -38,7 +38,7 @@ const (
 // référentiel des routes (§ 8). À compléter avec toute collection nouvelle.
 var reserved = map[string]bool{
 	"automatic": true, "status": true,
-	"enclaves": true, "interfaces": true, "tunnels": true, "clients": true,
+	"enclaves": true, "interfaces": true, "aliases": true, "tunnels": true, "clients": true,
 	"perimeters": true, "bindings": true, "service-accounts": true, "certificates": true,
 }
 

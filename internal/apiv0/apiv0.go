@@ -34,6 +34,8 @@ const (
 	PathAutomatic        = PathEnclaves + "/automatic"
 	PathEnclaveAutomatic = PathEnclaves + "/{enclave}/automatic"
 	PathTunnelAutomatic  = PathEnclaves + "/{enclave}/tunnels/{tunnel}/automatic"
+	PathAliases          = PathEnclaves + "/{enclave}/aliases"
+	PathAlias            = PathAliases + "/{alias}"
 	PathEnclave          = PathEnclaves + "/{enclave}"
 	PathInterfaces       = "/interfaces"
 	PathInterface        = PathInterfaces + "/{interface}"
@@ -124,13 +126,17 @@ var catalog = []struct {
 	{CodeInvalidToken, http.StatusUnauthorized, "Session inconnue, expirée ou fermée (WWW-Authenticate avec error=\"invalid_token\" ; par cookie : cookie effacé)."},
 	{CodeAuthenticationFailed, http.StatusUnauthorized, "Identifiants refusés ; le motif n'est jamais dit (réponse indistincte, délai plancher)."},
 	{CodeCSRFFailed, http.StatusForbidden, "Écriture par cookie sans jeton anti-CSRF valable (CloisonOS-API-CSRF-Token)."},
+	{CodeReadOnly, http.StatusForbidden, "Objet en lecture seule : alias RFC_… ou calculé, alias de system désigné par une autre Enclave, cases d'un lien entre Enclaves."},
 	{CodeNotFound, http.StatusNotFound, "Route ou objet inconnu (générique)."},
 	{CodeMethodNotAllowed, http.StatusMethodNotAllowed, "Méthode non admise sur une route connue (générique, en-tête Allow)."},
+	{CodePreconditionFailed, http.StatusPreconditionFailed, "Objet modifié depuis sa lecture : If-Match ne porte pas son ETag. Relire, puis recommencer."},
 	{CodePayloadTooLarge, http.StatusRequestEntityTooLarge, "Corps au-delà de sa limite (max_bytes : la limite dépassée)."},
 	{CodeUnsupportedMediaType, http.StatusUnsupportedMediaType, "Corps d'un autre type que application/json (seul paramètre toléré : charset=utf-8)."},
+	{CodePreconditionRequired, http.StatusPreconditionRequired, "Modification sans If-Match : l'ETag de l'objet lu est exigé (ou *)."},
 	{CodeTooManyAttempts, http.StatusTooManyRequests, "Trop d'échecs de connexion, par origine ou par compte (Retry-After)."},
 	{CodeAuthUnavailable, http.StatusServiceUnavailable, "Vérification des identifiants indisponible (cloison-authd)."},
 	{CodeEnclavesUnavailable, http.StatusServiceUnavailable, "État des Enclaves absent (image sans Enclaves, ou création pas encore passée depuis le démarrage), illisible, invalide ou sans l'UUID demandé : l'API ne peut pas répondre."},
+	{CodeConfigUnavailable, http.StatusServiceUnavailable, "Configuration réseau indisponible, ou non enregistrée : rien n'a été modifié."},
 	{CodeNotInitialized, http.StatusServiceUnavailable, "Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After)."},
 }
 
@@ -157,13 +163,17 @@ const (
 	CodeInvalidToken         = "invalid_token"          // 401 : session inconnue ou expirée
 	CodeAuthenticationFailed = "authentication_failed"  // 401 : identifiants refusés, motif indistinct
 	CodeCSRFFailed           = "csrf_failed"            // 403 : jeton anti-CSRF absent ou faux
+	CodeReadOnly             = "read_only"              // 403 : objet que l'API ne modifie pas
 	CodeNotFound             = "not_found"              // 404
 	CodeMethodNotAllowed     = "method_not_allowed"     // 405, avec Allow
+	CodePreconditionFailed   = "precondition_failed"    // 412 : objet modifié depuis sa lecture
 	CodePayloadTooLarge      = "payload_too_large"      // 413, avec max_bytes : corps au-delà de la limite
 	CodeUnsupportedMediaType = "unsupported_media_type" // 415 : application/json attendu
+	CodePreconditionRequired = "precondition_required"  // 428 : If-Match absent
 	CodeTooManyAttempts      = "too_many_attempts"      // 429, avec Retry-After
 	CodeAuthUnavailable      = "auth_unavailable"       // 503 : cloison-authd indisponible
 	CodeEnclavesUnavailable  = "enclaves_unavailable"   // 503 : état des Enclaves absent, périmé ou invalide
+	CodeConfigUnavailable    = "config_unavailable"     // 503 : configuration réseau illisible, ou non enregistrée
 	CodeNotInitialized       = "not_initialized"        // 503, avec Retry-After : appliance non initialisée (B29)
 )
 

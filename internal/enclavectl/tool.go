@@ -25,6 +25,8 @@ import (
 	"github.com/Cloison-OS/cloisonos/internal/cinit"
 	"github.com/Cloison-OS/cloisonos/internal/cinit/ifsel"
 	"github.com/Cloison-OS/cloisonos/internal/enclavestate"
+	"github.com/Cloison-OS/cloisonos/internal/netclass"
+	"github.com/Cloison-OS/cloisonos/internal/tunnelrules"
 )
 
 // Emplacements par défaut.
@@ -76,6 +78,7 @@ type Tool struct {
 	Run       string
 	Anchors   string
 	Group     string
+	Config    string // configuration enregistrée des alias et des cases (netclass.DefaultConfig)
 	Audit     audit.Logger
 	// Restart : services rc relancés par Refresh quand les adresses d'administration
 	// changent (certificat, écoute du relais).
@@ -95,9 +98,12 @@ type Tool struct {
 
 // Command est une commande de la base à lancer.
 type Command struct {
-	Stdin   string // fichier ouvert en lecture et écriture sur l'entrée standard
-	Timeout time.Duration
-	Args    []string
+	// Stdin, Stdout, Stderr : fichiers ouverts en lecture et écriture à la place de
+	// l'entrée ou d'une sortie.
+	Stdin, Stdout, Stderr string
+	Input                 []byte // entrée standard, à défaut de Stdin
+	Timeout               time.Duration
+	Args                  []string
 }
 
 // SystemExec lance la commande, sans environnement hérité. L'erreur porte la fin de
@@ -113,16 +119,29 @@ func SystemExec(ctx context.Context, c Command) ([]byte, error) {
 	cmd.Dir = "/"
 	// Un démon lancé par la commande garde ses sorties ouvertes : ne pas l'attendre.
 	cmd.WaitDelay = 2 * time.Second
-	if c.Stdin != "" {
-		f, err := os.OpenFile(c.Stdin, os.O_RDWR, 0)
+	var out, errb limited
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	if c.Input != nil {
+		cmd.Stdin = bytes.NewReader(c.Input)
+	}
+	for i, path := range []string{c.Stdin, c.Stdout, c.Stderr} {
+		if path == "" {
+			continue
+		}
+		f, err := os.OpenFile(path, os.O_RDWR, 0)
 		if err != nil {
 			return nil, err
 		}
 		defer f.Close()
-		cmd.Stdin = f
+		switch i {
+		case 0:
+			cmd.Stdin = f
+		case 1:
+			cmd.Stdout = f
+		case 2:
+			cmd.Stderr = f
+		}
 	}
-	var out, errb limited
-	cmd.Stdout, cmd.Stderr = &out, &errb
 	err := cmd.Run()
 	if errors.Is(err, exec.ErrWaitDelay) {
 		err = nil
@@ -298,20 +317,25 @@ func (t *Tool) create(ctx context.Context) error {
 		return err
 	}
 	for _, e := range p.enclaves() {
-		if err := t.createJail(ctx, p, e); err != nil {
+		if err := t.createJail(ctx, e); err != nil {
 			return &failure{e.Name, err}
 		}
 	}
 	if err := t.run(ctx, "/sbin/ifconfig", linkPair, "create"); err != nil {
 		return err
 	}
-	// pf est actif dans les deux jails avant qu'une seule interface y soit montée.
+	// pf est actif dans les deux jails, classes d'adresses comprises, avant qu'une seule
+	// interface y soit montée.
+	pol := t.policy()
 	for _, e := range p.enclaves() {
 		if err := t.moveInterfaces(ctx, e); err != nil {
 			return &failure{e.Name, err}
 		}
-		if err := t.loadPF(ctx, e); err != nil {
+		if err := t.loadPF(ctx, p.ruleset(e, pol, tunnelrules.DefaultAnchorLimit)); err != nil {
 			return &failure{e.Name, err}
+		}
+		for _, pt := range e.Ports {
+			t.Audit.Event("enclave.classes", "enclave", e.Name, "interface", pt.Name, "refused", pol.Blocks(pt.Name, pt.Declared).Refused())
 		}
 	}
 	for _, e := range p.enclaves() {
@@ -390,7 +414,7 @@ func (t *Tool) shareNTP(ctx context.Context) error {
 // Tous les points de montage sont dans la racine de l'image (lecture seule) ou dans un
 // tmpfs que l'outil remplit puis passe en lecture seule, avant que quoi que ce soit
 // tourne dans la jail : l'hôte n'y suit jamais un chemin que la jail contrôle.
-func (t *Tool) createJail(ctx context.Context, p *plan, e *enclave) error {
+func (t *Tool) createJail(ctx context.Context, e *enclave) error {
 	src, root := filepath.Join(t.Roots, e.Name), t.root(e.Name)
 	need := []string{"dev", "var/run", "var/empty", "sbin/pfctl"}
 	if e.Name == enclavestate.Mgmt {
@@ -422,7 +446,7 @@ func (t *Tool) createJail(ctx context.Context, p *plan, e *enclave) error {
 	}
 	type sub struct{ fs, opts, from, to string }
 	var subs []sub
-	files := map[string]string{"pf.conf": p.pfRules(e)}
+	files := map[string]string{}
 	if e.Name == enclavestate.Mgmt {
 		subs = []sub{
 			{"nullfs", "ro,nosuid", filepath.Join(t.Run, "api"), "cloison/api"},
@@ -527,56 +551,6 @@ func (t *Tool) moveInterfaces(ctx context.Context, e *enclave) error {
 		if err := t.run(ctx, "/sbin/ifconfig", n, "vnet", e.Name); err != nil {
 			return err
 		}
-	}
-	return nil
-}
-
-// pfctl lance le pfctl de la racine de la jail. /dev/pf n'est pas visible dans la
-// jail : l'hôte l'ouvre et le passe sur l'entrée standard.
-func (t *Tool) pfctl(ctx context.Context, name string, args ...string) ([]byte, error) {
-	return t.Exec(ctx, Command{Stdin: "/dev/pf",
-		Args: append([]string{"/usr/sbin/jexec", name, "/sbin/pfctl", "-q", "-p", "/dev/stdin"}, args...)})
-}
-
-func (t *Tool) loadPF(ctx context.Context, e *enclave) error {
-	if _, err := t.pfctl(ctx, e.Name, "-f", inJail+"/pf.conf"); err != nil {
-		return err
-	}
-	if _, err := t.pfctl(ctx, e.Name, "-e"); err != nil {
-		return err
-	}
-	return t.checkPF(ctx, e.Name)
-}
-
-// errUnfiltered : pf ne filtre plus dans la jail, sans doute possible.
-var errUnfiltered = errors.New("pf ne filtre pas la jail")
-
-// errExposed : bpf n'a pas pu être masqué dans la jail.
-var errExposed = errors.New("bpf non masqué dans la jail")
-
-// checkPF vérifie que pf filtre bien : actif, refus par défaut en tête du filtrage IP et
-// en fin de filtrage Ethernet.
-func (t *Tool) checkPF(ctx context.Context, name string) error {
-	info, err := t.pfctl(ctx, name, "-s", "info")
-	if err != nil {
-		return err
-	}
-	if !bytes.Contains(info, []byte("Status: Enabled")) {
-		return fmt.Errorf("%w : inactif", errUnfiltered)
-	}
-	rules, err := t.pfctl(ctx, name, "-s", "rules")
-	if err != nil {
-		return err
-	}
-	if !bytes.HasPrefix(rules, []byte("block drop all\n")) {
-		return fmt.Errorf("%w : règles inattendues", errUnfiltered)
-	}
-	ether, err := t.pfctl(ctx, name, "-s", "ether")
-	if err != nil {
-		return err
-	}
-	if !bytes.HasSuffix(bytes.TrimSpace(ether), []byte("ether block out l3 all")) {
-		return fmt.Errorf("%w : règles Ethernet inattendues", errUnfiltered)
 	}
 	return nil
 }
@@ -760,19 +734,27 @@ func (t *Tool) observe(ctx context.Context, old *enclavestate.File) error {
 	if err != nil {
 		af = &cinit.AssignmentFile{}
 	}
+	p, perr := planOf(af)
+	if err != nil || perr != nil {
+		p = nil
+	}
 	st := t.state()
 	var bad error
 	for _, e := range []*enclave{{ID: 1, Name: enclavestate.Mgmt}, {ID: 2, Name: enclavestate.Edge}} {
-		for _, a := range af.Interfaces {
-			if a.Enclave == e.Name {
-				e.Ports = append(e.Ports, port{Name: a.Name})
+		if p != nil {
+			e = p.enclave(e.Name)
+		} else {
+			for _, a := range af.Interfaces {
+				if a.Enclave == e.Name {
+					e.Ports = append(e.Ports, port{Name: a.Name})
+				}
 			}
 		}
 		s := enclavestate.Enclave{ID: e.ID, Name: e.Name, Status: enclavestate.Up, Interfaces: []enclavestate.Interface{}}
 		ifs, err := t.probe(ctx, e.Name, e.names(), e.link())
 		if err == nil {
 			s.Interfaces = ifs
-			err = t.checkPF(ctx, e.Name)
+			err = t.guardPF(ctx, p, e)
 		}
 		if err == nil {
 			// Repris à chaque relevé : l'outil a pu être tué pendant un lancement de dhclient.
@@ -820,9 +802,10 @@ func prior(old *enclavestate.File, name string) (enclavestate.Enclave, bool) {
 	return old.Find(name)
 }
 
-// Refresh relève l'état, relance un dhclient arrêté et, si les adresses
-// d'administration ont changé, les services qui en dépendent. Rien d'autre n'est
-// réparé : une Enclave perdue reste en échec, et une Enclave sans filtre est coupée.
+// Refresh relève l'état, remet en place un jeu pf altéré (guardPF), relance un dhclient
+// arrêté et, si les adresses d'administration ont changé, les services qui en dépendent.
+// Rien d'autre n'est réparé : une Enclave perdue reste en échec, et une Enclave sans
+// filtre est coupée.
 func (t *Tool) Refresh(ctx context.Context) error {
 	old, _ := enclavestate.Load(t.StateFile)
 	if err := t.observe(ctx, old); err != nil {
@@ -1017,16 +1000,38 @@ func (t *Tool) write(st *enclavestate.File) error {
 	return enclavestate.Write(t.StateFile, st)
 }
 
+// Rulesets rend les jeux pf que donnent l'attribution et la configuration enregistrée, sans
+// rien toucher. Configuration refusée : jeux d'origine, avec l'erreur.
+func (t *Tool) Rulesets() ([]*Ruleset, error) {
+	af, err := cinit.LoadAssignments(t.StateDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, errNoAssignment
+	}
+	if err != nil {
+		return nil, err
+	}
+	p, err := planOf(af)
+	if err != nil {
+		return nil, err
+	}
+	pol, err := netclass.Load(t.Config)
+	if err != nil {
+		err = fmt.Errorf("configuration enregistrée refusée, valeurs d'origine : %w", err)
+	}
+	var out []*Ruleset
+	for _, e := range p.enclaves() {
+		out = append(out, p.ruleset(e, pol, tunnelrules.DefaultAnchorLimit))
+	}
+	return out, err
+}
+
 // Rules écrit les règles pf que Up poserait, sans rien toucher (diagnostic).
 func (t *Tool) Rules(w io.Writer) error {
-	p, err := t.load()
-	if err != nil {
-		return err
-	}
-	for _, e := range p.enclaves() {
-		if _, err := io.WriteString(w, p.pfRules(e)); err != nil {
-			return err
+	sets, err := t.Rulesets()
+	for _, r := range sets {
+		if _, werr := io.WriteString(w, r.Text()); werr != nil {
+			return werr
 		}
 	}
-	return nil
+	return err
 }

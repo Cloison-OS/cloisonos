@@ -21,6 +21,7 @@ import (
 	"github.com/Cloison-OS/cloisonos/internal/cinit/ifsel"
 	"github.com/Cloison-OS/cloisonos/internal/enclavestate"
 	"github.com/Cloison-OS/cloisonos/internal/mgmtnet"
+	"github.com/Cloison-OS/cloisonos/internal/netclass"
 )
 
 // Lien mgmt → edge : epair numéroté dans 192.0.0.0/29 (RFC 7335), et dans un réseau
@@ -41,23 +42,24 @@ var (
 
 // Service est un flux de la plateforme autorisé en sortie de mgmt.
 type service struct {
-	name string
-	dst  []netip.Prefix
-	tcp  int
-	udp  int
-	uid  int // seul utilisateur admis dans mgmt
+	name   string
+	origin Origin
+	dst    []netip.Prefix
+	tcp    int
+	udp    int
+	uid    int // seul utilisateur admis dans mgmt
 }
 
 // Destinations par défaut : résolveurs DoT (ADR-0031, décision 3) et serveurs NTS
 // (ADR-0030, décision 5). Rien d'autre ne sort de mgmt.
 var services = []service{
-	{name: "DNS over TLS", tcp: 853, uid: 59, dst: []netip.Prefix{ // unbound
+	{name: "DNS over TLS", origin: OriginDNS, tcp: 853, uid: 59, dst: []netip.Prefix{ // unbound
 		netip.MustParsePrefix("80.67.169.12/32"),
 		netip.MustParsePrefix("80.67.169.40/32"),
 		netip.MustParsePrefix("2001:910:800::12/128"),
 		netip.MustParsePrefix("2001:910:800::40/128"),
 	}},
-	{name: "NTS", tcp: 4460, udp: 123, uid: 123, dst: []netip.Prefix{ // ntpd
+	{name: "NTS et NTP", origin: OriginTime, tcp: 4460, udp: 123, uid: 123, dst: []netip.Prefix{ // ntpd
 		netip.MustParsePrefix("45.13.156.0/29"),
 		netip.MustParsePrefix("2a00:6420:ffff:ffff::/125"),
 	}},
@@ -76,11 +78,12 @@ func (s service) family(v6 bool) []netip.Prefix {
 // port est une interface physique d'une Enclave.
 type port struct {
 	Name   string
-	MAC    string
 	DHCP4  bool
 	Addrs  []netip.Prefix
 	MTU    int
 	Routes []cinit.Route
+	// Declared : cases de l'attribution ; la configuration enregistrée l'emporte.
+	Declared netclass.Blocks
 }
 
 // v4 et v6 disent si l'interface peut porter cette famille.
@@ -147,24 +150,25 @@ func (p *plan) viaLink(v6 bool) bool {
 
 func (p *plan) enclaves() []*enclave { return []*enclave{&p.Edge, &p.Mgmt} }
 
+func (p *plan) enclave(name string) *enclave {
+	if name == enclavestate.Mgmt {
+		return &p.Mgmt
+	}
+	return &p.Edge
+}
+
 // errNoAssignment : cloison-init n'a pas encore écrit d'attribution.
 var errNoAssignment = errors.New("aucune attribution d'interfaces (cloison-init n'a pas initialisé l'appliance)")
 
 // newPlan calcule ce qu'il faut créer, ou le refuse. present : interfaces physiques
 // que l'hôte voit.
 func newPlan(af *cinit.AssignmentFile, present []ifsel.Interface) (*plan, error) {
-	if af.Mode == cinit.ModeRefused {
-		return nil, fmt.Errorf("sélection des interfaces refusée (%s)", af.Refused)
+	p, err := planOf(af)
+	if err != nil {
+		return nil, err
 	}
-	p := &plan{Mgmt: enclave{ID: 1, Name: enclavestate.Mgmt}, Edge: enclave{ID: 2, Name: enclavestate.Edge}}
 	for _, a := range af.Interfaces {
-		var e *enclave
-		switch a.Enclave {
-		case enclavestate.Mgmt:
-			e = &p.Mgmt
-		case enclavestate.Edge:
-			e = &p.Edge
-		default:
+		if a.Enclave != enclavestate.Mgmt && a.Enclave != enclavestate.Edge {
 			// Les autres Enclaves n'existent pas encore : l'interface reste à l'hôte, inactive.
 			p.Notes = append(p.Notes, []string{"enclave.interface.unused", "interface", a.Name, "enclave", a.Enclave, "reason", "enclave_not_supported"})
 			continue
@@ -180,11 +184,27 @@ func newPlan(af *cinit.AssignmentFile, present []ifsel.Interface) (*plan, error)
 			}
 			p.Notes = append(p.Notes, []string{"enclave.interface.changed", "interface", a.Name, "enclave", a.Enclave, "mac", present[at].MAC, "assigned", a.MAC})
 		}
+	}
+	return p, nil
+}
+
+// planOf calcule le plan d'après la seule attribution : une fois les Enclaves en place,
+// l'hôte ne voit plus leurs interfaces.
+func planOf(af *cinit.AssignmentFile) (*plan, error) {
+	if af.Mode == cinit.ModeRefused {
+		return nil, fmt.Errorf("sélection des interfaces refusée (%s)", af.Refused)
+	}
+	p := &plan{Mgmt: enclave{ID: 1, Name: enclavestate.Mgmt}, Edge: enclave{ID: 2, Name: enclavestate.Edge}}
+	for _, a := range af.Interfaces {
+		if a.Enclave != enclavestate.Mgmt && a.Enclave != enclavestate.Edge {
+			continue
+		}
 		pt, err := newPort(af, a.Name, a.Enclave)
 		if err != nil {
 			return nil, err
 		}
-		pt.MAC = present[at].MAC
+		pt.Declared = a.Blocks
+		e := p.enclave(a.Enclave)
 		e.Ports = append(e.Ports, pt)
 	}
 	for _, r := range af.Enclaves {

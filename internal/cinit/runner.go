@@ -310,7 +310,7 @@ func (r *Runner) applyLocal(ctx context.Context, j *Journal, p *plan.Plan, flavo
 		taken[a.Name] = true
 		hasMgmt = hasMgmt || a.Enclave == ifsel.Mgmt
 		j.Event("interface.assigned", "interface", a.Name, "mac", a.MAC, "enclave", a.Enclave,
-			"selector", a.Selector.String(), "source", a.Source)
+			"selector", a.Selector.String(), "source", a.Source, "refused", a.Blocks.Refused())
 	}
 	for _, i := range all {
 		if !taken[i.Name] {

@@ -202,6 +202,8 @@ cloison:
     - name: edge
       interfaces:
         - byOrder: 0
+          block_private_networks: true
+          block_bogon_networks: false
       tunnels:
         - name: ipsec-lyon
           profile: fortinet-fortigate-route@7.4
@@ -272,6 +274,13 @@ func TestLocalAndFinalFlex(t *testing.T) {
 		af.Interfaces[0].Name != "vtnet0" || af.Interfaces[0].Enclave != "edge" ||
 		af.Interfaces[1].Name != "vtnet1" || af.Interfaces[1].Enclave != "mgmt" || af.Interfaces[1].Selector.Kind != ifsel.ByMAC {
 		t.Errorf("attribution = %+v", af)
+	}
+	// Cases de la déclaration ; sans case, l'interface garde les défauts, absents du fichier.
+	if a, b := af.Interfaces[0].Refused(), af.Interfaces[1].Refused(); a != "PRIVATE" || b != "BOGON" {
+		t.Errorf("classes refusées : %q, %q", a, b)
+	}
+	if n := strings.Count(e.read("state/interfaces.json"), "block_"); n != 2 {
+		t.Errorf("%d cases écrites", n)
 	}
 	// Route par défaut de chaque Enclave, pour le jalon Enclaves : system sans route,
 	// mgmt par sa passerelle, edge par son bail DHCP, toute autre Enclave par edge.

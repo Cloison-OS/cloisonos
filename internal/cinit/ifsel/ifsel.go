@@ -14,6 +14,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/Cloison-OS/cloisonos/internal/netclass"
 )
 
 // Enclaves créées d'office (ADR-0025 § 1).
@@ -151,6 +153,7 @@ func (s Selector) Validate() error {
 type Request struct {
 	Enclave  string
 	Selector Selector
+	Blocks   netclass.Blocks
 }
 
 // Assignment est une interface rattachée à une Enclave.
@@ -162,6 +165,9 @@ type Assignment struct {
 	// quand cloison-init écrit l'attribution ; un autre outil y met son propre nom
 	// (« console » pour une réattribution depuis la console).
 	Source string `json:"source"`
+	// Cases block_… de la déclaration (ADR-0037) ; absentes, celles par défaut. La
+	// configuration enregistrée par l'API l'emporte.
+	netclass.Blocks
 }
 
 // Modes d'attribution.
@@ -373,7 +379,7 @@ func Resolve(ifs []Interface, reqs []Request) ([]Assignment, error) {
 			return nil, refuse("interface_claimed_twice", "%s demandée par %s et %s", match[0].Name, prev, r.Enclave)
 		}
 		taken[match[0].Name] = r.Enclave
-		out = append(out, Assignment{Interface: match[0], Enclave: r.Enclave, Selector: r.Selector, Source: "declared"})
+		out = append(out, Assignment{Interface: match[0], Enclave: r.Enclave, Selector: r.Selector, Source: "declared", Blocks: r.Blocks})
 	}
 	return out, nil
 }

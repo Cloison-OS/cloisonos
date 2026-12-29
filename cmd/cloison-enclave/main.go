@@ -6,7 +6,7 @@
 //
 //	cloison-enclave [options] up        crée les Enclaves, ou relève leur état si elles sont en place
 //	cloison-enclave [options] down      les défait : interfaces rendues à l'hôte, désactivées
-//	cloison-enclave [options] refresh   relève leur état (cron, chaque minute)
+//	cloison-enclave [options] refresh   relève leur état et contrôle pf (cron, chaque minute)
 //	cloison-enclave [options] devd      expose à mgmt le socket de devd (avant le démon de temps)
 //	cloison-enclave [options] rules     affiche les règles pf, sans rien appliquer
 //	cloison-enclave version
@@ -33,6 +33,7 @@ import (
 	"github.com/Cloison-OS/cloisonos/internal/enclavectl"
 	"github.com/Cloison-OS/cloisonos/internal/enclavestate"
 	"github.com/Cloison-OS/cloisonos/internal/jail"
+	"github.com/Cloison-OS/cloisonos/internal/netclass"
 	"github.com/Cloison-OS/cloisonos/internal/sandbox"
 )
 
@@ -59,6 +60,7 @@ func run(args []string) int {
 		roots    = fs.String("roots", enclavectl.DefaultRoots, "racines minimales des jails : <roots>/mgmt et <roots>/edge")
 		runDir   = fs.String("run", enclavectl.DefaultRun, "répertoire des sockets de l'hôte")
 		anchors  = fs.String("anchors", enclavectl.DefaultAnchors, "ancres DNSSEC d'unbound, monté dans mgmt")
+		config   = fs.String("config", netclass.DefaultConfig, "configuration enregistrée par l'API : alias et cases des interfaces")
 		group    = fs.String("group", enclavectl.DefaultGroup, "groupe qui lit l'état")
 		restart  = fs.String("restart", "", "services rc relancés par refresh quand les adresses d'administration changent, séparés par des virgules")
 	)
@@ -108,7 +110,7 @@ func run(args []string) int {
 		j.Console = os.Stderr
 	}
 	t := &enclavectl.Tool{StateDir: *stateDir, StateFile: *out, Roots: *roots, Run: *runDir, Anchors: *anchors,
-		Group: *group, Audit: j, Restart: services, Exec: enclavectl.SystemExec, Interfaces: ifsel.SystemInterfaces,
+		Group: *group, Config: *config, Audit: j, Restart: services, Exec: enclavectl.SystemExec, Interfaces: ifsel.SystemInterfaces,
 		JailID: jail.ID, BootID: enclavestate.KernelBootID, HasIface: func(n string) bool { _, err := net.InterfaceByName(n); return err == nil }}
 	// Un arrêt pendant la création ne laisse rien d'à moitié fait : l'échec est défait
 	// avec un contexte neuf.

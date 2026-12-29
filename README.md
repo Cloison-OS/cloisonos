@@ -177,18 +177,70 @@ Outil lancé en root par rc, une fois, après `cloison-init` et avant tout rése
 |---|---|
 | `up` | crée les Enclaves ; déjà en place, relève seulement leur état |
 | `down` | les défait : interfaces rendues à l'hôte, désactivées et sans adresse |
-| `refresh` | relève l'état, relance un `dhclient` arrêté (cron, chaque minute) ; `-restart` : services rc relancés si les adresses d'administration changent |
+| `refresh` | relève l'état, contrôle pf en entier et remet en place un jeu altéré, relance un `dhclient` arrêté (cron, chaque minute) ; `-restart` : services rc relancés si les adresses d'administration changent |
 | `devd` | expose à `mgmt` le socket de devd, à chaque démarrage du démon de temps (ADR-0030) |
-| `rules` | affiche les règles pf qui seraient posées, sans rien appliquer |
+| `rules` | affiche les règles pf que donnent l'attribution et la configuration enregistrée, sans rien appliquer |
 
 - **Tout ou rien** : au premier échec, tout est défait, l'administration reste fermée, l'état porte la cause et le code de sortie vaut 1. pf filtre dans chaque jail avant qu'une interface y soit montée ; l'interface de `mgmt` est montée la dernière.
 - **Racines** : une par Enclave (`-roots`), construite avec l'image et montée en lecture seule ; ni shell de service, ni écriture hors des répertoires d'état. `/dev/pf` n'y est jamais visible ; `/dev/bpf` ne l'est que le temps de lancer `dhclient`.
-- **pf** : tout est refusé dans les deux sens, sauf TCP 443 vers `mgmt` depuis les plages d'administration compilées (`mgmtnet`, ADR-0032), DHCP, et en sortie de `mgmt` les seuls DoT (unbound), NTS et NTP (ntpd) vers les serveurs des ADR-0030 et ADR-0031. `edge` traduit ces flux et n'ouvre rien vers `mgmt`. Au niveau Ethernet, ne sortent que les paquets autorisés par ces règles, l'ARP et, sur une interface en DHCP, la diffusion IPv4 ; règles absentes au relevé : les interfaces de l'Enclave sont coupées.
+- **pf** : tout est refusé dans les deux sens, sauf TCP 443 et l'écho ICMP et ICMPv6 vers `mgmt` depuis les plages d'administration compilées (`mgmtnet`, ADR-0032), DHCP, la découverte des voisins IPv6, et en sortie de `mgmt` les seuls DoT (unbound), NTS et NTP (ntpd) vers les serveurs des ADR-0030 et ADR-0031. `edge` traduit ces flux et n'ouvre rien vers `mgmt`. Au niveau Ethernet, ne sortent que les paquets autorisés par ces règles, l'ARP et, sur une interface en DHCP, la diffusion IPv4.
+- **Ordre du jeu** (ADR-0037, révision du 2026-12-29) : règles indispensables, puis classes d'adresses de chaque interface, puis, dans `edge`, points d'appel des tunnels (`rdr-anchor` et `anchor` `cloison/enclaves/2/tunnels/*`). Une source refusée par une classe n'atteint donc aucune règle de filtrage d'un tunnel, et les cases ne coupent pas les règles indispensables. Chaque règle porte son origine et sa raison d'être (`Tool.Rulesets`), pour être montrée telle quelle.
+- **Classes** : cinq règles fixes et cinq tables par interface, `IF_<CLASSE>_<interface>`, vides quand la case est décochée ; étiquette `class:<interface>:<CLASSE>`. Voir « Classes d'adresses ».
+- **Écho vers `mgmt`** : 20 demandes par seconde et par famille d'adresses, toutes sources confondues.
+- **Limites de pf** : toutes écrites dans le jeu, celle des ancres comprise. Un rechargement garde la limite d'ancres si elle a été relevée.
+- **Contrôle de chaque minute** : règles, traduction, filtrage Ethernet et contenu des tables sont comparés à ce que donne la configuration enregistrée, normalisé par le `pfctl` de la jail (`-nvf`).
+
+  | Constat | Suite |
+  |---|---|
+  | écart, confirmé par une seconde lecture 2 s plus tard | alerte `enclave.pf.drift`, rechargement, `enclave.pf.restored` |
+  | lecture en échec | rien n'est coupé ; alerte `enclave.pf.unchecked`, une par cause ; repris au relevé suivant |
+  | rechargement en échec | Enclave en échec, sans coupure ; repris au relevé suivant |
+  | écart toujours là après trois rechargements réussis | interfaces de l'Enclave coupées |
+  | pf inactif, refus par défaut ou filtrage Ethernet absent | interfaces de l'Enclave coupées, sans rechargement |
+
+  Le contenu des ancres de tunnel, les limites et les options ne sont pas comparés.
 - **Lien** : `epair0`, `192.0.0.0/29` et un réseau ULA. Sans interface dans `edge` (une seule carte), les mêmes flux sortent par la passerelle de `mgmt`.
 - **DHCP** : `dhclient` tourne dans la jail. Un bail hors des plages d'administration est refusé sur `mgmt`. Du serveur DHCP, l'Enclave ne prend que l'adresse et la route par défaut, avec au besoin le chemin de sa passerelle ; la MTU est ignorée, et les autres routes sont refusées, puis journalisées au relevé suivant, comme les baux refusés (`enclave.dhcp.refused`). Aucun nom n'est envoyé. Une absence de bail n'est pas un échec.
-- **État** (`internal/enclavestate`, `/var/run/cloison/enclaves/state.json`, `root:cloisonapi` 0640) : ce qui est constaté dans chaque jail, pour les services de `system`. Le relevé vient d'un processus de l'outil qui entre dans la jail et abandonne root ; aucun binaire de la jail n'est exécuté par l'hôte, et ce qu'elle rend est borné et contrôlé. pf inactif : les interfaces de l'Enclave sont coupées.
+- **État** (`internal/enclavestate`, `/var/run/cloison/enclaves/state.json`, `root:cloisonapi` 0640) : ce qui est constaté dans chaque jail, pour les services de `system`. Le relevé vient d'un processus de l'outil qui entre dans la jail et abandonne root ; aucun binaire de la jail n'est exécuté par l'hôte, et ce qu'elle rend est borné et contrôlé.
 - **Répertoires écrits par `mgmt`** : l'hôte n'y suit jamais un lien (ADR-0030). `/var/run/cloison/ntp`, que l'API parcourt pour joindre le démon de temps, est un tmpfs à lui, monté `nosymfollow` ; les ancres DNSSEC (`/var/db/cloison-unbound/data`) sont sous un répertoire que seul root traverse, et aucun processus de l'hôte ne les lit.
 - **UUID** (v7) des Enclaves et de leurs interfaces : tirés une fois, gardés dans `/var/db/cloison-init/enclave-ids.json` avec l'identifiant de l'instance ; une autre instance en tire de nouveaux. La généralisation de l'image doit effacer ce fichier (rôle `finalize` du dépôt build), comme le reste de l'état de `cloison-init`.
+
+## Classes d'adresses (#39)
+
+Paquet `internal/netclass` (ADR-0037, révision du 2026-12-29). Chaque interface refuse en entrée les classes de sources dont la case est cochée. Il ne fait que calculer.
+
+| Champ | Défaut | Alias refusé | Classe pf |
+|---|---|---|---|
+| `block_public_networks` | `false` | `SYS_PUBLIC_DENY` | `PUBLIC` |
+| `block_public_networks_extended` | `false` | `SYS_PUBLIC_DENY_EXT` | `PUBLIC_EXT` |
+| `block_private_networks` | `false` | `SYS_PRIVATE_DENY` | `PRIVATE` |
+| `block_private_networks_extended` | `false` | `SYS_PRIVATE_DENY_EXT` | `PRIVATE_EXT` |
+| `block_bogon_networks` | `true` | `SYS_BOGON_DENY` | `BOGON` |
+
+- **Alias** : `SYS_…_DENY` → `NET_…` → `RFC_…`, valeurs d'origine compilées. `RFC_…` et `NET_PUBLIC` (calculé) ne se modifient pas. Un alias n'emploie que son étage et ceux du dessous ; seul `NET_BOGON` reçoit des préfixes ; seul `SYS_PUBLIC_DENY` peut contenir `NET_PUBLIC`.
+- **`RFC_4291_RESERVED`** : tout l'IPv6 hors de `2000::/3` qui n'est dans aucun autre alias `RFC_…`. Il est calculé à la compilation, et membre de `NET_BOGON`.
+- **Refusés** : préfixe non canonique, `0.0.0.0/0`, `::/0` et tout groupe qui couvre une famille entière, boucle, nom réservé (préfixes `RFC_`, `NET_`, `SYS_`, noms sans minuscule), membre inconnu ou en double, plus de 1 000 membres.
+- **Table de `PUBLIC`** : `0.0.0.0/0`, `::/0`, puis `!` devant ce qui n'est pas public ; pf retient le préfixe le plus précis. Les autres tables n'ont que des préfixes.
+
+**Priorité d'une case** : configuration enregistrée, puis déclaration `cloison:` (`interfaces.json`), puis défaut. Une case absente laisse parler la suivante.
+
+**Configuration enregistrée** : `/var/db/cloison-api/network.json` (option `-config` de `cloison-enclave`), qu'écrira l'API. L'écriture, les routes et la CLI restent à faire (#39).
+
+```json
+{
+  "version": 1,
+  "aliases": [
+    {"name": "NET_BOGON", "members": ["RFC_1122", "RFC_5737", "198.18.7.0/24"]}
+  ],
+  "interfaces": [
+    {"name": "vtnet0", "blocks": {"block_private_networks": true, "block_bogon_networks": false}}
+  ]
+}
+```
+
+- `aliases` : membres complets de chaque alias modifié ; un alias absent garde ses valeurs d'origine. `interfaces` : cases réglées.
+- **Lecture sans confiance** : l'auteur est un compte sans privilège. Fichier ordinaire, 256 Kio au plus, aucun lien suivi ; JSON strict (ADR-0041), aucun champ inconnu. Un seul écart refuse tout le fichier.
+- **Absent** : valeurs d'origine. **Refusé** : valeurs d'origine, cases de la déclaration comprises, et alerte `network.config.refused`, une par cause ; `network.config.accepted` au retour.
 
 ## cloison-relayd : relais L4 de mgmt (#20)
 
@@ -380,6 +432,7 @@ Les Enclaves (jails VNET) n'existent pas encore dans l'image : la configuration 
 ```
 
 - `mode` : `none` (aucune interface), `single`, `dual`, `declared` (namespace `cloison:`) ou `refused` (avec `refused`, le code du refus ; `interfaces` est alors vide).
+- `block_…` : cases déclarées pour l'interface (« Classes d'adresses »). Absentes, comme dans un fichier d'une version antérieure : défauts.
 - `source` : `default` ou `declared` quand cloison-init écrit l'attribution. `unassigned` liste les interfaces physiques sans Enclave.
 - `enclaves` : route par défaut de chaque Enclave. `default_route` vaut `none`, `gateway` (passerelle de sa propre interface : `gateway4` et `gateway6` déclarées, ou `dhcp4` si elle vient du bail DHCP de `interface`) ou `edge` (par l'Enclave `edge`).
 - Le format ne change qu'avec `version`.
@@ -394,6 +447,7 @@ cloison:
     - name: edge
       interfaces:
         - byOrder: 0
+          block_private_networks: true
       tunnels:
         - name: ipsec-lyon
           profile: fortinet-fortigate-route@7.4
@@ -403,7 +457,7 @@ cloison:
 ```
 
 - `enclaves` : **liste d'objets désignés par `name`**, seule forme admise (référentiel unique des objets, ADR-0038). La forme indexée par le nom est refusée (`enclaves_not_a_list`). Noms en `[a-z][a-z0-9-]`, 31 caractères au plus ; `root`, `console` et `default` sont réservés ; `system` ne porte ni interface ni tunnel.
-- `interfaces` : liste de sélecteurs, une seule clé chacun.
+- `interfaces` : liste d'interfaces, un seul sélecteur chacune, et les cases `block_…` facultatives (booléens, « Classes d'adresses ») ; une valeur d'un autre type est refusée (`block_invalid`).
 - `tunnels` : `name` et `profile` (`nom@version`), rien d'autre.
 - **Validation stricte** : une clé inconnue, un nom mal formé ou un sélecteur invalide refusent toute la déclaration. Une clé qui annonce un secret (`psk`, `secret`, `password`, `key`…) est refusée avec le motif `secret_refused`.
 - **Application par l'API** (ADR-0014) : cloison-init ne crée ni Enclave ni tunnel. Il garde la déclaration validée dans `/var/db/cloison-init/cloison-pending.json` (0600) et la présente à l'API par l'interface `cinit.Applier`. L'API n'a pas encore de route pour la recevoir : `APISocket.Apply` rend `ErrNoRoute` sans rien envoyer, et la déclaration reste en attente (`cloison.pending`). Aucune route d'API n'est supposée.
@@ -632,7 +686,6 @@ ECDSA P-384 et SHA-384 seulement. Clés et état dans le cache scellé (`pki.sta
 
 - **Déclaration des tunnels dans l'API**, puis câblage du `Manager` dans `cloison-apid` (socket de `cloison-pfd`, résolveur).
 - **Une instance de pf par Enclave** (jail VNET) : un `cloison-pfd` par Enclave, ou un rattachement à la jail. La sonde vit dans le Perimeter `default`.
-- **Points d'appel** (`anchor`, `rdr-anchor`) dans le jeu de règles principal de l'image (dépôt build), et `set limit anchors` repris dans `pf.conf` si la limite a été relevée.
 - **Reprise après redémarrage** : l'état du `Manager` est en mémoire. Au démarrage, tout est rechargé, mais l'ancre d'un tunnel supprimé pendant l'arrêt n'est pas vidée (il faudra lister les ancres), et les dernières adresses connues d'un nom ne sont pas gardées (à conserver, ADR-0034, révision du 2026-12-24, § 6, pour ne pas bloquer un tunnel pendant une panne DNS).
 - **Attribution des identifiants numériques** (incrémentaux, jamais réutilisés) : elle revient au magasin d'objets de l'API, à écrire ; le générateur et le `Manager` les reçoivent.
 - **Résolveur** : `peerdns.Stub` interroge `127.0.0.1:53` par défaut ; l'accès de l'API, dans `system`, au résolveur de `mgmt` reste à définir.

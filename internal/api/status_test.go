@@ -28,7 +28,7 @@ const (
 
 // setState donne au banc un état : dns (paquet status) ; unhealthy se produit en
 // faisant durer le défaut au-delà de FaultDelay. probes compte les sondes.
-func (hz *harness) setState(t *testing.T, dns string, lasting bool) (probes *atomic.Int32) {
+func (hz *harness) setState(t *testing.T, dns string, lasting bool, enclaves ...string) (probes *atomic.Int32) {
 	t.Helper()
 	mid := filepath.Join(t.TempDir(), "machine-id")
 	if err := os.WriteFile(mid, []byte(testMachineID+"\n"), 0o644); err != nil {
@@ -44,6 +44,9 @@ func (hz *harness) setState(t *testing.T, dns string, lasting bool) (probes *ato
 		SyncFunc: func() (bool, bool) { return true, true },
 		NowFunc:  func() time.Time { return time.Now().Add(time.Duration(ahead.Load())) },
 		HostFunc: func() (string, error) { return "gw1.exemple.internal", nil }}
+	if len(enclaves) > 0 {
+		src.EnclavesFile = enclaves[0]
+	}
 	src.Refresh(context.Background())
 	if lasting {
 		ahead.Store(int64(status.FaultDelay))

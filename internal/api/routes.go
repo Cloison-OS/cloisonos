@@ -8,7 +8,9 @@ import (
 
 	"github.com/Cloison-OS/cloisonos/internal/apiv0"
 	"github.com/Cloison-OS/cloisonos/internal/authd"
+	"github.com/Cloison-OS/cloisonos/internal/enclaves"
 	"github.com/Cloison-OS/cloisonos/internal/naming"
+	"github.com/Cloison-OS/cloisonos/internal/openapi"
 	"github.com/Cloison-OS/cloisonos/internal/schema"
 	"github.com/Cloison-OS/cloisonos/internal/status"
 )
@@ -39,6 +41,9 @@ type route struct {
 	okDesc   string
 	headers  []string
 	errors   []string
+	// query : paramètres de requête admis (queryParams) ; tout autre reçoit 400
+	// invalid_parameter, à déclarer dans errors.
+	query []string
 	// anonymous : prototype du corps rendu sans session (optional) ; others : autres
 	// réponses qui ne sont pas des erreurs RFC 9457, par statut.
 	anonymous any
@@ -133,6 +138,7 @@ const (
 	tagSession   = "session"
 	tagStatus    = "status"
 	tagAutomatic = "automatic"
+	tagEnclaves  = "enclaves"
 	tagSpec      = "openapi"
 )
 
@@ -176,6 +182,31 @@ var routes = []route{
 			{status: http.StatusServiceUnavailable, body: true, headers: []string{hdrRetryAfter},
 				desc: "application/json : état unhealthy, corps de l'état."},
 		}},
+	{method: "GET", path: apiv0.PathEnclaves, id: "listEnclaves", tag: tagEnclaves,
+		summary: "Enclaves",
+		description: "Enclaves, triées par identifiant : system (0), mgmt (1) et edge (2) y sont toujours (ADR-0025). Lecture " +
+			"seule. Sans constat depuis le démarrage (image sans Enclaves, ou création pas encore passée), leur état est unknown.",
+		session: (*Server).listEnclaves, status: http.StatusOK, response: enclaveList{}, okDesc: "Enclaves.",
+		query: []string{paramLimit, paramCursor}, errors: []string{apiv0.CodeInvalidParameter, apiv0.CodeEnclavesUnavailable}},
+	{method: "GET", path: apiv0.PathEnclave, id: "getEnclave", tag: tagEnclaves,
+		summary: "Une Enclave",
+		description: "Enclave désignée par son nom, son UUID (forme longue ou courte) ou son identifiant numérique. UUID sans " +
+			"correspondance : 404 si l'API connaît celui de toutes les Enclaves, 503 enclaves_unavailable sinon.",
+		session: (*Server).getEnclave, status: http.StatusOK, response: enclaves.Enclave{}, okDesc: "Enclave.",
+		errors: []string{apiv0.CodeInvalidParameter, apiv0.CodeEnclavesUnavailable}},
+	{method: "GET", path: apiv0.PathInterfaces, id: "listInterfaces", tag: tagEnclaves,
+		summary: "Interfaces",
+		description: "Interfaces de toutes les Enclaves, liens entre Enclaves compris, triées par nom. Lecture seule. Sans constat " +
+			"depuis le démarrage, les interfaces ne sont pas connues : 503 enclaves_unavailable, jamais une liste vide.",
+		session: (*Server).listInterfaces, status: http.StatusOK, response: interfaceList{}, okDesc: "Interfaces.",
+		query: []string{paramLimit, paramCursor}, errors: []string{apiv0.CodeInvalidParameter, apiv0.CodeEnclavesUnavailable}},
+	{method: "GET", path: apiv0.PathInterface, id: "getInterface", tag: tagEnclaves,
+		summary: "Une interface",
+		description: "Interface désignée par son nom ou son UUID (forme longue ou courte). Une interface n'a pas d'identifiant " +
+			"numérique : cette forme, bien écrite, reçoit 404. UUID sans correspondance : 404 si toutes les Enclaves sont en place " +
+			"et l'UUID de toutes les interfaces connu, 503 enclaves_unavailable sinon.",
+		session: (*Server).getInterface, status: http.StatusOK, response: enclaves.Interface{}, okDesc: "Interface.",
+		errors: []string{apiv0.CodeInvalidParameter, apiv0.CodeEnclavesUnavailable}},
 	{method: "GET", path: apiv0.PathAutomatic, id: "listAutomatic", tag: tagAutomatic,
 		summary:     "Objets automatiques de toutes les Enclaves",
 		description: "Alias et règles en lecture seule, regroupés par parent (ADR-0034). Aucun paramètre de requête admis.",
@@ -199,15 +230,34 @@ var routes = []route{
 }
 
 // Paramètres de chemin et désignation qu'ils admettent (A32.1 à A32.4).
-var pathParams = map[string]string{
-	"enclave": "Enclave : nom, UUID (forme longue ou courte, casse indifférente) ou identifiant numérique (0 à 65 535).",
-	"tunnel":  "Tunnel de l'Enclave : nom, UUID (forme longue ou courte, casse indifférente) ou identifiant numérique (0 à 65 535).",
+var pathParams = map[string]pathParam{
+	"enclave": {"AnchorRef", "Enclave : nom, UUID (forme longue ou courte, casse indifférente) ou identifiant numérique (0 à 65 535)."},
+	"interface": {"ObjectRef", "Interface : nom, UUID (forme longue ou courte, casse indifférente) ou identifiant numérique " +
+		"(0 à 4 294 967 295)."},
+	"tunnel": {"AnchorRef", "Tunnel de l'Enclave : nom, UUID (forme longue ou courte, casse indifférente) ou identifiant numérique (0 à 65 535)."},
 }
 
-// anchorRef : schéma d'une désignation d'objet à ancre pf (identifiant sur 16
-// bits), depuis les motifs du paquet naming.
-func anchorRef() *schema.Schema {
-	return &schema.Schema{Type: "string", Description: "Désignation d'un objet à ancre pf (Enclave, tunnel, Perimeter) : " +
+// pathParam : composant du schéma d'un paramètre de chemin, et sa description.
+type pathParam struct{ schema, desc string }
+
+// Paramètres de requête des collections (A32.19).
+const (
+	paramLimit  = "limit"
+	paramCursor = "cursor"
+)
+
+var queryParams = map[string]*openapi.Parameter{
+	paramLimit: {Name: paramLimit, In: "query", Description: "Nombre d'éléments au plus par page (A32.19).",
+		Schema: &schema.Schema{Type: "integer", Minimum: schema.Int(1), Maximum: schema.Int(maxLimit), Default: defaultLimit}},
+	paramCursor: {Name: paramCursor, In: "query", Description: "Page suivante : next_cursor de la page précédente. Opaque ; " +
+		"reste juste si la collection change entre deux pages.",
+		Schema: &schema.Schema{Type: "string", Pattern: schema.Base64URLPattern, MinLength: 1, MaxLength: maxCursor}},
+}
+
+// refSchema : schéma d'une désignation (identifiant de 0 à maxID), depuis les motifs
+// du paquet naming.
+func refSchema(what string, maxID uint32, bounds string) *schema.Schema {
+	return &schema.Schema{Type: "string", Description: "Désignation d'un objet " + what + " : " +
 		"nom, UUID ou identifiant numérique (A32.1 à A32.4). Les trois formes ne se recouvrent jamais.",
 		MinLength: 1, MaxLength: 36,
 		AnyOf: []*schema.Schema{
@@ -216,8 +266,8 @@ func anchorRef() *schema.Schema {
 					"jamais un mot réservé (400 reserved_name)."},
 			{Title: "UUID, forme longue", Pattern: naming.UUIDLongPattern},
 			{Title: "UUID, forme courte", Pattern: naming.UUIDShortPattern},
-			{Title: "identifiant numérique", Pattern: naming.IDPattern(naming.MaxAnchorID),
-				Description: "Décimal sans zéro de tête, 0 à 65 535."},
+			{Title: "identifiant numérique", Pattern: naming.IDPattern(maxID),
+				Description: "Décimal sans zéro de tête, " + bounds + "."},
 		}}
 }
 

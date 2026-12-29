@@ -15,10 +15,11 @@ var states = []string{Healthy, Degraded, Unhealthy}
 func publicFields() map[string]schema.Field {
 	return map[string]schema.Field{
 		"status": {Description: "État global : unhealthy si un composant clé l'est, healthy si tous le sont, degraded sinon. " +
+			"Sans session, l'état des Enclaves y compte aussi, sans figurer dans components. " +
 			"unhealthy : réponse 503, ou 200 selon le réglage status.unhealthy_code.", Enum: states},
 		"name": {Description: "Nom court de l'appliance, jamais le nom complet ; vide si l'hôte n'a pas de nom valide.",
 			Pattern: NamePattern, MaxLength: 63},
-		"components": {Description: "État de chaque composant."},
+		"components": {Description: "État des composants."},
 	}
 }
 
@@ -51,16 +52,31 @@ func (Status) Schema() schema.Object {
 
 // Schema déclare le schéma de Components.
 func (Components) Schema() schema.Object {
-	return schema.Object{Name: "StatusComponents", Description: "Composants mesurés, tous clés. unhealthy : défaut du nœud " +
-		"lui-même, qui dure depuis 2 min. Une panne extérieure (résolveurs ou serveurs de temps amont, réseau) donne au " +
-		"pire degraded, quelle que soit sa durée.",
-		Fields: map[string]schema.Field{
-			"dns": {Description: "Résolveur local : healthy, réponse validée par DNSSEC ; degraded, réponse non validée, " +
-				"résolution en échec ou résolveur muet depuis peu ; unhealthy, résolveur local muet, même sur un nom local, " +
-				"depuis 2 min.", Enum: states},
-			"ntp": {Description: "Heure : healthy, horloge synchronisée ; degraded, synchronisation absente ou inconnue, ou " +
-				"démon de temps arrêté depuis peu ; unhealthy, démon de temps local arrêté depuis 2 min.", Enum: states},
-		}}
+	return schema.Object{Name: "StatusComponents", Description: componentsDescription, Fields: componentFields()}
+}
+
+// Schema déclare le schéma de DetailComponents.
+func (DetailComponents) Schema() schema.Object {
+	f := componentFields()
+	f["enclaves"] = schema.Field{Description: "Enclaves : healthy, toutes en place ; degraded, échec récent, ou fichier d'état " +
+		"invalide, incomplet ou disparu ; unhealthy, au moins une Enclave en échec depuis 2 min. Absent si l'appliance n'a pas " +
+		"d'état des Enclaves (image sans Enclaves).", Enum: states}
+	return schema.Object{Name: "StatusDetailComponents", Description: componentsDescription, Fields: f}
+}
+
+const componentsDescription = "Composants mesurés, tous clés. unhealthy : défaut du nœud " +
+	"lui-même, qui dure depuis 2 min. Une panne extérieure (résolveurs ou serveurs de temps amont, réseau) donne au " +
+	"pire degraded, quelle que soit sa durée."
+
+// componentFields : composants rendus avec ou sans session.
+func componentFields() map[string]schema.Field {
+	return map[string]schema.Field{
+		"dns": {Description: "Résolveur local : healthy, réponse validée par DNSSEC ; degraded, réponse non validée, " +
+			"résolution en échec ou résolveur muet depuis peu ; unhealthy, résolveur local muet, même sur un nom local, " +
+			"depuis 2 min.", Enum: states},
+		"ntp": {Description: "Heure : healthy, horloge synchronisée ; degraded, synchronisation absente ou inconnue, ou " +
+			"démon de temps arrêté depuis peu ; unhealthy, démon de temps local arrêté depuis 2 min.", Enum: states},
+	}
 }
 
 // Schema déclare le schéma de DNSResult.

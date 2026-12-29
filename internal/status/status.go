@@ -8,7 +8,8 @@
 // La route est publique : son coût ne dépend pas du nombre de requêtes. Les relevés
 // se font en arrière-plan (Run, toutes les Period) et une requête ne lit que le
 // dernier. Un composant n'est déclaré que si un relevé le mesure vraiment : dns et
-// ntp aujourd'hui (health.go).
+// ntp, et enclaves, dans le détail seulement, quand le fichier d'état des Enclaves
+// existe (health.go).
 package status
 
 import (
@@ -17,16 +18,26 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/Cloison-OS/cloisonos/internal/enclaves"
 )
 
 // Period : intervalle entre deux relevés ; un état rendu n'est jamais plus vieux,
 // à la durée des sondes près (6 s au plus).
 const Period = 10 * time.Second
 
-// Components : état de chaque composant, tous deux clés (health.go).
+// Components : état des composants rendus sans session, tous deux clés (health.go).
 type Components struct {
 	DNS string `json:"dns"`
 	NTP string `json:"ntp"`
+}
+
+// DetailComponents : état des composants rendus avec une session, tous clés.
+type DetailComponents struct {
+	DNS string `json:"dns"`
+	NTP string `json:"ntp"`
+	// Enclaves : vide sans fichier d'état des Enclaves (image sans Enclaves).
+	Enclaves string `json:"enclaves,omitempty"`
 }
 
 // Public est la réponse de GET /api/v0/status sans session : rien d'autre que l'état
@@ -39,24 +50,27 @@ type Public struct {
 
 // Status est la réponse de GET /api/v0/status avec une session.
 type Status struct {
-	Status     string     `json:"status"`
-	Name       string     `json:"name"`
-	Components Components `json:"components"`
-	Product    string     `json:"product"`
-	Version    string     `json:"version"`
-	Flavor     string     `json:"flavor"`
-	FreeBSD    string     `json:"freebsd"`
-	Time       time.Time  `json:"time"`
-	TimeSync   string     `json:"time_sync"` // "synchronized", "unsynchronized", "unknown"
-	DNS        DNSResult  `json:"dns"`
-	MachineID  string     `json:"machine_id,omitempty"`
-	VMUUID     string     `json:"vm_uuid,omitempty"`
+	Status     string           `json:"status"`
+	Name       string           `json:"name"`
+	Components DetailComponents `json:"components"`
+	Product    string           `json:"product"`
+	Version    string           `json:"version"`
+	Flavor     string           `json:"flavor"`
+	FreeBSD    string           `json:"freebsd"`
+	Time       time.Time        `json:"time"`
+	TimeSync   string           `json:"time_sync"` // "synchronized", "unsynchronized", "unknown"
+	DNS        DNSResult        `json:"dns"`
+	MachineID  string           `json:"machine_id,omitempty"`
+	VMUUID     string           `json:"vm_uuid,omitempty"`
+	// EnclavesCause : ce qui ne va pas dans les Enclaves, pour l'audit ; jamais rendu.
+	EnclavesCause string `json:"-"`
 }
 
 // Public rend la part de l'état admise sans session. Chaque champ est recopié un à
-// un : un champ ajouté à Status n'y entre jamais de lui-même.
+// un : un champ ajouté à Status n'y entre jamais de lui-même. L'état global compte
+// tous les composants, enclaves compris, sans dire lequel est en cause.
 func (s Status) Public() Public {
-	return Public{Status: s.Status, Name: s.Name, Components: s.Components}
+	return Public{Status: s.Status, Name: s.Name, Components: Components{DNS: s.Components.DNS, NTP: s.Components.NTP}}
 }
 
 // Source relève l'état et garde le dernier relevé.
@@ -71,9 +85,12 @@ type Source struct {
 	MachineIDFile string // /etc/machine-id ; vide : identifiant non rendu
 	VMUUID        string // UUID SMBIOS, déjà validé (ParseVMUUID) ; vide : non rendu
 
-	// Changed est appelée quand l'état global ou celui d'un composant change
-	// (journal d'audit) ; from est vide au premier relevé.
-	Changed func(from string, now Public)
+	EnclavesFile string // fichier d'état des Enclaves (enclavestate.Path) ; vide : non mesuré
+	BootID       string // démarrage courant (kern.boot_id) ; un état relevé pendant un autre est périmé ; vide : non comparé
+
+	// Changed est appelée quand l'état global, celui d'un composant ou la cause
+	// d'un défaut des Enclaves change (journal d'audit) ; from est vide au premier relevé.
+	Changed func(from string, now Status)
 
 	// Fonctions remplaçables (tests) ; par défaut ProbeDNS, ntp_gettime(2),
 	// probeDaemon, time.Now, os.Hostname.
@@ -85,8 +102,9 @@ type Source struct {
 
 	last atomic.Pointer[Status] // dernier relevé
 
-	mu       sync.Mutex // un relevé à la fois ; protège dns et ntp
-	dns, ntp tracker
+	mu            sync.Mutex // un relevé à la fois ; protège les champs suivants
+	dns, ntp, enc tracker
+	encSeen       bool // fichier d'état des Enclaves déjà lu
 }
 
 func (s *Source) now() time.Time {
@@ -138,19 +156,27 @@ func (s *Source) Refresh(ctx context.Context) {
 	}
 
 	now := s.now()
-	st.Components = Components{
+	st.Components = DetailComponents{
 		DNS: s.dns.next(dnsHealth(st.DNS.State), now),
 		NTP: s.ntp.next(ntpHealth(st.TimeSync, stopped(ctx, s.NTPSocket)), now),
 	}
-	st.Status = overall(st.Components)
+	cond, cause := enclaves.Probe(s.EnclavesFile, s.BootID)
+	if v, measured := enclavesHealth(cond, s.encSeen); measured {
+		if cond == enclaves.Unmeasured {
+			cause = "missing"
+		}
+		s.encSeen, st.EnclavesCause = true, cause
+		st.Components.Enclaves = s.enc.next(v, now)
+	}
+	st.Status = overall(st.Components.DNS, st.Components.NTP, st.Components.Enclaves)
 
 	old := s.last.Swap(st)
 	if s.Changed != nil {
 		switch {
 		case old == nil:
-			s.Changed("", st.Public())
-		case old.Components != st.Components:
-			s.Changed(old.Status, st.Public())
+			s.Changed("", *st)
+		case old.Components != st.Components || old.EnclavesCause != st.EnclavesCause:
+			s.Changed(old.Status, *st)
 		}
 	}
 }

@@ -2,7 +2,11 @@
 
 package status
 
-import "time"
+import (
+	"time"
+
+	"github.com/Cloison-OS/cloisonos/internal/enclaves"
+)
 
 // État d'un composant, et état global de l'appliance (A38.2). Liste fermée.
 const (
@@ -27,7 +31,7 @@ type verdict int
 const (
 	good  verdict = iota // sain
 	weak                 // mal, sans que le nœud soit en cause : degraded, jamais unhealthy
-	fault                // démon local arrêté, ou résolveur local muet : degraded, puis unhealthy (FaultDelay)
+	fault                // démon local arrêté, résolveur local muet, Enclave en échec : degraded, puis unhealthy (FaultDelay)
 )
 
 func dnsHealth(state string) verdict {
@@ -48,6 +52,21 @@ func ntpHealth(sync string, stopped bool) verdict {
 		return good
 	}
 	return weak // unsynchronized, unknown
+}
+
+// enclavesHealth : une Enclave en échec est un défaut du nœud. Un fichier d'état
+// illisible, d'un autre démarrage, ou disparu après avoir été lu (seen), ne prouve rien de tel : degraded au
+// pire. measured est faux sans fichier : image sans Enclaves, composant non déclaré.
+func enclavesHealth(c enclaves.Condition, seen bool) (v verdict, measured bool) {
+	switch c {
+	case enclaves.Unmeasured:
+		return weak, seen
+	case enclaves.Healthy:
+		return good, true
+	case enclaves.Broken:
+		return fault, true
+	}
+	return weak, true
 }
 
 // tracker suit un composant d'un relevé à l'autre.
@@ -73,14 +92,17 @@ func (t *tracker) next(v verdict, now time.Time) string {
 	return Degraded
 }
 
-// overall : état global. Les deux composants sont clés : unhealthy si l'un l'est,
-// healthy s'ils le sont tous, degraded sinon.
-func overall(c Components) string {
-	switch {
-	case c.DNS == Unhealthy || c.NTP == Unhealthy:
-		return Unhealthy
-	case c.DNS == Healthy && c.NTP == Healthy:
-		return Healthy
+// overall : état global. Tous les composants mesurés sont clés : unhealthy si l'un
+// l'est, healthy s'ils le sont tous, degraded sinon. Un état vide n'est pas mesuré.
+func overall(states ...string) string {
+	out := Healthy
+	for _, s := range states {
+		switch s {
+		case Unhealthy:
+			return Unhealthy
+		case Degraded:
+			out = Degraded
+		}
 	}
-	return Degraded
+	return out
 }

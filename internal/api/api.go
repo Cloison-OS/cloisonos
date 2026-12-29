@@ -3,8 +3,9 @@
 // Package api porte les routes de l'API v0 minimale (squelette v0, cloisonos#19),
 // toutes sous /api/v0/ (révision A32, cloisonos#46) : ouverture et fermeture de
 // session (compte local + TOTP ou code de secours, A15), whoami et status en
-// lecture seule (status : état minimal sans session, détail avec, A38.2), et lecture des objets automatiques par parent (ADR-0034, section
-// « Automatiques »). Aucune écriture de configuration.
+// lecture seule (status : état minimal sans session, détail avec, A38.2), lecture des
+// Enclaves et des interfaces (A46), et des objets automatiques par parent (ADR-0034,
+// section « Automatiques »). Aucune écriture de configuration.
 //
 // La session se transporte de deux façons, au choix du client à l'ouverture :
 // jeton Bearer (CLI, automates) ou cookie HttpOnly avec jeton anti-CSRF (interface
@@ -36,11 +37,9 @@ package api
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"io"
 	"net"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -100,6 +99,12 @@ type Server struct {
 	Audit         audit.Logger
 	// Automatic : objets automatiques, en lecture seule ; nil : aucun.
 	Automatic AutomaticSource
+	// EnclavesFile : fichier d'état des Enclaves (enclavestate.Path), source de
+	// /enclaves et /interfaces ; vide : traité comme un fichier absent.
+	EnclavesFile string
+	// BootID : démarrage courant (kern.boot_id, comme enclavestate.File.BootID) ; un
+	// état relevé pendant un autre est tenu pour absent. Vide : non comparé.
+	BootID string
 	// Floor : durée minimale d'une réponse à POST /api/v0/session, succès ou échec.
 	Floor time.Duration
 	// Web : fichiers statiques de l'interface web (cloisonos#22, paquet webui) ;
@@ -662,13 +667,7 @@ type automaticResponse struct {
 // identifiant numérique (16 bits : ils portent une ancre pf). Lecture seule : ces
 // objets ne se modifient que par leur parent.
 func (s *Server) automatic(w http.ResponseWriter, r *http.Request, a authed) {
-	if q := r.URL.Query(); len(q) != 0 {
-		var fields []apiv0.FieldError
-		for k := range q {
-			fields = append(fields, apiv0.FieldError{Parameter: k, Detail: "paramètre non admis"})
-		}
-		slices.SortFunc(fields, func(a, b apiv0.FieldError) int { return strings.Compare(a.Parameter, b.Parameter) })
-		writeProblem(w, apiv0.CodeInvalidParameter, "Aucun paramètre admis.", fields...)
+	if _, ok := query(w, r); !ok {
 		return
 	}
 	var refs [2]naming.Ref
@@ -677,16 +676,10 @@ func (s *Server) automatic(w http.ResponseWriter, r *http.Request, a authed) {
 		if v == "" {
 			continue
 		}
-		ref, err := naming.ParseRef(v, naming.MaxAnchorID)
-		if err != nil {
-			code, detail := apiv0.CodeInvalidReference, "Désignation attendue : nom, UUID ou identifiant numérique."
-			if errors.Is(err, naming.ErrReserved) {
-				code, detail = apiv0.CodeReservedName, "Mot réservé : il ne désigne aucun objet."
-			}
-			writeProblem(w, code, detail, apiv0.FieldError{Parameter: name, Detail: err.Error()})
+		var ok bool
+		if refs[i], ok = ref(w, name, v, naming.MaxAnchorID); !ok {
 			return
 		}
-		refs[i] = ref
 	}
 	resp := automaticResponse{Parents: []tunnelapply.Parent{}}
 	found := refs[0].IsZero()

@@ -34,6 +34,9 @@ const (
 	PathAutomatic        = PathEnclaves + "/automatic"
 	PathEnclaveAutomatic = PathEnclaves + "/{enclave}/automatic"
 	PathTunnelAutomatic  = PathEnclaves + "/{enclave}/tunnels/{tunnel}/automatic"
+	PathEnclave          = PathEnclaves + "/{enclave}"
+	PathInterfaces       = "/interfaces"
+	PathInterface        = PathInterfaces + "/{interface}"
 	PathOpenAPI          = "/openapi.json"
 )
 
@@ -113,7 +116,7 @@ var catalog = []struct {
 }{
 	{CodeInvalidBody, http.StatusBadRequest, "Corps refusé par l'analyse stricte (ADR-0041) : JSON mal formé ou vide, UTF-8 invalide, octet nul, clé en double, champ inconnu ou interdit, nombre hors des entiers sûrs, racine qui n'est pas un objet, donnée après elle, profondeur ou nombre d'éléments dépassés (errors[].pointer : le champ, s'il est connu)."},
 	{CodeInvalidField, http.StatusBadRequest, "Valeur d'un champ refusée par le schéma de la route : type, null, longueur, motif, énumération, borne, ou champ obligatoire absent (errors[].pointer, jamais la valeur)."},
-	{CodeInvalidParameter, http.StatusBadRequest, "Paramètre de requête non admis par la route (errors[].parameter)."},
+	{CodeInvalidParameter, http.StatusBadRequest, "Paramètre de requête non admis par la route, répété, ou de valeur invalide (errors[].parameter)."},
 	{CodeInvalidHeader, http.StatusBadRequest, "En-tête CloisonOS-* qu'un client n'a pas à envoyer, ou répété (errors[].parameter : son nom, jamais sa valeur)."},
 	{CodeInvalidReference, http.StatusBadRequest, "Désignation illisible : ni nom valide, ni UUID, ni identifiant dans ses bornes (errors[].parameter)."},
 	{CodeReservedName, http.StatusBadRequest, "Mot réservé employé comme nom ou désignation (errors[].parameter)."},
@@ -127,6 +130,7 @@ var catalog = []struct {
 	{CodeUnsupportedMediaType, http.StatusUnsupportedMediaType, "Corps d'un autre type que application/json (seul paramètre toléré : charset=utf-8)."},
 	{CodeTooManyAttempts, http.StatusTooManyRequests, "Trop d'échecs de connexion, par origine ou par compte (Retry-After)."},
 	{CodeAuthUnavailable, http.StatusServiceUnavailable, "Vérification des identifiants indisponible (cloison-authd)."},
+	{CodeEnclavesUnavailable, http.StatusServiceUnavailable, "État des Enclaves absent (image sans Enclaves, ou création pas encore passée depuis le démarrage), illisible, invalide ou sans l'UUID demandé : l'API ne peut pas répondre."},
 	{CodeNotInitialized, http.StatusServiceUnavailable, "Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After)."},
 }
 
@@ -145,7 +149,7 @@ type FieldError struct {
 const (
 	CodeInvalidBody          = "invalid_body"           // 400 : corps refusé par l'analyse stricte, champ inconnu
 	CodeInvalidField         = "invalid_field"          // 400 : valeur d'un champ refusée par le schéma
-	CodeInvalidParameter     = "invalid_parameter"      // 400 : paramètre de requête non admis
+	CodeInvalidParameter     = "invalid_parameter"      // 400 : paramètre de requête non admis ou invalide
 	CodeInvalidHeader        = "invalid_header"         // 400 : en-tête CloisonOS-* non admis d'un client (A43)
 	CodeInvalidReference     = "invalid_reference"      // 400 : ni nom, ni UUID, ni identifiant numérique
 	CodeReservedName         = "reserved_name"          // 400 : mot réservé employé comme nom
@@ -159,6 +163,7 @@ const (
 	CodeUnsupportedMediaType = "unsupported_media_type" // 415 : application/json attendu
 	CodeTooManyAttempts      = "too_many_attempts"      // 429, avec Retry-After
 	CodeAuthUnavailable      = "auth_unavailable"       // 503 : cloison-authd indisponible
+	CodeEnclavesUnavailable  = "enclaves_unavailable"   // 503 : état des Enclaves absent, périmé ou invalide
 	CodeNotInitialized       = "not_initialized"        // 503, avec Retry-After : appliance non initialisée (B29)
 )
 
@@ -185,7 +190,7 @@ func (FieldError) Schema() schema.Object {
 		"l'un ou l'autre.", Fields: map[string]schema.Field{
 		"pointer": {Description: "Pointeur JSON (RFC 6901) du champ, en fragment d'URI : #/transport.",
 			Pattern: `^#(/.*)?$`},
-		"parameter": {Description: "Paramètre du chemin ou de la requête (enclave, tunnel…), ou nom d'en-tête (invalid_header)."},
+		"parameter": {Description: "Paramètre du chemin ou de la requête (enclave, tunnel, limit…), ou nom d'en-tête (invalid_header)."},
 		"detail":    {Description: "Raison du refus, sans la valeur reçue."},
 	}}
 }

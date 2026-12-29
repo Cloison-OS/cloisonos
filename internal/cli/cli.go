@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause
 
 // Package cli porte la CLI cloison minimale (squelette v0, cloisonos#21) :
-// login, whoami, status, logout, forget-root, profile. Lecture seule, aucune commande de configuration.
+// login, whoami, status, enclave, interface, logout, forget-root, profile. Lecture seule, aucune commande de configuration.
 //
 // Session (ADR-0018, révision du 2026-12-24) : « cloison login » ouvre la session
 // et range son jeton dans un fichier propre à l'utilisateur (paquet tokenstore) ;
@@ -80,6 +80,8 @@ Commandes :
   whoami    compte, second facteur et expiration de la session
   status    état de l'appliance, en lecture seule ; « cloison -public status » :
             état de santé seul, sans session
+  enclave   Enclaves, en lecture seule : list, show <Enclave>
+  interface interfaces réseau, en lecture seule : list, show <interface>
   logout    révoque la session et supprime son jeton
   forget-root
             oublie la racine enregistrée pour cette API (et sa session locale)
@@ -132,6 +134,7 @@ type app struct {
 	public  bool // status sans session
 	stdin   bool
 	timeout time.Duration
+	object  string // enclave show, interface show : désignation ; vide : list
 
 	name            string             // profil en vigueur ; vide : aucun (premier contact)
 	prof            tokenstore.Profile // son contenu
@@ -163,7 +166,7 @@ func Run(e Env) int {
 		caFile  = fs.String("ca", e.Getenv("CLOISON_CA"), "racine de l'appliance en PEM (root.crt, profil), au lieu de -fingerprint ou avec lui (ou CLOISON_CA)")
 		server  = fs.String("server-name", e.Getenv("CLOISON_SERVER_NAME"), "nom vérifié dans le certificat de l'API, si -api n'en est pas un (ou CLOISON_SERVER_NAME)")
 		user    = fs.String("user", e.Getenv("CLOISON_USER"), "compte local (ou CLOISON_USER ; à défaut, le compte du profil ; demandé sinon)")
-		asJSON  = fs.Bool("json", false, "réponses de whoami, status, profile list et profile show en JSON")
+		asJSON  = fs.Bool("json", false, "réponses de whoami, status, enclave, interface, profile list et profile show en JSON")
 		public  = fs.Bool("public", false, "status : état de santé minimal, sans session ni identifiants")
 		timeout = fs.Duration("timeout", 30*time.Second, "délai d'une requête")
 	)
@@ -177,7 +180,8 @@ func Run(e Env) int {
 		return ExitUsage
 	}
 	a.json, a.public, a.timeout, a.user = *asJSON, *public, *timeout, *user
-	if fs.NArg() == 0 || (fs.Arg(0) != "profile" && fs.NArg() != 1) {
+	object := fs.Arg(0) == "enclave" || fs.Arg(0) == "interface"
+	if fs.NArg() == 0 || (fs.Arg(0) != "profile" && !object && fs.NArg() != 1) {
 		fs.Usage()
 		return ExitUsage
 	}
@@ -190,6 +194,14 @@ func Run(e Env) int {
 		fs.Usage()
 		return ExitOK
 	case "login", "whoami", "status", "logout", "forget-root", "profile":
+	case "enclave", "interface":
+		if err := a.parseObject(cmd, fs.Args()[1:]); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return ExitOK
+			}
+			fmt.Fprintln(e.Stderr, "cloison :", clean(err.Error()))
+			return ExitUsage
+		}
 	default:
 		fmt.Fprintf(e.Stderr, "cloison : commande inconnue : %s\n\n", clean(cmd))
 		fs.Usage()
@@ -667,7 +679,7 @@ func (a *app) cmdLogin() int {
 	return ExitOK
 }
 
-// cmdRead : whoami ou status, avec la session gardée ; les identifiants ne sont
+// cmdRead : whoami, status, enclave ou interface, avec la session gardée ; les identifiants ne sont
 // demandés que si elle manque, a expiré ou est refusée par l'API.
 func (a *app) cmdRead(cmd string) int {
 	if a.public {
@@ -742,6 +754,10 @@ func (a *app) exec(cmd, token string) error {
 	ctx, cancel := a.ctx()
 	defer cancel()
 	switch cmd {
+	case "enclave":
+		return a.enclave(ctx, token)
+	case "interface":
+		return a.iface(ctx, token)
 	case "whoami":
 		w, raw, err := a.client.Whoami(ctx, token)
 		if err != nil {
@@ -768,8 +784,12 @@ func (a *app) exec(cmd, token string) error {
 		if a.json {
 			return a.raw(raw)
 		}
-		fmt.Fprintf(a.Stdout, "État    : %s (DNS : %s, heure : %s)\nNom     : %s\n", label(health, s.Status),
-			label(health, s.Components["dns"]), label(health, s.Components["ntp"]), orDash(s.Name))
+		encl := ""
+		if v := s.Components["enclaves"]; v != "" { // absent sans session, ou image sans Enclaves
+			encl = ", Enclaves : " + label(health, v)
+		}
+		fmt.Fprintf(a.Stdout, "État    : %s (DNS : %s, heure : %s%s)\nNom     : %s\n", label(health, s.Status),
+			label(health, s.Components["dns"]), label(health, s.Components["ntp"]), encl, orDash(s.Name))
 		if token == "" {
 			return nil
 		}

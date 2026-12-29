@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/Cloison-OS/cloisonos/internal/enclavestate"
 )
 
 func TestParseOSRelease(t *testing.T) {
@@ -92,7 +94,7 @@ func newBench(t *testing.T) *bench {
 		DaemonFunc: func(context.Context, string) bool { return b.stop },
 		NowFunc:    func() time.Time { return b.now },
 		HostFunc:   func() (string, error) { return b.host, nil },
-		Changed:    func(from string, p Public) { b.events = append(b.events, from+">"+p.Status) },
+		Changed:    func(from string, p Status) { b.events = append(b.events, from+">"+p.Status) },
 	}
 	return b
 }
@@ -382,5 +384,74 @@ func TestIdentifiers(t *testing.T) {
 	}
 	if readMachineID(f+"-absent") != "" {
 		t.Error("fichier absent")
+	}
+}
+
+// Composant enclaves : absent sans fichier d'état ; une Enclave en échec est un
+// défaut du nœud ; un fichier invalide ou disparu, au pire degraded.
+func TestEnclavesComponent(t *testing.T) {
+	b := newBench(t)
+	b.EnclavesFile = filepath.Join(t.TempDir(), "state.json")
+	var causes []string
+	b.Changed = func(_ string, st Status) { causes = append(causes, st.Components.Enclaves+"/"+st.EnclavesCause) }
+	check := func(d time.Duration, global, enclaves string) {
+		t.Helper()
+		b.after(d)
+		st := b.Get()
+		if st.Status != global || st.Components.Enclaves != enclaves {
+			t.Errorf("+%v : %s, enclaves %q ; attendu %s, %q", d, st.Status, st.Components.Enclaves, global, enclaves)
+		}
+	}
+	now, before := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	b.BootID = now
+	boot := ""
+	write := func(edge, cause string) {
+		t.Helper()
+		if err := enclavestate.Write(b.EnclavesFile, &enclavestate.File{Version: enclavestate.Version, UpdatedAt: b.now, BootID: boot,
+			Enclaves: []enclavestate.Enclave{{ID: 0, Name: "system", Status: "up"}, {ID: 1, Name: "mgmt", Status: "up"},
+				{ID: 2, Name: "edge", Status: edge, Error: cause}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const year = 365 * 24 * time.Hour
+	check(0, Healthy, "")
+	raw, _ := json.Marshal(b.Get())
+	if !strings.Contains(string(raw), `"components":{"dns":"healthy","ntp":"healthy"}`) {
+		t.Errorf("image sans Enclaves : %s", raw)
+	}
+	check(year, Healthy, "")
+	write("up", "")
+	check(Period, Healthy, Healthy)
+	write("failed", "interface introuvable")
+	check(Period, Degraded, Degraded)
+	check(FaultDelay-time.Second, Degraded, Degraded)
+	check(time.Second, Unhealthy, Unhealthy)
+	if raw, _ = json.Marshal(b.Get().Public()); string(raw) != `{"status":"unhealthy","name":"gw1","components":{"dns":"healthy","ntp":"healthy"}}` {
+		t.Errorf("état minimal : %s", raw)
+	}
+	if raw, _ = json.Marshal(b.Get()); strings.Contains(string(raw), "failed: edge") {
+		t.Errorf("cause rendue : %s", raw)
+	}
+	_ = os.WriteFile(b.EnclavesFile, []byte("{"), 0o600)
+	check(Period, Degraded, Degraded)
+	check(year, Degraded, Degraded)
+	_ = os.Remove(b.EnclavesFile)
+	check(year, Degraded, Degraded)
+	write("up", "")
+	check(Period, Healthy, Healthy)
+	// Fichier d'un autre démarrage : degraded au pire, même s'il porte un échec ; puis
+	// l'outil passe.
+	boot = before
+	write("failed", "interface introuvable")
+	check(Period, Degraded, Degraded)
+	check(year, Degraded, Degraded)
+	boot = now
+	write("up", "")
+	check(Period, Healthy, Healthy)
+	got := strings.Join(causes, " | ")
+	for _, want := range []string{"degraded/failed: edge | unhealthy/failed: edge | degraded/état des Enclaves", "| degraded/missing | healthy/ | degraded/stale | healthy/"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("audit sans %q : %s", want, got)
+		}
 	}
 }

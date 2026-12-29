@@ -1,0 +1,96 @@
+// SPDX-License-Identifier: BSD-2-Clause
+
+package enclaves
+
+import (
+	"github.com/Cloison-OS/cloisonos/internal/cinit/ifsel"
+	"github.com/Cloison-OS/cloisonos/internal/naming"
+	"github.com/Cloison-OS/cloisonos/internal/schema"
+)
+
+var (
+	enclaveID   = schema.Field{Description: "Identifiant numérique de l'Enclave.", Min: schema.Int(0), Max: schema.Int(int64(naming.MaxAnchorID))}
+	enclaveName = schema.Field{Description: "Nom de l'Enclave.", Pattern: naming.NamePattern, MaxLength: naming.MaxNameLen}
+	ifName      = schema.Field{Description: "Nom de l'interface.", Pattern: naming.NamePattern, MaxLength: maxIfName}
+	observedAt  = schema.Field{Description: "Date du constat, UTC : celle du dernier relevé de l'outil de création, qui passe chaque minute."}
+)
+
+const (
+	macPattern  = `^[0-9a-f]{2}(:[0-9a-f]{2}){5}$`
+	uuidPattern = `^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`
+)
+
+func uuidField(of string) schema.Field {
+	return schema.Field{Description: "UUID v7 de " + of + ", stable d'un démarrage à l'autre, forme longue minuscule ; absent si l'API " +
+		"ne le connaît pas.", Pattern: uuidPattern}
+}
+
+// Schema déclare le schéma d'Enclave (paquet schema, ADR-0041).
+func (Enclave) Schema() schema.Object {
+	return schema.Object{Name: "Enclave", Description: "Enclave, en lecture seule. system (0), mgmt (1) et edge (2) existent " +
+		"toujours et ne se suppriment jamais (ADR-0025).",
+		Fields: map[string]schema.Field{
+			"id": enclaveID, "name": enclaveName, "uuid": uuidField("l'Enclave"),
+			"status": {Description: "État constaté."},
+		}}
+}
+
+// Schema déclare le schéma d'EnclaveStatus.
+func (EnclaveStatus) Schema() schema.Object {
+	return schema.Object{Name: "EnclaveStatus", Description: "État constaté d'une Enclave par l'outil qui la crée.",
+		Fields: map[string]schema.Field{
+			"state": {Description: "up : créée, interfaces en place, pf actif ; failed : création incomplète (error) ; " +
+				"unknown : aucun constat (image sans Enclaves, ou création pas encore passée depuis le démarrage).", Enum: []string{Up, Failed, Unknown}},
+			"error": {Description: "Cause de l'échec, pour un humain ; présent avec failed seulement."},
+			"interfaces": {Description: "Noms des interfaces de l'Enclave, triés ; absent si l'état est unknown.",
+				Items: &ifName},
+			"observed_at": {Description: observedAt.Description + " Absent si l'état est unknown."},
+		}}
+}
+
+// Schema déclare le schéma d'Interface.
+func (Interface) Schema() schema.Object {
+	return schema.Object{Name: "Interface", Description: "Interface réseau, en lecture seule.",
+		Fields: map[string]schema.Field{
+			"name":    ifName,
+			"uuid":    uuidField("l'interface ; il suit le nom de l'interface"),
+			"enclave": {Description: "Enclave qui porte l'interface."},
+			"status":  {Description: "État constaté."},
+		}}
+}
+
+// Schema déclare le schéma d'EnclaveRef.
+func (EnclaveRef) Schema() schema.Object {
+	return schema.Object{Name: "InterfaceEnclave", Description: "Enclave d'attribution d'une interface.",
+		Fields: map[string]schema.Field{"id": enclaveID, "name": enclaveName}}
+}
+
+// Schema déclare le schéma d'InterfaceStatus.
+func (InterfaceStatus) Schema() schema.Object {
+	return schema.Object{Name: "InterfaceStatus", Description: "État constaté d'une interface.",
+		Fields: map[string]schema.Field{
+			"up": {Description: "Interface active."},
+			"enclave_link": {Description: "Vrai pour un lien entre Enclaves, créé par la plateforme ; faux pour une interface " +
+				"rattachée à l'Enclave. Ne dit rien du câble."},
+			"mac": {Description: "Adresse MAC ; absente si l'interface n'en a pas.", Pattern: macPattern},
+			"addresses": {Description: "Adresses et longueur de préfixe.",
+				Items: &schema.Field{Description: "Adresse IPv4 ou IPv6 en notation CIDR."}},
+			"selector": {Description: "Sélecteur qui a rattaché l'interface à l'Enclave ; absent du lien, et si l'outil de " +
+				"création ne le donne pas."},
+			"source": {Description: "Origine du rattachement : default (aucune déclaration), declared (namespace cloison:), ou nom " +
+				"de l'outil qui l'a fait (console) ; liste ouverte. Absente comme selector.", Pattern: `^[a-z][a-z0-9_-]{0,30}$`, MaxLength: 31},
+			"observed_at": observedAt,
+		}}
+}
+
+// Schema déclare le schéma de Selector.
+func (Selector) Schema() schema.Object {
+	return schema.Object{Name: "InterfaceSelector", Description: "Sélecteur d'interface (ADR-0025 § 3) : exactement un champ. " +
+		"by_order, by_name, by_mac et by_address sont byOrder, byName, byMAC et byAddress du namespace cloison:.",
+		Fields: map[string]schema.Field{
+			"by_order":   {Description: "Rang, dans l'ordre du numéro d'unité.", Min: schema.Int(0), Max: schema.Int(ifsel.MaxOrder)},
+			"by_name":    {Description: "Nom de l'interface.", MaxLength: maxIfName},
+			"by_mac":     {Description: "Adresse MAC.", Pattern: macPattern},
+			"by_address": {Description: "Préfixe IPv4 ou IPv6, en notation CIDR, qui contient une adresse de l'interface."},
+		}}
+}

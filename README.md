@@ -41,8 +41,11 @@ Toutes les routes sont sous **`/api/v0/`** (révision A32 de l'API, #46 ; [réf�
 | `GET /api/v0/whoami` | compte, second facteur utilisé, expiration |
 | `GET /api/v0/status` | **publique** : état de santé minimal sans session ; avec une session, version, flavor, heure (synchronisation du noyau, ADR-0030), résolveur DNS (validation DNSSEC, ADR-0031), identifiant de machine et UUID de la machine virtuelle (voir « Route d'état ») |
 | `GET /api/v0/enclaves`, `GET /api/v0/enclaves/{enclave}` | Enclaves, en lecture seule (A46, voir « Enclaves et interfaces ») |
-| `GET /api/v0/interfaces`, `GET /api/v0/interfaces/{interface}` | interfaces, en lecture seule : Enclave d'attribution, état, adresses |
-| `GET /api/v0/enclaves/automatic` | objets automatiques (alias et règles en lecture seule), regroupés par parent (ADR-0034) |
+| `GET /api/v0/interfaces`, `GET /api/v0/interfaces/{interface}` | interfaces : Enclave d'attribution, état, adresses, cases (`spec`) |
+| `PATCH /api/v0/interfaces/{interface}` | cases de l'interface (ADR-0037, voir « Classes d'adresses ») |
+| `GET /api/v0/enclaves/{enclave}/aliases`, `GET /api/v0/enclaves/{enclave}/aliases/{alias}` | alias de la plateforme ; en lecture seule hors de `system` |
+| `PATCH /api/v0/enclaves/system/aliases/{alias}` | membres d'un alias modifiable, ou retour aux valeurs d'origine |
+| `GET /api/v0/enclaves/automatic` | objets automatiques (alias et règles en lecture seule), regroupés par parent (ADR-0034), et règles de chaque Enclave (`rules`) |
 | `GET /api/v0/enclaves/{enclave}/automatic` | ceux d'une Enclave |
 | `GET /api/v0/enclaves/{enclave}/tunnels/{tunnel}/automatic` | ceux d'un tunnel |
 | `GET /api/v0/openapi.json` | spécification OpenAPI 3.1 de l'API (ci-dessous), après authentification, Flex comme Locked |
@@ -77,15 +80,15 @@ go generate ./apispec
 
 - `-machine-id` (défaut `/etc/machine-id`) et `-vm-uuid` (UUID SMBIOS, lu par le script rc : l'utilisateur de l'API n'a pas accès à `kenv`) donnent les identifiants du détail.
 
-**Enclaves et interfaces** (ADR-0025, A46, #38, paquet `internal/enclaves`) : lecture seule, avec une session ; toute autre méthode reçoit `405`. Source : le fichier d'état qu'écrit l'outil de création (`-enclaves`, défaut `/var/run/cloison/enclaves/state.json`, paquet `internal/enclavestate`), relu à chaque requête et contrôlé en entier, une partie de son contenu venant des jails.
+**Enclaves et interfaces** (ADR-0025, A46, #38, paquet `internal/enclaves`) : lecture seule, cases des interfaces exceptées, avec une session ; toute autre méthode reçoit `405`. Source : le fichier d'état qu'écrit l'outil de création (`-enclaves`, défaut `/var/run/cloison/enclaves/state.json`, paquet `internal/enclavestate`), relu à chaque requête et contrôlé en entier, une partie de son contenu venant des jails.
 
 - **Aucun constat pour ce démarrage** (image sans Enclaves, création pas encore passée, ou fichier relevé pendant un autre démarrage) : `system`, `mgmt` et `edge` sont rendues à l'état `unknown` ; les interfaces ne sont pas connues, `503 enclaves_unavailable` plutôt qu'une liste vide. **Fichier illisible ou invalide** : `503 enclaves_unavailable` sur les quatre routes, cause au journal (`status.changed`, `enclaves_cause`).
 - **Fichier périmé** : son `boot_id` diffère du `kern.boot_id` du noyau, lu au lancement de l'API. Rien n'en est rendu, pas même un échec. Un `boot_id` absent, d'un côté ou de l'autre, ne permet pas de comparer : le fichier est lu. L'outil relève l'état chaque minute ; `observed_at` donne la date du dernier relevé.
 - **UUID, sélecteur (`selector`, un seul champ : `by_order`, `by_name`, `by_mac` ou `by_address`) et origine (`source`)** : rendus si le fichier les donne, absents sinon ; ni sélecteur ni origine pour le lien entre Enclaves. Une Enclave se désigne par nom, UUID ou identifiant ; une interface, par nom ou UUID. UUID sans correspondance : `404` si l'API connaît ceux de tous les objets, `503 enclaves_unavailable` sinon (UUID manquant, Enclave sans constat, ou, pour une interface, Enclave en échec) : un client qui a l'UUID pour clé ne croit pas à une suppression.
 - **Pagination** (A32.19) : `?limit=` (100 par défaut, 1 000 au plus), `?cursor=` (`next_cursor` de la page précédente). Ni filtre ni tri pour l'instant ; tout autre paramètre : `400 invalid_parameter`.
-- **Pas encore rendues** : les classes d'adresses (politique de l'ADR-0037, J3).
+- **Cases** (`spec`) : celles en vigueur, seul champ modifiable ; absentes pour un lien, et si rien n'est publié depuis le démarrage. Voir « Classes d'adresses ».
 
-**Désignation** (A32.1 à A32.4, paquet `internal/naming`) : un objet se désigne dans son parent par son **nom**, son **UUID** (forme longue de 36 caractères ou courte de 32, majuscules admises en entrée) ou son **identifiant numérique** (décimal sans zéro de tête, 0 à 65 535 pour les Enclaves et les tunnels, qui portent une ancre pf). `/api/v0/enclaves/edge/tunnels/paris/automatic`, `/api/v0/enclaves/2/tunnels/117/automatic` et `/api/v0/enclaves/<uuid court>/tunnels/<uuid>/automatic` peuvent désigner la même ressource ; les réponses rendent toujours l'UUID en forme longue, en minuscules, et l'audit porte identifiant et UUID. Un nom compte 1 à 31 caractères (minuscules, chiffres, `-`, `_`), commence par une lettre et n'est jamais un mot réservé (`automatic`, `status`, et les noms des collections : `enclaves`, `interfaces`, `tunnels`, `clients`, `perimeters`, `bindings`, `service-accounts`, `certificates`) : les trois formes ne se recouvrent jamais. Désignation illisible : `400 invalid_reference` ; mot réservé : `400 reserved_name` ; objet inconnu : `404`.
+**Désignation** (A32.1 à A32.4, paquet `internal/naming`) : un objet se désigne dans son parent par son **nom**, son **UUID** (forme longue de 36 caractères ou courte de 32, majuscules admises en entrée) ou son **identifiant numérique** (décimal sans zéro de tête, 0 à 65 535 pour les Enclaves et les tunnels, qui portent une ancre pf). `/api/v0/enclaves/edge/tunnels/paris/automatic`, `/api/v0/enclaves/2/tunnels/117/automatic` et `/api/v0/enclaves/<uuid court>/tunnels/<uuid>/automatic` peuvent désigner la même ressource ; les réponses rendent toujours l'UUID en forme longue, en minuscules, et l'audit porte identifiant et UUID. Un nom compte 1 à 31 caractères (minuscules, chiffres, `-`, `_`), commence par une lettre et n'est jamais un mot réservé (`automatic`, `status`, et les noms des collections : `enclaves`, `interfaces`, `aliases`, `tunnels`, `clients`, `perimeters`, `bindings`, `service-accounts`, `certificates`) : les trois formes ne se recouvrent jamais. Désignation illisible : `400 invalid_reference` ; mot réservé : `400 reserved_name` ; objet inconnu : `404`.
 
 **Erreurs** (RFC 9457) : `application/problem+json`, `{type, title, status, detail, code, errors?, max_bytes?}`. `type` est l'URI propre au code (`https://cloison-os.fr/api/problemes/<code>`, base proposée), ou `about:blank` pour les erreurs génériques sans information complémentaire (`not_found`, `method_not_allowed`). Le membre `code` est stable et fait foi pour les clients, qui ne lisent jamais `type` ; `errors` désigne les champs fautifs du corps (`pointer`, `#/transport`) ou les paramètres (`parameter`, `enclave`). En-têtes conservés : `WWW-Authenticate` (401), `Allow` (405), `Retry-After` (429, 503 `not_initialized`).
 
@@ -193,6 +196,7 @@ Outil lancé en root par rc, une fois, après `cloison-init` et avant tout rése
   | Constat | Suite |
   |---|---|
   | écart, confirmé par une seconde lecture 2 s plus tard | alerte `enclave.pf.drift`, rechargement, `enclave.pf.restored` |
+  | table seule en écart, et configuration changée depuis le dernier contrôle | rechargement, `enclave.pf.updated`, sans alerte |
   | lecture en échec | rien n'est coupé ; alerte `enclave.pf.unchecked`, une par cause ; repris au relevé suivant |
   | rechargement en échec | Enclave en échec, sans coupure ; repris au relevé suivant |
   | écart toujours là après trois rechargements réussis | interfaces de l'Enclave coupées |
@@ -202,6 +206,7 @@ Outil lancé en root par rc, une fois, après `cloison-init` et avant tout rése
 - **Lien** : `epair0`, `192.0.0.0/29` et un réseau ULA. Sans interface dans `edge` (une seule carte), les mêmes flux sortent par la passerelle de `mgmt`.
 - **DHCP** : `dhclient` tourne dans la jail. Un bail hors des plages d'administration est refusé sur `mgmt`. Du serveur DHCP, l'Enclave ne prend que l'adresse et la route par défaut, avec au besoin le chemin de sa passerelle ; la MTU est ignorée, et les autres routes sont refusées, puis journalisées au relevé suivant, comme les baux refusés (`enclave.dhcp.refused`). Aucun nom n'est envoyé. Une absence de bail n'est pas un échec.
 - **État** (`internal/enclavestate`, `/var/run/cloison/enclaves/state.json`, `root:cloisonapi` 0640) : ce qui est constaté dans chaque jail, pour les services de `system`. Le relevé vient d'un processus de l'outil qui entre dans la jail et abandonne root ; aucun binaire de la jail n'est exécuté par l'hôte, et ce qu'elle rend est borné et contrôlé.
+- **Filtrage publié** (`network.json`, à côté de l'état, mêmes droits) : configuration en vigueur, cases déclarées, et règles des Enclaves en place dans l'ordre d'évaluation, avec leur origine et leur raison. L'API ne peut lire ni l'attribution des interfaces, ni pf.
 - **Répertoires écrits par `mgmt`** : l'hôte n'y suit jamais un lien (ADR-0030). `/var/run/cloison/ntp`, que l'API parcourt pour joindre le démon de temps, est un tmpfs à lui, monté `nosymfollow` ; les ancres DNSSEC (`/var/db/cloison-unbound/data`) sont sous un répertoire que seul root traverse, et aucun processus de l'hôte ne les lit.
 - **UUID** (v7) des Enclaves et de leurs interfaces : tirés une fois, gardés dans `/var/db/cloison-init/enclave-ids.json` avec l'identifiant de l'instance ; une autre instance en tire de nouveaux. La généralisation de l'image doit effacer ce fichier (rôle `finalize` du dépôt build), comme le reste de l'état de `cloison-init`.
 
@@ -224,7 +229,7 @@ Paquet `internal/netclass` (ADR-0037, révision du 2026-12-29). Chaque interface
 
 **Priorité d'une case** : configuration enregistrée, puis déclaration `cloison:` (`interfaces.json`), puis défaut. Une case absente laisse parler la suivante.
 
-**Configuration enregistrée** : `/var/db/cloison-api/network.json` (option `-config` de `cloison-enclave`), qu'écrira l'API. L'écriture, les routes et la CLI restent à faire (#39).
+**Configuration enregistrée** : `/var/db/cloison-api/network.json` (option `-config` de `cloison-enclave`, `-network` de `cloison-apid`), écrite par l'API et elle seule.
 
 ```json
 {
@@ -240,7 +245,26 @@ Paquet `internal/netclass` (ADR-0037, révision du 2026-12-29). Chaque interface
 
 - `aliases` : membres complets de chaque alias modifié ; un alias absent garde ses valeurs d'origine. `interfaces` : cases réglées.
 - **Lecture sans confiance** : l'auteur est un compte sans privilège. Fichier ordinaire, 256 Kio au plus, aucun lien suivi ; JSON strict (ADR-0041), aucun champ inconnu. Un seul écart refuse tout le fichier.
-- **Absent** : valeurs d'origine. **Refusé** : valeurs d'origine, cases de la déclaration comprises, et alerte `network.config.refused`, une par cause ; `network.config.accepted` au retour.
+- **Refusé ou disparu** : `cloison-enclave` garde la dernière configuration valide (`/var/db/cloison-init/network-last.json`, hors de portée de l'API), avec l'alerte `network.config.refused`, une par cause ; `network.config.accepted` au retour. Valeurs d'origine seulement si aucune n'a jamais été valide. L'API repart alors de la configuration en vigueur que publie `cloison-enclave`, et l'écriture suivante répare le fichier.
+
+**Modification** (paquets `internal/api` et `internal/netapply`) :
+
+- `If-Match` obligatoire, avec l'`ETag` de la lecture : `428 precondition_required` sans lui, `412 precondition_failed` si l'objet a changé. Écritures sérialisées. `?dry_run=true` contrôle tout sans rien écrire.
+- Alias : `{"spec": {"members": […]}}` remplace tous les membres, `{"reset": true}` revient aux valeurs d'origine. Interface : `{"spec": {"block_private_networks": true}}`, une case absente garde sa valeur. `403 read_only` pour `RFC_…`, `NET_PUBLIC`, un alias désigné par une autre Enclave que `system`, ou un lien entre Enclaves.
+- **Application** : la configuration est écrite d'abord, puis chaque classe qui change part à `cloison-pfd`, contenu complet, vide si la case est décochée. Lui seul coupe les connexions refusées. La réponse attend l'application 8 s au plus et dit où elle en est (`status.application`) :
+
+  | État | Sens |
+  |---|---|
+  | `applied` | en vigueur dans `edge`, connexions refusées coupées |
+  | `pending` | en cours |
+  | `failed` | enregistrée, mais `cloison-pfd` a échoué ou ne répond pas : rejouée (1 s, puis délai doublé jusqu'à 1 min) ; le contrôle de chaque minute pose le filtrage en attendant, sans couper |
+  | `periodic` | interface de `mgmt`, que `cloison-pfd` ne sert pas : contrôle de chaque minute, sans coupure |
+
+  Au démarrage de l'API, toutes les classes sont renvoyées : un arrêt entre l'écriture et l'application se rattrape.
+- **Avertissements** sans blocage (`status.warnings`) : `public_address_private_sources` et `public_and_private_refused`.
+- **Audit** : `network.alias.changed`, `network.interface.changed`, `….refused`, `network.class.applied`, alerte `network.class.failed`.
+- **CLI** : `cloison alias list|show|set|reset`, `cloison interface set wan0 block_private_networks=true`, `cloison enclave rules edge`. Code de sortie 1 si la modification est enregistrée mais pas appliquée.
+- **Pairs de tunnel** : `Policy.PeerRefused` dit quelle classe refusée atteint un pair. Elle servira au refus d'une déclaration de tunnel, qui n'a pas encore de route.
 
 ## cloison-relayd : relais L4 de mgmt (#20)
 

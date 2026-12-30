@@ -198,8 +198,8 @@ func TestEnclavesReadOnly(t *testing.T) {
 			t.Errorf("HEAD %s : %d", path, w.Code)
 		}
 		allow, methods := "GET, HEAD", []string{"POST", "PUT", "PATCH", "DELETE"}
-		if path == "/api/v0/interfaces/vtnet1" { // cases (network.go)
-			allow, methods = "GET, HEAD, PATCH", []string{"POST", "PUT", "DELETE"}
+		if path == "/api/v0/interfaces/vtnet1" { // cases et adressage (network.go)
+			allow, methods = "GET, HEAD, PATCH, PUT", []string{"POST", "DELETE"}
 		}
 		for _, m := range methods {
 			for _, s := range []string{"", tok} {

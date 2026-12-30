@@ -72,10 +72,6 @@ type aliasPatchSpec struct {
 	Members []string `json:"members"`
 }
 
-type interfacePatch struct {
-	Spec netclass.Blocks `json:"spec"`
-}
-
 // etag rend l'étiquette d'un objet : son nom et ce qui s'y modifie, rien de constaté.
 func etag(name string, spec any) string {
 	b, _ := json.Marshal([]any{name, spec})
@@ -304,14 +300,15 @@ func (s *Server) blocks(list []enclaves.Interface) {
 }
 
 func (s *Server) withBlocks(v *netapply.View, i *enclaves.Interface, dry bool) {
-	b, ok := v.Blocks(i.Name)
+	spec, ok := interfaceSpec(v, i.Name)
 	if !ok || i.Status.EnclaveLink {
 		return
 	}
-	i.Spec = toSpec(b)
+	i.Spec = spec
 	if !dry {
 		i.Status.Application = s.application(v, i.Name)
 	}
+	addressingStatus(v, i, dry)
 	if i.Spec.Public && i.Spec.Private {
 		i.Status.Warnings = append(i.Status.Warnings, enclaves.Warning{Code: enclaves.WarnPublicAndPrivate,
 			Detail: "Réseaux publics et privés refusés ensemble : l'interface n'accepte presque plus aucune source."})
@@ -331,6 +328,17 @@ func toSpec(b netclass.Blocks) *enclaves.InterfaceSpec {
 }
 
 func (s *Server) patchInterface(rw http.ResponseWriter, r *http.Request, a authed) {
+	req := received[interfacePatch](r)
+	s.changeInterface(rw, r, a, req.Spec, req.Confirm)
+}
+
+func (s *Server) putInterface(rw http.ResponseWriter, r *http.Request, a authed) {
+	s.changeInterface(rw, r, a, received[interfacePut](r).Spec.patch(), false)
+}
+
+// changeInterface applique spec aux cases et à l'adressage d'une interface, ou confirme un
+// changement d'adresse.
+func (s *Server) changeInterface(rw http.ResponseWriter, r *http.Request, a authed, spec *interfacePatchSpec, confirmed bool) {
 	w, done := s.changing(rw, r, a, "network.interface", "interface", r.PathValue("interface"))
 	defer done()
 	dry, ok := dryRun(w, r)
@@ -342,37 +350,61 @@ func (s *Server) patchInterface(rw http.ResponseWriter, r *http.Request, a authe
 		return
 	}
 	i := &found[0]
-	req := received[interfacePatch](r)
-	var old netclass.Blocks
+	var old *enclaves.InterfaceSpec
+	change := ""
 	v, err := s.Network.Update(dry, func(v *netapply.View, c *netclass.Config) error {
 		if i.Status.EnclaveLink {
-			return &problem{code: apiv0.CodeReadOnly, detail: "Lien entre Enclaves : créé par la plateforme, sans cases."}
+			return &problem{code: apiv0.CodeReadOnly, detail: "Lien entre Enclaves : créé par la plateforme, il ne se modifie pas."}
 		}
 		var ok bool
-		if old, ok = v.Blocks(i.Name); !ok {
-			return &problem{code: apiv0.CodeConfigUnavailable, detail: "Cases de l'interface inconnues : rien de publié depuis le démarrage."}
+		if old, ok = interfaceSpec(v, i.Name); !ok {
+			return &problem{code: apiv0.CodeConfigUnavailable, detail: "Configuration de l'interface inconnue : rien de publié depuis le démarrage."}
 		}
-		if err := precondition(r, etag(i.Name, toSpec(old))); err != nil {
+		if err := precondition(r, etag(i.Name, old)); err != nil {
 			return err
 		}
-		if req.Spec == (netclass.Blocks{}) {
-			return invalidField("#/spec", "au moins une case attendue")
+		if (spec != nil) == confirmed {
+			return invalidField("#/spec", "spec, ou confirm à true : l'un des deux")
 		}
-		c.SetBlocks(i.Name, req.Spec)
-		return nil
+		if confirmed {
+			return confirm(r, v, c, i.Name)
+		}
+		blocks := spec.blocks()
+		if _, touched := spec.addressing(netclass.Addressing{}); !touched && blocks == (netclass.Blocks{}) {
+			return invalidField("#/spec", "au moins un champ attendu")
+		}
+		if blocks != (netclass.Blocks{}) {
+			c.SetBlocks(i.Name, blocks)
+		}
+		var err error
+		change, err = changeAddressing(v, c, i.Name, spec)
+		return err
 	})
 	if err != nil {
 		writeUpdateError(w, err, "#/spec")
 		return
 	}
-	now, _ := v.Blocks(i.Name)
-	tag := etag(i.Name, toSpec(now))
-	w.kv = append(w.kv, "refused", now.Refused(), "before", old.Refused(), "from", bare(etag(i.Name, toSpec(old))), "to", bare(tag))
+	now, _ := interfaceSpec(v, i.Name)
+	tag := etag(i.Name, now)
+	nb, _ := v.Blocks(i.Name)
+	w.kv = append(w.kv, "refused", nb.Refused(), "before", refusedBlocks(old), "from", bare(etag(i.Name, old)), "to", bare(tag))
+	if confirmed {
+		w.kv = append(w.kv, "addressing", "confirmed")
+	}
+	if change != "" {
+		w.kv = append(w.kv, "change", change, "dhcp4", strconv.FormatBool(now.IPv4.DHCP), "ipv4", strings.Join(now.IPv4.Addresses, ","),
+			"gateway4", now.IPv4.Gateway, "ipv6", strings.Join(now.IPv6.Addresses, ","), "gateway6", now.IPv6.Gateway)
+	}
 	last := s.applied(r, dry, v)
 	s.withBlocks(last, i, dry)
-	i.Spec = toSpec(now)
+	i.Spec = now
 	w.Header().Set("ETag", tag)
 	writeJSON(w, http.StatusOK, i)
+}
+
+// refusedBlocks rend les classes que refuse spec, pour l'audit.
+func refusedBlocks(s *enclaves.InterfaceSpec) string {
+	return netclass.Blocks{Public: &s.Public, PublicExt: &s.PublicExt, Private: &s.Private, PrivateExt: &s.PrivateExt, Bogon: &s.Bogon}.Refused()
 }
 
 // rules rend les règles publiées d'une Enclave (id < 0 : de toutes), dans l'ordre

@@ -32,7 +32,7 @@
     },
     {
       "name": "network",
-      "description": "Alias de la plateforme et cases des interfaces (ADR-0037)."
+      "description": "Alias de la plateforme, cases (ADR-0037) et adressage des interfaces."
     },
     {
       "name": "automatic",
@@ -1438,10 +1438,222 @@
           }
         ]
       },
+      "put": {
+        "operationId": "replaceInterface",
+        "summary": "Remplacer la configuration d'une interface",
+        "description": "Comme PATCH, avec tout spec : voie des automates. Un corps identique à la configuration en place ne change rien. status.application dit où en est l'application : un échec n'annule pas la modification, il est rejoué. ?dry_run=true contrôle tout sans rien écrire. Adressage : appliqué dans la minute (status.addressing). Sur une interface d'administration, il est à l'essai : l'API redémarre avec ses nouvelles adresses, et sans confirmation (PATCH, confirm à true) par la nouvelle adresse avant status.addressing.deadline, ou après un redémarrage, l'adressage précédent revient de lui-même.",
+        "tags": [
+          "network"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/interface"
+          },
+          {
+            "$ref": "#/components/parameters/dry_run"
+          },
+          {
+            "$ref": "#/components/parameters/If-Match"
+          }
+        ],
+        "requestBody": {
+          "description": "Objet JSON, 65536 octets au plus (413 au-delà).",
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InterfacePut"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Interface modifiée.",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Interface"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_body : Corps refusé par l'analyse stricte (ADR-0041) : JSON mal formé ou vide, UTF-8 invalide, octet nul, clé en double, champ inconnu ou interdit, nombre hors des entiers sûrs, racine qui n'est pas un objet, donnée après elle, profondeur ou nombre d'éléments dépassés (errors[].pointer : le champ, s'il est connu). invalid_field : Valeur d'un champ refusée par le schéma de la route : type, null, longueur, motif, énumération, borne, ou champ obligatoire absent (errors[].pointer, jamais la valeur). invalid_parameter : Paramètre de requête non admis par la route, répété, ou de valeur invalide (errors[].parameter). invalid_header : En-tête CloisonOS-* qu'un client n'a pas à envoyer, ou répété (errors[].parameter : son nom, jamais sa valeur). invalid_reference : Désignation illisible : ni nom valide, ni UUID, ni identifiant dans ses bornes (errors[].parameter). reserved_name : Mot réservé employé comme nom ou désignation (errors[].parameter).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_body"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_field"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_parameter"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_header"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_reference"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.reserved_name"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated : Aucune session présentée (WWW-Authenticate). invalid_token : Session inconnue, expirée ou fermée (WWW-Authenticate avec error=\"invalid_token\" ; par cookie : cookie effacé).",
+            "headers": {
+              "Set-Cookie": {
+                "$ref": "#/components/headers/Set-Cookie",
+                "description": "Avec invalid_token."
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate",
+                "description": "Avec invalid_token, unauthenticated."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.unauthenticated"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_token"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "csrf_failed : Écriture par cookie sans jeton anti-CSRF valable (CloisonOS-API-CSRF-Token). read_only : Objet en lecture seule : alias RFC_… ou calculé, alias de system désigné par une autre Enclave, cases d'un lien entre Enclaves.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.csrf_failed"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.read_only"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found : Route ou objet inconnu (générique).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.not_found"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "precondition_failed : Objet modifié depuis sa lecture : If-Match ne porte pas son ETag. Relire, puis recommencer.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.precondition_failed"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "payload_too_large : Corps au-delà de sa limite (max_bytes : la limite dépassée).",
+            "headers": {
+              "Connection": {
+                "$ref": "#/components/headers/Connection",
+                "description": "Avec payload_too_large."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.payload_too_large"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "unsupported_media_type : Corps d'un autre type que application/json (seul paramètre toléré : charset=utf-8).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.unsupported_media_type"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "precondition_required : Modification sans If-Match : l'ETag de l'objet lu est exigé (ou *).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.precondition_required"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "enclaves_unavailable : État des Enclaves absent (image sans Enclaves, ou création pas encore passée depuis le démarrage), illisible, invalide ou sans l'UUID demandé : l'API ne peut pas répondre. config_unavailable : Configuration réseau indisponible, ou non enregistrée : rien n'a été modifié. not_initialized : Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After).",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After",
+                "description": "Avec not_initialized."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.enclaves_unavailable"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.config_unavailable"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.not_initialized"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "cookie": [],
+            "csrf": []
+          }
+        ],
+        "x-cloison-max-body": 65536
+      },
       "patch": {
         "operationId": "updateInterface",
-        "summary": "Régler les cases d'une interface",
-        "description": "Classes de sources que l'interface refuse en entrée (ADR-0037). Une case absente du corps garde sa valeur. La configuration est enregistrée, puis appliquée ; cocher une case coupe les connexions qu'elle refuse. status.application dit où en est l'application : un échec n'annule pas la modification, il est rejoué. ?dry_run=true contrôle tout sans rien écrire. Avertissements sans blocage : status.warnings.",
+        "summary": "Modifier une interface",
+        "description": "Classes de sources que l'interface refuse en entrée (ADR-0037) et adressage. Un champ absent du corps garde sa valeur (RFC 7396). La configuration est enregistrée, puis appliquée ; cocher une case coupe les connexions qu'elle refuse. status.application dit où en est l'application : un échec n'annule pas la modification, il est rejoué. ?dry_run=true contrôle tout sans rien écrire. Avertissements sans blocage : status.warnings. Adressage : appliqué dans la minute (status.addressing). Sur une interface d'administration, il est à l'essai : l'API redémarre avec ses nouvelles adresses, et sans confirmation (PATCH, confirm à true) par la nouvelle adresse avant status.addressing.deadline, ou après un redémarrage, l'adressage précédent revient de lui-même.",
         "tags": [
           "network"
         ],
@@ -1562,6 +1774,16 @@
               "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/Problem.not_found"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "confirmation_refused : Rien à confirmer, délai passé, ou connexion qui n'arrive pas par la nouvelle adresse de l'interface.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.confirmation_refused"
                 }
               }
             }
@@ -2656,33 +2878,6 @@
         ],
         "additionalProperties": false
       },
-      "Blocks": {
-        "type": "object",
-        "description": "Classes de sources refusées en entrée.",
-        "properties": {
-          "block_bogon_networks": {
-            "type": "boolean",
-            "description": "Refuse SYS_BOGON_DENY (défaut)."
-          },
-          "block_private_networks": {
-            "type": "boolean",
-            "description": "Refuse SYS_PRIVATE_DENY."
-          },
-          "block_private_networks_extended": {
-            "type": "boolean",
-            "description": "Refuse SYS_PRIVATE_DENY_EXT."
-          },
-          "block_public_networks": {
-            "type": "boolean",
-            "description": "Refuse SYS_PUBLIC_DENY."
-          },
-          "block_public_networks_extended": {
-            "type": "boolean",
-            "description": "Refuse SYS_PUBLIC_DENY_EXT."
-          }
-        },
-        "additionalProperties": false
-      },
       "Enclave": {
         "type": "object",
         "description": "Enclave, en lecture seule. system (0), mgmt (1) et edge (2) existent toujours et ne se suppriment jamais (ADR-0025).",
@@ -2846,7 +3041,7 @@
           },
           "spec": {
             "$ref": "#/components/schemas/InterfaceSpec",
-            "description": "Cases en vigueur, défauts compris ; absent d'un lien entre Enclaves, et si l'outil de création n'a rien publié depuis le démarrage."
+            "description": "Cases, défauts compris, et adressage ; absent d'un lien entre Enclaves, et si l'outil de création n'a rien publié depuis le démarrage."
           },
           "status": {
             "$ref": "#/components/schemas/InterfaceStatus",
@@ -2862,6 +3057,35 @@
           "enclave",
           "name",
           "status"
+        ],
+        "additionalProperties": false
+      },
+      "InterfaceAddressingStatus": {
+        "type": "object",
+        "description": "Dernier changement d'adressage.",
+        "properties": {
+          "deadline": {
+            "type": "string",
+            "description": "Date du retour automatique sans confirmation, UTC ; présente avec unconfirmed seulement.",
+            "format": "date-time"
+          },
+          "detail": {
+            "type": "string",
+            "description": "Cause du retour, pour un humain."
+          },
+          "state": {
+            "type": "string",
+            "description": "pending : enregistré, appliqué dans la minute ; applied : en vigueur ; unconfirmed : interface d'administration, en vigueur à l'essai jusqu'à deadline ; reverted : rejeté ou annulé (detail), l'adressage précédent est en vigueur.",
+            "enum": [
+              "pending",
+              "applied",
+              "unconfirmed",
+              "reverted"
+            ]
+          }
+        },
+        "required": [
+          "state"
         ],
         "additionalProperties": false
       },
@@ -2885,6 +3109,178 @@
         "required": [
           "id",
           "name"
+        ],
+        "additionalProperties": false
+      },
+      "InterfaceIPv4": {
+        "type": "object",
+        "description": "Adressage IPv4 d'une interface.",
+        "properties": {
+          "addresses": {
+            "type": "array",
+            "description": "Adresses statiques, en notation CIDR canonique ; les suivantes sont des alias.",
+            "items": {
+              "type": "string",
+              "description": "Adresse et longueur de préfixe.",
+              "minLength": 1,
+              "maxLength": 43
+            },
+            "maxItems": 16
+          },
+          "dhcp": {
+            "type": "boolean",
+            "description": "Bail DHCP. Avec des adresses statiques, elles s'y ajoutent."
+          },
+          "gateway": {
+            "type": "string",
+            "description": "Passerelle statique, dans un réseau de l'interface ; absente : celle du bail, ou aucune. Vide dans une écriture : effacée.",
+            "maxLength": 45
+          }
+        },
+        "required": [
+          "addresses",
+          "dhcp"
+        ],
+        "additionalProperties": false
+      },
+      "InterfaceIPv4Patch": {
+        "type": "object",
+        "description": "Modification de l'adressage IPv4.",
+        "properties": {
+          "addresses": {
+            "type": "array",
+            "description": "Adresses statiques, en notation CIDR canonique ; les suivantes sont des alias.",
+            "items": {
+              "type": "string",
+              "description": "Adresse et longueur de préfixe.",
+              "minLength": 1,
+              "maxLength": 43,
+              "x-cloison-max-bytes": 43
+            },
+            "maxItems": 16
+          },
+          "dhcp": {
+            "type": "boolean",
+            "description": "Bail DHCP. Avec des adresses statiques, elles s'y ajoutent."
+          },
+          "gateway": {
+            "type": "string",
+            "description": "Passerelle statique, dans un réseau de l'interface ; absente : celle du bail, ou aucune. Vide dans une écriture : effacée.",
+            "maxLength": 45,
+            "x-cloison-max-bytes": 45
+          }
+        },
+        "additionalProperties": false
+      },
+      "InterfaceIPv4Put": {
+        "type": "object",
+        "description": "Adressage IPv4.",
+        "properties": {
+          "addresses": {
+            "type": "array",
+            "description": "Adresses statiques, en notation CIDR canonique ; les suivantes sont des alias.",
+            "items": {
+              "type": "string",
+              "description": "Adresse et longueur de préfixe.",
+              "minLength": 1,
+              "maxLength": 43,
+              "x-cloison-max-bytes": 43
+            },
+            "maxItems": 16
+          },
+          "dhcp": {
+            "type": "boolean",
+            "description": "Bail DHCP. Avec des adresses statiques, elles s'y ajoutent."
+          },
+          "gateway": {
+            "type": "string",
+            "description": "Passerelle statique, dans un réseau de l'interface ; absente : celle du bail, ou aucune. Vide dans une écriture : effacée.",
+            "maxLength": 45,
+            "x-cloison-max-bytes": 45
+          }
+        },
+        "required": [
+          "addresses",
+          "dhcp"
+        ],
+        "additionalProperties": false
+      },
+      "InterfaceIPv6": {
+        "type": "object",
+        "description": "Adressage IPv6 d'une interface, statique seulement.",
+        "properties": {
+          "addresses": {
+            "type": "array",
+            "description": "Adresses statiques, en notation CIDR canonique ; les suivantes sont des alias.",
+            "items": {
+              "type": "string",
+              "description": "Adresse et longueur de préfixe.",
+              "minLength": 1,
+              "maxLength": 43
+            },
+            "maxItems": 16
+          },
+          "gateway": {
+            "type": "string",
+            "description": "Passerelle statique, dans un réseau de l'interface ou de lien local (sans zone) ; absente : aucune. Vide dans une écriture : effacée.",
+            "maxLength": 45
+          }
+        },
+        "required": [
+          "addresses"
+        ],
+        "additionalProperties": false
+      },
+      "InterfaceIPv6Patch": {
+        "type": "object",
+        "description": "Modification de l'adressage IPv6.",
+        "properties": {
+          "addresses": {
+            "type": "array",
+            "description": "Adresses statiques, en notation CIDR canonique ; les suivantes sont des alias.",
+            "items": {
+              "type": "string",
+              "description": "Adresse et longueur de préfixe.",
+              "minLength": 1,
+              "maxLength": 43,
+              "x-cloison-max-bytes": 43
+            },
+            "maxItems": 16
+          },
+          "gateway": {
+            "type": "string",
+            "description": "Passerelle statique, dans un réseau de l'interface ou de lien local (sans zone) ; absente : aucune. Vide dans une écriture : effacée.",
+            "maxLength": 45,
+            "x-cloison-max-bytes": 45
+          }
+        },
+        "additionalProperties": false
+      },
+      "InterfaceIPv6Put": {
+        "type": "object",
+        "description": "Adressage IPv6.",
+        "properties": {
+          "addresses": {
+            "type": "array",
+            "description": "Adresses statiques, en notation CIDR canonique ; les suivantes sont des alias.",
+            "items": {
+              "type": "string",
+              "description": "Adresse et longueur de préfixe.",
+              "minLength": 1,
+              "maxLength": 43,
+              "x-cloison-max-bytes": 43
+            },
+            "maxItems": 16
+          },
+          "gateway": {
+            "type": "string",
+            "description": "Passerelle statique, dans un réseau de l'interface ou de lien local (sans zone) ; absente : aucune. Vide dans une écriture : effacée.",
+            "maxLength": 45,
+            "x-cloison-max-bytes": 45
+          }
+        },
+        "required": [
+          "addresses"
         ],
         "additionalProperties": false
       },
@@ -2915,15 +3311,109 @@
       },
       "InterfacePatch": {
         "type": "object",
-        "description": "Modification d'une interface.",
+        "description": "Modification d'une interface : spec, ou confirm à true.",
+        "properties": {
+          "confirm": {
+            "type": "boolean",
+            "description": "true : confirme le changement d'adresse à l'essai (status.addressing), par une connexion à la nouvelle adresse."
+          },
+          "spec": {
+            "$ref": "#/components/schemas/InterfacePatchSpec",
+            "description": "Champs à modifier, un au moins ; un champ absent garde sa valeur."
+          }
+        },
+        "additionalProperties": false
+      },
+      "InterfacePatchSpec": {
+        "type": "object",
+        "description": "Cases et adressage à modifier.",
+        "properties": {
+          "block_bogon_networks": {
+            "type": "boolean",
+            "description": "Refuse SYS_BOGON_DENY (défaut)."
+          },
+          "block_private_networks": {
+            "type": "boolean",
+            "description": "Refuse SYS_PRIVATE_DENY."
+          },
+          "block_private_networks_extended": {
+            "type": "boolean",
+            "description": "Refuse SYS_PRIVATE_DENY_EXT."
+          },
+          "block_public_networks": {
+            "type": "boolean",
+            "description": "Refuse SYS_PUBLIC_DENY."
+          },
+          "block_public_networks_extended": {
+            "type": "boolean",
+            "description": "Refuse SYS_PUBLIC_DENY_EXT."
+          },
+          "ipv4": {
+            "$ref": "#/components/schemas/InterfaceIPv4Patch",
+            "description": "Adressage IPv4 ; un champ absent garde sa valeur, addresses est remplacé en entier."
+          },
+          "ipv6": {
+            "$ref": "#/components/schemas/InterfaceIPv6Patch",
+            "description": "Adressage IPv6 ; un champ absent garde sa valeur, addresses est remplacé en entier."
+          }
+        },
+        "additionalProperties": false
+      },
+      "InterfacePut": {
+        "type": "object",
+        "description": "Remplacement de tout ce qui se modifie sur une interface.",
         "properties": {
           "spec": {
-            "$ref": "#/components/schemas/Blocks",
-            "description": "Cases à régler, une au moins ; une case absente garde sa valeur."
+            "$ref": "#/components/schemas/InterfacePutSpec",
+            "description": "Cases et adressage, en entier."
           }
         },
         "required": [
           "spec"
+        ],
+        "additionalProperties": false
+      },
+      "InterfacePutSpec": {
+        "type": "object",
+        "description": "Cases et adressage, en entier.",
+        "properties": {
+          "block_bogon_networks": {
+            "type": "boolean",
+            "description": "Refuse SYS_BOGON_DENY (défaut)."
+          },
+          "block_private_networks": {
+            "type": "boolean",
+            "description": "Refuse SYS_PRIVATE_DENY."
+          },
+          "block_private_networks_extended": {
+            "type": "boolean",
+            "description": "Refuse SYS_PRIVATE_DENY_EXT."
+          },
+          "block_public_networks": {
+            "type": "boolean",
+            "description": "Refuse SYS_PUBLIC_DENY."
+          },
+          "block_public_networks_extended": {
+            "type": "boolean",
+            "description": "Refuse SYS_PUBLIC_DENY_EXT."
+          },
+          "ipv4": {
+            "$ref": "#/components/schemas/InterfaceIPv4Put",
+            "description": "Adressage IPv4."
+          },
+          "ipv6": {
+            "$ref": "#/components/schemas/InterfaceIPv6Put",
+            "description": "Adressage IPv6."
+          }
+        },
+        "required": [
+          "block_bogon_networks",
+          "block_private_networks",
+          "block_private_networks_extended",
+          "block_public_networks",
+          "block_public_networks_extended",
+          "ipv4",
+          "ipv6"
         ],
         "additionalProperties": false
       },
@@ -2956,7 +3446,7 @@
       },
       "InterfaceSpec": {
         "type": "object",
-        "description": "Classes de sources que l'interface refuse en entrée (ADR-0037).",
+        "description": "Classes de sources que l'interface refuse en entrée (ADR-0037), et adressage voulu ; après un retour automatique, celui en vigueur.",
         "properties": {
           "block_bogon_networks": {
             "type": "boolean",
@@ -2977,6 +3467,14 @@
           "block_public_networks_extended": {
             "type": "boolean",
             "description": "Refuse SYS_PUBLIC_DENY_EXT."
+          },
+          "ipv4": {
+            "$ref": "#/components/schemas/InterfaceIPv4",
+            "description": "Adressage IPv4 ; absent s'il n'est pas connu."
+          },
+          "ipv6": {
+            "$ref": "#/components/schemas/InterfaceIPv6",
+            "description": "Adressage IPv6 ; absent s'il n'est pas connu."
           }
         },
         "required": [
@@ -2999,6 +3497,10 @@
               "type": "string",
               "description": "Adresse IPv4 ou IPv6 en notation CIDR."
             }
+          },
+          "addressing": {
+            "$ref": "#/components/schemas/InterfaceAddressingStatus",
+            "description": "Dernier changement d'adressage ; absent comme spec."
           },
           "application": {
             "$ref": "#/components/schemas/NetworkApplication",
@@ -3051,14 +3553,15 @@
       },
       "InterfaceWarning": {
         "type": "object",
-        "description": "Avertissement sur les cases d'une interface.",
+        "description": "Avertissement sur les cases ou l'adressage d'une interface.",
         "properties": {
           "code": {
             "type": "string",
-            "description": "public_address_private_sources : adresse publique, et sources privées acceptées ; public_and_private_refused : presque plus aucune source admise.",
+            "description": "public_address_private_sources : adresse publique, et sources privées acceptées ; public_and_private_refused : presque plus aucune source admise ; networks_overlap : même réseau qu'une interface d'une autre Enclave.",
             "enum": [
               "public_address_private_sources",
-              "public_and_private_refused"
+              "public_and_private_refused",
+              "networks_overlap"
             ]
           },
           "detail": {
@@ -3163,6 +3666,7 @@
               "read_only",
               "not_found",
               "method_not_allowed",
+              "confirmation_refused",
               "precondition_failed",
               "payload_too_large",
               "unsupported_media_type",
@@ -3275,6 +3779,27 @@
               },
               "type": {
                 "const": "https://cloison-os.fr/api/problemes/config_unavailable"
+              }
+            }
+          }
+        ]
+      },
+      "Problem.confirmation_refused": {
+        "description": "Rien à confirmer, délai passé, ou connexion qui n'arrive pas par la nouvelle adresse de l'interface.",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Problem"
+          },
+          {
+            "properties": {
+              "code": {
+                "const": "confirmation_refused"
+              },
+              "status": {
+                "const": 409
+              },
+              "type": {
+                "const": "https://cloison-os.fr/api/problemes/confirmation_refused"
               }
             }
           }

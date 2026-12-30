@@ -129,6 +129,7 @@ var catalog = []struct {
 	{CodeReadOnly, http.StatusForbidden, "Objet en lecture seule : alias RFC_… ou calculé, alias de system désigné par une autre Enclave, cases d'un lien entre Enclaves."},
 	{CodeNotFound, http.StatusNotFound, "Route ou objet inconnu (générique)."},
 	{CodeMethodNotAllowed, http.StatusMethodNotAllowed, "Méthode non admise sur une route connue (générique, en-tête Allow)."},
+	{CodeConfirmationRefused, http.StatusConflict, "Rien à confirmer, délai passé, ou connexion qui n'arrive pas par la nouvelle adresse de l'interface."},
 	{CodePreconditionFailed, http.StatusPreconditionFailed, "Objet modifié depuis sa lecture : If-Match ne porte pas son ETag. Relire, puis recommencer."},
 	{CodePayloadTooLarge, http.StatusRequestEntityTooLarge, "Corps au-delà de sa limite (max_bytes : la limite dépassée)."},
 	{CodeUnsupportedMediaType, http.StatusUnsupportedMediaType, "Corps d'un autre type que application/json (seul paramètre toléré : charset=utf-8)."},
@@ -166,6 +167,7 @@ const (
 	CodeReadOnly             = "read_only"              // 403 : objet que l'API ne modifie pas
 	CodeNotFound             = "not_found"              // 404
 	CodeMethodNotAllowed     = "method_not_allowed"     // 405, avec Allow
+	CodeConfirmationRefused  = "confirmation_refused"   // 409 : changement d'adresse non confirmable
 	CodePreconditionFailed   = "precondition_failed"    // 412 : objet modifié depuis sa lecture
 	CodePayloadTooLarge      = "payload_too_large"      // 413, avec max_bytes : corps au-delà de la limite
 	CodeUnsupportedMediaType = "unsupported_media_type" // 415 : application/json attendu

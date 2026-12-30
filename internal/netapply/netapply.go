@@ -358,6 +358,59 @@ func (v *View) Blocks(iface string) (netclass.Blocks, bool) {
 	return v.Policy.Blocks(iface, i.Declared).Effective(), true
 }
 
+// Addressing est l'adressage d'une interface, vu de l'API.
+type Addressing struct {
+	// Wanted : celui que l'API montre et modifie, demandé ou en vigueur.
+	Wanted netclass.Addressing
+	State  string // états d'enclavestate, ou Pending
+	Detail string
+	// AppliedAt et Deadline : essai en cours seulement.
+	AppliedAt, Deadline time.Time
+}
+
+// Addressing rend l'adressage d'une interface ; faux s'il n'est pas connu. Un changement que
+// cloison-enclave n'a pas encore traité est en attente ; annulé, il laisse place à
+// l'adressage en vigueur.
+func (v *View) Addressing(iface string) (Addressing, bool) {
+	if v.Net == nil {
+		return Addressing{}, false
+	}
+	i, ok := v.Net.Find(iface)
+	if !ok || i.Addressing == nil {
+		return Addressing{}, false
+	}
+	p := i.Addressing
+	want, saved := v.Policy.Addressing(iface)
+	if saved && want.Change != p.Change {
+		return Addressing{Wanted: want, State: Pending}, true
+	}
+	if saved && want.Confirmed && p.State == enclavestate.AddressingUnconfirmed {
+		return Addressing{Wanted: p.InForce, State: enclavestate.AddressingApplied}, true // au prochain contrôle
+	}
+	return Addressing{Wanted: p.InForce, State: p.State, Detail: p.Detail, AppliedAt: p.AppliedAt, Deadline: p.Deadline}, true
+}
+
+// Neighbors rend l'interface nommée et les autres, telles que les contrôles d'adressage les
+// voient : adresses voulues et adresses constatées.
+func (v *View) Neighbors(iface string) (self netclass.Neighbor, others []netclass.Neighbor) {
+	if v.Net == nil {
+		return self, nil
+	}
+	for _, i := range v.Net.Interfaces {
+		n := netclass.Neighbor{Name: i.Name, Enclave: i.Enclave, Addresses: slices.Clone(i.Addresses)}
+		if a, ok := v.Addressing(i.Name); ok {
+			n.Addresses = append(n.Addresses, a.Wanted.Prefixes()...)
+			n.Gateway4, n.Gateway6 = a.Wanted.IPv4.Gateway != "", a.Wanted.IPv6.Gateway != ""
+		}
+		if i.Name == iface {
+			self = n
+		} else {
+			others = append(others, n)
+		}
+	}
+	return self, others
+}
+
 // Modified dit si des membres sont enregistrés pour un alias.
 func (v *View) Modified(alias string) bool {
 	return slices.ContainsFunc(v.Policy.Config().Aliases, func(c netclass.Change) bool { return c.Name == alias })

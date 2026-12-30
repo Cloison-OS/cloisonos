@@ -32,6 +32,8 @@ type Header struct {
 	// Source est l'adresse du client ; invalide si Local ou si la famille n'est
 	// pas IPv4/IPv6 sur TCP.
 	Source netip.AddrPort
+	// Destination est l'adresse que le client a jointe : celle du relais.
+	Destination netip.AddrPort
 }
 
 // Read lit exactement un en-tête PROXY v2 sur r, sans rien lire au-delà.
@@ -68,12 +70,14 @@ func Read(r io.Reader) (Header, error) {
 		}
 		a := netip.AddrFrom4([4]byte(payload[0:4]))
 		h.Source = netip.AddrPortFrom(a, binary.BigEndian.Uint16(payload[8:10]))
+		h.Destination = netip.AddrPortFrom(netip.AddrFrom4([4]byte(payload[4:8])), binary.BigEndian.Uint16(payload[10:12]))
 	case 0x21: // TCP sur IPv6 : src(16) dst(16) sport(2) dport(2)
 		if n < 36 {
 			return h, ErrHeader
 		}
 		a := netip.AddrFrom16([16]byte(payload[0:16]))
 		h.Source = netip.AddrPortFrom(a, binary.BigEndian.Uint16(payload[32:34]))
+		h.Destination = netip.AddrPortFrom(netip.AddrFrom16([16]byte(payload[16:32])), binary.BigEndian.Uint16(payload[34:36]))
 	default:
 		return h, ErrHeader
 	}

@@ -34,12 +34,14 @@ var handshakeTimeout = HandshakeTimeout
 
 type conn struct {
 	net.Conn
-	remote net.Addr
+	remote, local net.Addr
 }
 
 func (c *conn) RemoteAddr() net.Addr { return c.remote }
+func (c *conn) LocalAddr() net.Addr  { return c.local }
 
-// Listener renvoie des connexions dont RemoteAddr est l'adresse du client.
+// Listener renvoie des connexions dont RemoteAddr est l'adresse du client, et LocalAddr
+// celle qu'il a jointe sur le relais.
 type Listener struct {
 	l     net.Listener
 	ready chan net.Conn
@@ -124,7 +126,7 @@ func (pl *Listener) handshake(c net.Conn) {
 		c.Close()
 		return
 	}
-	var out net.Conn = &conn{Conn: c, remote: proxyproto.Addr(h.Source)}
+	var out net.Conn = &conn{Conn: c, remote: proxyproto.Addr(h.Source), local: proxyproto.Addr(h.Destination)}
 	if pl.tls != nil {
 		// Même échéance que l'en-tête PROXY : le délai ne se renouvelle pas. La
 		// fermeture du listener interrompt aussi la poignée de main.

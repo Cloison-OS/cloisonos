@@ -308,11 +308,12 @@ func reachable(n cinit.InterfaceNetwork, via netip.Addr) bool {
 	return (via.Is4() && n.DHCP4) || slices.ContainsFunc(n.Addresses, func(p netip.Prefix) bool { return p.Contains(via) })
 }
 
-func enclaveID(name string) uint32 {
-	if name == enclavestate.Mgmt {
-		return 1
+// scopeOf rend la portée des contrôles d'une interface : son Enclave.
+func scopeOf(a ifsel.Assignment) netclass.Scope {
+	if a.Enclave == enclavestate.Mgmt {
+		return netclass.Scope{Enclave: 1}
 	}
-	return 2
+	return netclass.Scope{Enclave: 2}
 }
 
 // neighbors rend les autres interfaces, telles que les contrôles les voient. st : dernier
@@ -324,7 +325,7 @@ func neighbors(af *cinit.AssignmentFile, st *enclavestate.File, name string) []n
 			continue
 		}
 		w := initial(af, a.Name, a.Enclave)
-		n := netclass.Neighbor{Name: a.Name, Enclave: enclaveID(a.Enclave), Addresses: w.Prefixes(),
+		n := netclass.Neighbor{Name: a.Name, Scope: scopeOf(a), Addresses: w.Prefixes(),
 			Gateway4: w.IPv4.Gateway != "", Gateway6: w.IPv6.Gateway != ""}
 		if o := observed(st, a.Enclave, a.Name); o != nil {
 			n.Addresses = append(n.Addresses, o.Addresses...)
@@ -385,7 +386,7 @@ func (t *Tool) decide(af *cinit.AssignmentFile, old *ledger, st *enclavestate.Fi
 		// qui est confirmé.
 		e.Change, e.Trial, e.Reverted = want.Change, nil, ""
 		base := overlay(af, l)
-		if err := want.Check(enclaveID(a.Enclave), neighbors(base, st, a.Name)); err != nil {
+		if err := want.Check(scopeOf(a), neighbors(base, st, a.Name)); err != nil {
 			t.reverted(a, e, "refusé : "+clip(err.Error(), 200))
 			continue
 		}
@@ -576,13 +577,14 @@ func (t *Tool) applyEnclave(ctx context.Context, before, after *plan, e *enclave
 	if err := t.writeDHCP(e); err != nil {
 		return nil, err
 	}
+	// Trois temps, à ne pas mêler : retrait sur toutes les interfaces, réglages d'une
+	// interface sans adresse, puis pose. Changer la FIB d'une interface qui a encore une
+	// adresse laisserait une route orpheline.
 	var dhcp []string
+	var changed []port
 	cut := force
 	for _, pt := range e.Ports {
-		was := port{Name: pt.Name}
-		if i := slices.IndexFunc(b.Ports, func(o port) bool { return o.Name == pt.Name }); i >= 0 {
-			was = b.Ports[i]
-		}
+		was := b.port(pt.Name)
 		relaunch := pt.DHCP4 && (force || !was.DHCP4 || dhclientScript(b, pt.Name) != dhclientScript(e, pt.Name))
 		if relaunch || (!pt.DHCP4 && (force || was.DHCP4)) {
 			if err := t.stopDHCP(ctx, e.Name, pt.Name); err != nil {
@@ -595,11 +597,22 @@ func (t *Tool) applyEnclave(ctx context.Context, before, after *plan, e *enclave
 		if !force && reflect.DeepEqual(was, pt) {
 			continue
 		}
-		removed, err := t.readdressPort(ctx, e.Name, was, pt, observed(st, e.Name, pt.Name), force || relaunch)
-		if err != nil {
+		changed = append(changed, pt)
+		drop := slices.Clone(was.Addrs)
+		if o := observed(st, e.Name, pt.Name); o != nil && (force || relaunch || !pt.DHCP4) {
+			drop = append(drop, o.Addresses...) // bail compris
+		}
+		cut = t.dropAddrs(ctx, e.Name, pt.Name, drop, pt.Addrs) || cut
+	}
+	for _, pt := range changed {
+		if err := t.setIPv6(ctx, e.Name, pt, b.port(pt.Name)); err != nil {
 			return nil, err
 		}
-		cut = cut || removed
+	}
+	for _, pt := range changed {
+		if err := t.setAddrs(ctx, e.Name, pt); err != nil {
+			return nil, err
+		}
 	}
 	// Une route de l'interface a pu tomber avec son adresse : toutes sont reposées.
 	now := after.routes(e)
@@ -637,46 +650,56 @@ func (t *Tool) stopDHCP(ctx context.Context, encl, name string) error {
 	}
 }
 
-// readdressPort retire les adresses qui ne sont plus voulues, puis pose les autres. seen :
-// dernier constat, pour l'adresse d'un bail ; vrai si une adresse est partie.
-func (t *Tool) readdressPort(ctx context.Context, encl string, was, pt port, seen *enclavestate.Interface, all bool) (bool, error) {
-	ifc := []string{"/sbin/ifconfig", "-j", encl, pt.Name}
-	drop := slices.Clone(was.Addrs)
-	if seen != nil && (all || !pt.DHCP4) {
-		drop = append(drop, seen.Addresses...)
+// port rend une interface de l'Enclave ; sans adressage si elle n'y est pas.
+func (e *enclave) port(name string) port {
+	if i := slices.IndexFunc(e.Ports, func(p port) bool { return p.Name == name }); i >= 0 {
+		return e.Ports[i]
 	}
-	removed := false
+	return port{Name: name}
+}
+
+// dropAddrs retire d'une interface les adresses de drop, sauf celles de keep et le lien
+// local ; vrai si une adresse est partie.
+func (t *Tool) dropAddrs(ctx context.Context, encl, name string, drop, keep []netip.Prefix) bool {
 	done := map[netip.Addr]bool{}
 	for _, a := range drop {
-		if done[a.Addr()] || slices.Contains(pt.Addrs, a) || a.Addr().IsLinkLocalUnicast() {
+		if done[a.Addr()] || slices.Contains(keep, a) || a.Addr().IsLinkLocalUnicast() {
 			continue
 		}
-		done[a.Addr()], removed = true, true
+		done[a.Addr()] = true
 		af := "inet"
 		if a.Addr().Is6() {
 			af = "inet6"
 		}
 		// Déjà partie : sans suite.
-		_ = t.run(ctx, append(ifc, af, a.Addr().WithZone("").String(), "-alias")...)
+		_ = t.run(ctx, "/sbin/ifconfig", "-j", encl, name, af, a.Addr().WithZone("").String(), "-alias")
 	}
-	if pt.v6() {
-		if err := t.run(ctx, append(ifc, "inet6", "-ifdisabled", "auto_linklocal")...); err != nil {
-			return removed, err
-		}
-	} else if was.v6() {
-		if err := t.run(ctx, append(ifc, "inet6", "ifdisabled")...); err != nil {
-			return removed, err
-		}
+	return len(done) > 0
+}
+
+// setIPv6 ouvre ou ferme IPv6 sur une interface qui en gagne ou en perd les adresses.
+func (t *Tool) setIPv6(ctx context.Context, encl string, pt, was port) error {
+	ifc := []string{"/sbin/ifconfig", "-j", encl, pt.Name, "inet6"}
+	switch {
+	case pt.v6():
+		return t.run(ctx, append(ifc, "-ifdisabled", "auto_linklocal")...)
+	case was.v6():
+		return t.run(ctx, append(ifc, "ifdisabled")...)
 	}
+	return nil
+}
+
+// setAddrs pose les adresses statiques d'une interface et l'active.
+func (t *Tool) setAddrs(ctx context.Context, encl string, pt port) error {
 	for _, a := range pt.Addrs {
 		if err := t.alias(ctx, encl, pt.Name, a); err != nil {
-			return removed, err
+			return err
 		}
 	}
-	if pt.DHCP4 || len(pt.Addrs) > 0 {
-		return removed, t.run(ctx, append(ifc, "up")...)
+	if !pt.DHCP4 && len(pt.Addrs) == 0 {
+		return nil
 	}
-	return removed, nil
+	return t.run(ctx, "/sbin/ifconfig", "-j", encl, pt.Name, "up")
 }
 
 func (t *Tool) alias(ctx context.Context, encl, name string, a netip.Prefix) error {

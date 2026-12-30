@@ -159,7 +159,7 @@ func changeAddressing(v *netapply.View, c *netclass.Config, name string, p *inte
 		return "", nil
 	}
 	self, others := v.Neighbors(name)
-	if err := next.Check(self.Enclave, others); err != nil {
+	if err := next.Check(self.Scope, others); err != nil {
 		var no *netclass.AddressingRefusal
 		if errors.As(err, &no) {
 			return "", invalidField("#/spec"+no.Pointer, no.Detail)

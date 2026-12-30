@@ -58,8 +58,8 @@ func TestAddressingValid(t *testing.T) {
 }
 
 func TestAddressingCheck(t *testing.T) {
-	others := []Neighbor{{Name: "vtnet0", Enclave: 2, Gateway4: true, Addresses: []netip.Prefix{netip.MustParsePrefix("192.0.2.5/24"),
-		netip.MustParsePrefix("fe80::1/64")}}, {Name: "vtnet1", Enclave: 1, Gateway6: true, Addresses: []netip.Prefix{netip.MustParsePrefix("10.0.3.15/24")}}}
+	others := []Neighbor{{Name: "vtnet0", Scope: Scope{Enclave: 2}, Gateway4: true, Addresses: []netip.Prefix{netip.MustParsePrefix("192.0.2.5/24"),
+		netip.MustParsePrefix("fe80::1/64")}}, {Name: "vtnet1", Scope: Scope{Enclave: 1}, Gateway6: true, Addresses: []netip.Prefix{netip.MustParsePrefix("10.0.3.15/24")}}}
 	for _, c := range []struct {
 		a       Addressing
 		enclave uint32
@@ -73,11 +73,11 @@ func TestAddressingCheck(t *testing.T) {
 		{v4("", "10.0.3.9/24"), 2, ""},                   // autre Enclave : avertissement
 		{v4("198.51.100.1", "198.51.100.7/24"), 2, "/ipv4/gateway"}, {v6("fe80::1", "fd12::7/64"), 1, "/ipv6/gateway"}, {v6("fe80::1", "fd12::7/64"), 2, ""},
 	} {
-		if err := c.a.Check(c.enclave, others); pointer(err) != c.at || (err == nil) != (c.at == "") {
+		if err := c.a.Check(Scope{Enclave: c.enclave}, others); pointer(err) != c.at || (err == nil) != (c.at == "") {
 			t.Errorf("Enclave %d, %+v : %v", c.enclave, c.a, err)
 		}
 	}
-	self := Neighbor{Name: "vtnet2", Enclave: 2, Addresses: []netip.Prefix{netip.MustParsePrefix("10.0.0.9/16"), netip.MustParsePrefix("fe80::2/64")}}
+	self := Neighbor{Name: "vtnet2", Scope: Scope{Enclave: 2}, Addresses: []netip.Prefix{netip.MustParsePrefix("10.0.0.9/16"), netip.MustParsePrefix("fe80::2/64")}}
 	if with := Overlapping(self, others); len(with) != 1 || with[0] != "vtnet1" {
 		t.Errorf("recouvrement : %v", with)
 	}

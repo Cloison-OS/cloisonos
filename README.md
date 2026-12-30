@@ -244,7 +244,7 @@ Paquet `internal/netclass` (ADR-0037, révision du 2026-12-29). Chaque interface
 }
 ```
 
-- `aliases` : membres complets de chaque alias modifié ; un alias absent garde ses valeurs d'origine. `interfaces` : cases réglées.
+- `aliases` : membres complets de chaque alias modifié ; un alias absent garde ses valeurs d'origine. `interfaces` : cases réglées, et adressage voulu (`addressing`, plus bas).
 - **Lecture sans confiance** : l'auteur est un compte sans privilège. Fichier ordinaire, 256 Kio au plus, aucun lien suivi ; JSON strict (ADR-0041), aucun champ inconnu. Un seul écart refuse tout le fichier.
 - **Refusé ou disparu** : `cloison-enclave` garde la dernière configuration valide (`/var/db/cloison-init/network-last.json`, hors de portée de l'API), avec l'alerte `network.config.refused`, une par cause ; `network.config.accepted` au retour. Valeurs d'origine seulement si aucune n'a jamais été valide. L'API repart alors de la configuration en vigueur que publie `cloison-enclave`, et l'écriture suivante répare le fichier.
 
@@ -267,6 +267,19 @@ Paquet `internal/netclass` (ADR-0037, révision du 2026-12-29). Chaque interface
 - **CLI** : `cloison alias list|show|set|reset`, `cloison interface set wan0 block_private_networks=true`, `cloison enclave rules edge`. Code de sortie 1 si la modification est enregistrée mais pas appliquée.
 - **Pairs de tunnel** : `Policy.PeerRefused` dit quelle classe refusée atteint un pair. Elle servira au refus d'une déclaration de tunnel, qui n'a pas encore de route.
 
+### Adressage des interfaces (J4)
+
+Les adresses, la passerelle et le DHCP d'une interface de `mgmt` ou d'`edge` se changent par l'API et la CLI. L'API enregistre un souhait dans `network.json` (`addressing`, désigné par un identifiant tiré au hasard) ; `cloison-enclave refresh`, chaque minute, le contrôle de nouveau et l'applique dans la jail.
+
+- **Champs** : `spec.ipv4` (`dhcp`, `addresses`, `gateway`) et `spec.ipv6` (`addresses`, `gateway`), 16 adresses par famille au plus. `PATCH` garde les champs absents, `PUT` exige tout `spec`. MTU et routes statiques restent celles de l'initialisation ; une route dont la passerelle n'est plus joignable est écartée (`enclave.routes.dropped`).
+- **Refusés** par l'API, puis par root (`netclass.Addressing.Check`) : plages réservées, réseau de la sonde ou du lien entre Enclaves, adresse déjà portée par une autre interface, réseau en double dans une Enclave, passerelle hors réseau, seconde passerelle d'une famille ; sur `mgmt`, adresse hors des plages d'administration ou plus aucune adresse. Même réseau sur deux Enclaves : avertissement `networks_overlap`.
+- **`status.addressing`** : `pending`, `applied`, `unconfirmed` (avec `deadline`), `reverted` (avec la cause).
+- **Interface de `mgmt`** : le changement est à l'essai cinq minutes. Secrets, API et relais redémarrent avec les nouvelles adresses, au certificat aussi ; il faut se reconnecter par l'une d'elles, puis `PATCH {"confirm": true}`. L'API n'accepte qu'une connexion ouverte après le changement, vers une adresse de l'interface (destination de l'en-tête PROXY v2) ; `409 confirmation_refused` sinon. Sans confirmation, ou après un redémarrage, l'adressage confirmé revient. Revenir soi-même à l'adressage confirmé s'applique sans essai.
+- **Registre** : `/var/db/cloison-init/addressing.json` (root) garde l'adressage confirmé et l'essai en cours ; `interfaces.json` n'est jamais réécrit. Un changement est noté avant d'être appliqué : outil tué, le contrôle suivant reprend ou annule. Un échec rend aussitôt l'adressage précédent. Au démarrage, un changement d'`edge` qui empêche de créer les Enclaves est rejeté, et elles sont refaites sans lui.
+- **pf** : rechargé seulement si une famille ou le DHCP d'une interface apparaît ou disparaît. Retirer une adresse vide les états de l'Enclave : ses connexions sont coupées.
+- **CLI** : `cloison interface set vtnet1 dhcp4=false ipv4=10.0.3.77/24 gateway4=10.0.3.2`, puis `cloison interface confirm vtnet1`.
+- **Audit** : `enclave.addressing.applied`, `….confirmed`, alertes `….reverted` (cause), `….failed`, `….unreadable`.
+
 ## cloison-relayd : relais L4 de mgmt (#20)
 
 Seule voie réseau vers l'API (ADR-0025 § 5). Il ne déchiffre rien, ne garde aucun état ni secret, et n'authentifie personne.
@@ -275,7 +288,7 @@ Seule voie réseau vers l'API (ADR-0025 § 5). Il ne déchiffre rien, ne garde a
 - **Privilèges** : il démarre en root pour ouvrir le port, puis passe définitivement sous l'utilisateur `-user`, avec son seul groupe principal, avant toute connexion. Il refuse de servir en root.
 - **Sources** : une origine hors des plages est coupée immédiatement (RST), avant tout contact avec l'API. Les refus sont comptés par motif et journalisés une fois par minute, pour ne pas inonder le journal.
 - **Limites** : 256 connexions simultanées (4096 au plus), 32 par origine, 2 min d'inactivité mesurée sur les deux sens (10 min au plus), 15 min de durée de vie (1 h au plus).
-- **Transmission** : en-tête PROXY v2 (adresse du client), puis copie des octets dans les deux sens, avec demi-fermeture.
+- **Transmission** : en-tête PROXY v2 (adresse du client et adresse jointe), puis copie des octets dans les deux sens, avec demi-fermeture.
 - **Dans `mgmt`** (`-jail mgmt`) : le processus de l'hôte entre lui-même dans la jail (`jail_attach(2)`), sans que son binaire y figure ; il écoute sur les adresses que donne l'état des Enclaves, attend celle du DHCP, et joint l'API par le répertoire de son socket, monté dans la jail. Dans tous les cas, il finit en **mode capacité** (Capsicum).
 - **Relais DNS** (`-dns-listen`, second processus) : `system` n'a pas de réseau. Il lui rend, par un socket Unix, le résolveur validant de `mgmt` : une question par connexion, 512 octets au plus, vers `127.0.0.1:53` seul. Emploi : `cloison-apid -dns-server unix:/var/run/cloison/dns.sock`.
 

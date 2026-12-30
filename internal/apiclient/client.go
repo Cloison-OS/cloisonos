@@ -226,9 +226,40 @@ type Interface struct {
 			Code   string `json:"code"`
 			Detail string `json:"detail"`
 		} `json:"warnings"`
+		// Addressing : dernier changement d'adressage ; nil comme Spec.
+		Addressing *struct {
+			State    string    `json:"state"` // pending, applied, unconfirmed, reverted
+			Detail   string    `json:"detail"`
+			Deadline time.Time `json:"deadline"`
+		} `json:"addressing"`
 	} `json:"status"`
-	// Spec : cases, par nom ; nil : lien, ou inconnues de l'API.
-	Spec map[string]bool `json:"spec"`
+	// Spec : cases et adressage ; nil : lien, ou inconnus de l'API.
+	Spec *InterfaceSpec `json:"spec"`
+}
+
+// InterfaceSpec est ce qui se modifie sur une interface. IPv4 et IPv6 : nil si l'API ne
+// connaît pas l'adressage.
+type InterfaceSpec struct {
+	Public     bool        `json:"block_public_networks"`
+	PublicExt  bool        `json:"block_public_networks_extended"`
+	Private    bool        `json:"block_private_networks"`
+	PrivateExt bool        `json:"block_private_networks_extended"`
+	Bogon      bool        `json:"block_bogon_networks"`
+	IPv4       *Addressing `json:"ipv4"`
+	IPv6       *Addressing `json:"ipv6"`
+}
+
+// Addressing est l'adressage d'une interface dans une famille ; DHCP : IPv4 seulement.
+type Addressing struct {
+	DHCP      bool     `json:"dhcp"`
+	Addresses []string `json:"addresses"`
+	Gateway   string   `json:"gateway"`
+}
+
+// Blocks rend les cases par nom.
+func (s *InterfaceSpec) Blocks() map[string]bool {
+	return map[string]bool{"block_public_networks": s.Public, "block_public_networks_extended": s.PublicExt,
+		"block_private_networks": s.Private, "block_private_networks_extended": s.PrivateExt, "block_bogon_networks": s.Bogon}
 }
 
 // Application dit où en est l'application d'une modification : applied, pending, failed
@@ -612,10 +643,19 @@ func (c *Client) SetAlias(ctx context.Context, token, name string, members []str
 	return a, raw, err
 }
 
-// SetInterface règle les cases données d'une interface ; les autres restent inchangées.
-func (c *Client) SetInterface(ctx context.Context, token, ref string, blocks map[string]bool, dry bool) (Interface, []byte, error) {
+// SetInterface modifie les champs donnés d'une interface ; les autres restent inchangés.
+func (c *Client) SetInterface(ctx context.Context, token, ref string, spec map[string]any, dry bool) (Interface, []byte, error) {
+	return c.patchInterface(ctx, token, ref, map[string]any{"spec": spec}, dry)
+}
+
+// ConfirmInterface confirme un changement d'adresse à l'essai.
+func (c *Client) ConfirmInterface(ctx context.Context, token, ref string) (Interface, []byte, error) {
+	return c.patchInterface(ctx, token, ref, map[string]any{"confirm": true}, false)
+}
+
+func (c *Client) patchInterface(ctx context.Context, token, ref string, in any, dry bool) (Interface, []byte, error) {
 	var i Interface
-	raw, err := c.patch(ctx, apiv0.PathInterfaces+"/"+url.PathEscape(ref), token, map[string]any{"spec": blocks}, dry, &i)
+	raw, err := c.patch(ctx, apiv0.PathInterfaces+"/"+url.PathEscape(ref), token, in, dry, &i)
 	return i, raw, err
 }
 

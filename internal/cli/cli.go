@@ -3,7 +3,7 @@
 // Package cli porte la CLI cloison minimale (squelette v0, cloisonos#21) :
 // login, whoami, status, enclave, interface, alias, logout,
 // forget-root, profile. Seules commandes de configuration : alias set, alias reset et
-// interface set (ADR-0037).
+// interface set et confirm (ADR-0037, J4).
 //
 // Session (ADR-0018, révision du 2026-12-24) : « cloison login » ouvre la session
 // et range son jeton dans un fichier propre à l'utilisateur (paquet tokenstore) ;
@@ -137,12 +137,12 @@ type app struct {
 	public  bool // status sans session
 	stdin   bool
 	timeout time.Duration
-	object  string          // enclave, interface, alias : désignation ; vide : list
-	action  string          // list, show, rules, set, reset
-	enc     string          // alias : Enclave d'où il est vu
-	members []string        // alias set
-	blocks  map[string]bool // interface set
-	dry     bool            // set, reset : essai, rien n'est écrit
+	object  string         // enclave, interface, alias : désignation ; vide : list
+	action  string         // list, show, rules, set, reset
+	enc     string         // alias : Enclave d'où il est vu
+	members []string       // alias set
+	spec    map[string]any // interface set
+	dry     bool           // set, reset : essai, rien n'est écrit
 
 	name            string             // profil en vigueur ; vide : aucun (premier contact)
 	prof            tokenstore.Profile // son contenu

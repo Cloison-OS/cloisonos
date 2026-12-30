@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/netip"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -77,6 +78,8 @@ func TestEnclaveAndInterface(t *testing.T) {
 		{"enclave", "rules"}, {"enclave", "set", "edge"}, {"interface", "set", "vtnet0"}, {"interface", "set", "vtnet0", "block_lan=true"},
 		{"interface", "set", "vtnet0", "block_bogon_networks"}, {"interface", "set", "vtnet0", "block_bogon_networks=oui"},
 		{"interface", "set", "vtnet0", "block_bogon_networks=true", "block_bogon_networks=false"}, {"interface", "list", "-dry-run"},
+		{"interface", "set", "vtnet0", "dhcp4=oui"}, {"interface", "set", "vtnet0", "ipv4=10.0.0.1/8", "ipv4="}, {"interface", "confirm"},
+		{"interface", "confirm", "-dry-run", "vtnet0"}, {"interface", "confirm", "vtnet0", "ipv4="},
 		{"interface", "reset", "vtnet0"}, {"alias"}, {"alias", "show"}, {"alias", "show", "../x"}, {"alias", "show", "net_bogon"},
 		{"alias", "set", "NET_BOGON"}, {"alias", "reset", "NET_BOGON", "RFC_1918"}, {"alias", "set", "-enclave", "edge", "NET_BOGON", "RFC_1918"},
 		{"alias", "list", "-enclave", "automatic"}, {"alias", "delete", "NET_BOGON"}} {
@@ -170,4 +173,43 @@ func TestAliasAndBlocks(t *testing.T) {
 	b.pf.down.Store(true)
 	run(ExitFailure, "Refuse    : block_public_networks\n", "configuration enregistrée, mais pas encore appliquée : vtnet0, PRIVATE : cloison-pfd : injoignable?[2J",
 		"interface", "set", "vtnet0", "block_private_networks=false")
+}
+
+func TestInterfaceAddressing(t *testing.T) {
+	b := newBench(t, session.DefaultTTL)
+	b.login(t)
+	b.tty = false
+	if err := enclavestate.Write(b.enclaves, &enclavestate.File{Version: enclavestate.Version, UpdatedAt: time.Now(), Enclaves: []enclavestate.Enclave{
+		{ID: 1, Name: "mgmt", Status: "up", Interfaces: []enclavestate.Interface{{Name: "vtnet1", Up: true}}}}}); err != nil {
+		t.Fatal(err)
+	}
+	publish := func(a enclavestate.Addressing) {
+		t.Helper()
+		if err := enclavestate.WriteNetwork(b.network.Published, &enclavestate.Network{Version: enclavestate.Version, Applied: netclass.Config{Version: 1},
+			Interfaces: []enclavestate.NetworkInterface{{Name: "vtnet1", Enclave: 1, Addressing: &a}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(code int, out, errOut string, args ...string) {
+		t.Helper()
+		r := b.run("", append([]string{"interface"}, args...)...)
+		if r.code != code || !strings.Contains(r.out, out) || !strings.Contains(r.errOut, errOut) || strings.Contains(r.out+r.errOut, "\x1b") {
+			t.Errorf("%v : code %d\n%s%s", args, r.code, r.out, r.errOut)
+		}
+	}
+	dhcp := netclass.Addressing{IPv4: netclass.IPv4{DHCP: true, Addresses: []string{}}, IPv6: netclass.IPv6{Addresses: []string{}}}
+	publish(enclavestate.Addressing{State: "applied", InForce: dhcp})
+	run(ExitOK, "IPv4      : DHCP\nIPv6      : aucune\nAdressage : en vigueur\n", "", "show", "vtnet1")
+	run(ExitFailure, "", "adresse donnée deux fois", "set", "vtnet1", "ipv4=10.0.3.7/24,10.0.3.7/24")
+	run(ExitFailure, "", "à confirmer", "confirm", "vtnet1")
+	run(ExitOK, "IPv4      : 10.0.3.77/24, 10.0.3.78/24, passerelle 10.0.3.2\nIPv6      : fd12::7/64\nAdressage : enregistré",
+		"« cloison interface confirm vtnet1 »", "set", "vtnet1", "dhcp4=false", "ipv4=10.0.3.77/24,10.0.3.78/24", "gateway4=10.0.3.2", "ipv6=fd12::7/64")
+	run(ExitOK, "IPv4      : 10.0.3.77/24\nIPv6      : aucune\n", "", "set", "vtnet1", "ipv4=10.0.3.77/24", "gateway4=", "ipv6=")
+	publish(enclavestate.Addressing{State: "unconfirmed", InForce: dhcp, Change: "x", Deadline: time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)})
+	if err := os.Remove(b.network.Path); err != nil {
+		t.Fatal(err)
+	}
+	run(ExitOK, "Adressage : à l'essai jusqu'à 2026-12-30T12:00:00Z", "", "show", "vtnet1")
+	publish(enclavestate.Addressing{State: "reverted", InForce: dhcp, Detail: "cause\x1b[2J"})
+	run(ExitOK, "Adressage : dernier changement annulé (cause?[2J)", "", "show", "vtnet1")
 }

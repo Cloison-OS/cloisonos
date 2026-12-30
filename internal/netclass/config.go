@@ -35,11 +35,13 @@ type Config struct {
 	Interfaces []InterfaceConfig `json:"interfaces,omitempty"`
 }
 
-// InterfaceConfig porte les cases enregistrées d'une interface. Une interface qui n'est
+// InterfaceConfig porte les cases et l'adressage enregistrés d'une interface. Une interface qui n'est
 // plus attribuée reste admise : la carte peut revenir.
 type InterfaceConfig struct {
 	Name   string `json:"name"`
 	Blocks Blocks `json:"blocks"`
+	// Addressing : adressage voulu ; nil : celui de l'initialisation.
+	Addressing *Addressing `json:"addressing,omitempty"`
 }
 
 func (Config) Schema() schema.Object {
@@ -59,9 +61,10 @@ func (Change) Schema() schema.Object {
 }
 
 func (InterfaceConfig) Schema() schema.Object {
-	return schema.Object{Name: "InterfaceBlocks", Description: "Cases d'une interface.", Fields: map[string]schema.Field{
-		"name":   {Description: "Nom de l'interface.", Pattern: `^[a-z][a-z0-9_]*[0-9]$`, MaxLength: 15},
-		"blocks": {Description: "Cases réglées ; une case absente garde sa valeur."},
+	return schema.Object{Name: "InterfaceBlocks", Description: "Cases et adressage d'une interface.", Fields: map[string]schema.Field{
+		"name":       {Description: "Nom de l'interface.", Pattern: `^[a-z][a-z0-9_]*[0-9]$`, MaxLength: 15},
+		"blocks":     {Description: "Cases réglées ; une case absente garde sa valeur."},
+		"addressing": {Description: "Adressage voulu ; absent, celui de l'initialisation."},
 	}}
 }
 
@@ -145,6 +148,9 @@ func (c *Config) Policy() (*Policy, error) {
 	for _, i := range c.Interfaces {
 		if _, dup := p.blocks[i.Name]; dup {
 			return nil, fmt.Errorf("interface %.15q : %w", i.Name, ErrDuplicate)
+		}
+		if err := i.checkAddressing(); err != nil {
+			return nil, err
 		}
 		p.blocks[i.Name] = i.Blocks
 	}

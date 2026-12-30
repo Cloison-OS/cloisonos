@@ -231,8 +231,19 @@ func (t *Tool) Up(ctx context.Context) error {
 		t.Audit.Event("enclaves.unchanged")
 		return t.Refresh(ctx)
 	}
+	undo, serr := t.settle()
+	if serr != nil {
+		audit.Alert(t.Audit, "enclave.addressing.failed", "reason", clip(serr.Error(), 200))
+	}
 	err := t.create(ctx)
+	if err != nil && undo != nil && ctx.Err() == nil {
+		// Un adressage jamais éprouvé ne doit pas empêcher de démarrer : il est rejeté.
+		if uerr := undo("échec au démarrage : " + clip(err.Error(), 200)); uerr == nil {
+			err = t.create(ctx)
+		}
+	}
 	if err == nil {
+		t.changed(notedDirty, "")
 		return t.observe(ctx, nil)
 	}
 	// Tout ou rien : ce qui a été créé est défait avant d'écrire l'état, même si
@@ -277,7 +288,7 @@ func (t *Tool) inPlace() bool {
 
 // load lit l'attribution et calcule le plan.
 func (t *Tool) load() (*plan, error) {
-	af, err := cinit.LoadAssignments(t.StateDir)
+	af, err := t.assignments()
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, errNoAssignment
 	}
@@ -289,6 +300,15 @@ func (t *Tool) load() (*plan, error) {
 		return nil, err
 	}
 	return newPlan(af, present)
+}
+
+// planned rend le plan des Enclaves en place.
+func (t *Tool) planned() (*plan, error) {
+	af, err := t.assignments()
+	if err != nil {
+		return nil, err
+	}
+	return planOf(af)
 }
 
 func (t *Tool) create(ctx context.Context) error {
@@ -351,7 +371,17 @@ func (t *Tool) create(ctx context.Context) error {
 		}
 	}
 	t.startDHCP(ctx, p)
+	t.restore(ctx, p)
 	return nil
+}
+
+// restore repose les adresses statiques d'une interface en DHCP que dhclient a remplacées.
+func (t *Tool) restore(ctx context.Context, p *plan) {
+	for _, e := range p.enclaves() {
+		if err := t.restoreAddrs(ctx, e); err != nil {
+			audit.Alert(t.Audit, "enclave.addresses.failed", "enclave", e.Name, "reason", clip(err.Error(), 200))
+		}
+	}
 }
 
 // devfsRules écrit le jeu de règles devfs, sans dépendre de /etc/devfs.rules.
@@ -417,12 +447,9 @@ func (t *Tool) shareNTP(ctx context.Context) error {
 // tourne dans la jail : l'hôte n'y suit jamais un chemin que la jail contrôle.
 func (t *Tool) createJail(ctx context.Context, e *enclave) error {
 	src, root := filepath.Join(t.Roots, e.Name), t.root(e.Name)
-	need := []string{"dev", "var/run", "var/empty", "sbin/pfctl"}
+	need := []string{"dev", "var/run", "var/empty", "sbin/pfctl", "sbin/dhclient", "sbin/dhclient-script", "bin/sh"}
 	if e.Name == enclavestate.Mgmt {
 		need = append(need, "var/db/unbound")
-	}
-	if e.dhcp() {
-		need = append(need, "sbin/dhclient", "sbin/dhclient-script", "bin/sh")
 	}
 	for _, n := range need {
 		if _, err := os.Lstat(filepath.Join(src, n)); err != nil {
@@ -446,14 +473,20 @@ func (t *Tool) createJail(ctx context.Context, e *enclave) error {
 		return err
 	}
 	type sub struct{ fs, opts, from, to string }
-	var subs []sub
-	files := map[string]string{}
+	// Une interface peut passer en DHCP à chaud : ce qu'il faut à dhclient est toujours là.
+	// Ses fichiers restent dans un répertoire de l'hôte, où l'outil les récrit.
+	subs := []sub{
+		{"nullfs", "ro,nosuid", t.dhcpDir(e.Name), "cloison/dhcp"},
+		{"tmpfs", "size=1m,mode=755,nosuid,noexec", "tmpfs", "dhclient"},
+	}
+	if err := t.writeDHCP(e); err != nil {
+		return err
+	}
 	if e.Name == enclavestate.Mgmt {
-		subs = []sub{
-			{"nullfs", "ro,nosuid", filepath.Join(t.Run, "api"), "cloison/api"},
-			{"nullfs", "rw,nosuid,noexec", filepath.Join(t.Run, "ntp"), "ntpd-rs"},
-			{"tmpfs", fmt.Sprintf("size=1m,mode=755,uid=%d,gid=%d,nosuid,noexec", uidUnbound, uidUnbound), "tmpfs", "unbound"},
-		}
+		subs = append(subs,
+			sub{"nullfs", "ro,nosuid", filepath.Join(t.Run, "api"), "cloison/api"},
+			sub{"nullfs", "rw,nosuid,noexec", filepath.Join(t.Run, "ntp"), "ntpd-rs"},
+			sub{"tmpfs", fmt.Sprintf("size=1m,mode=755,uid=%d,gid=%d,nosuid,noexec", uidUnbound, uidUnbound), "tmpfs", "unbound"})
 		// Le répertoire du socket de l'API reste à son service, qui en fixe les droits.
 		if err := os.MkdirAll(filepath.Join(t.Run, "api"), 0o755); err != nil {
 			return err
@@ -470,29 +503,8 @@ func (t *Tool) createJail(ctx context.Context, e *enclave) error {
 			return err
 		}
 	}
-	if e.dhcp() {
-		subs = append(subs, sub{"tmpfs", "size=1m,mode=755,nosuid,noexec", "tmpfs", "dhclient"})
-		for _, pt := range e.Ports {
-			if pt.DHCP4 {
-				files["dhclient.conf."+pt.Name] = dhclientConf(pt.Name)
-				files["dhclient-script."+pt.Name] = dhclientScript(e, pt.Name)
-			}
-		}
-	}
 	for _, s := range subs {
 		if err := os.MkdirAll(filepath.Join(run, s.to), 0o755); err != nil {
-			return err
-		}
-	}
-	if err := os.MkdirAll(filepath.Join(run, "cloison"), 0o755); err != nil {
-		return err
-	}
-	for n, content := range files {
-		mode := os.FileMode(0o444)
-		if strings.HasPrefix(n, "dhclient-script.") {
-			mode = 0o555
-		}
-		if err := os.WriteFile(filepath.Join(run, "cloison", n), []byte(content), mode); err != nil {
 			return err
 		}
 	}
@@ -626,13 +638,23 @@ func (t *Tool) address(ctx context.Context, p *plan, e *enclave) error {
 		}
 	}
 	for _, r := range p.routes(e) {
-		af := "-inet"
-		if r.v6 {
-			af = "-inet6"
+		if err := t.addRoute(ctx, e.Name, r); err != nil {
+			return err
 		}
-		if err := t.run(ctx, "/sbin/route", "-j", e.Name, "-n", "add", af, r.to, r.via); err != nil {
-			return fmt.Errorf("route %s par %s : %w", r.to, r.via, err)
-		}
+	}
+	return nil
+}
+
+func family(v6 bool) string {
+	if v6 {
+		return "-inet6"
+	}
+	return "-inet"
+}
+
+func (t *Tool) addRoute(ctx context.Context, encl string, r route) error {
+	if err := t.run(ctx, "/sbin/route", "-j", encl, "-n", "add", family(r.v6), r.to, r.via); err != nil {
+		return fmt.Errorf("route %s par %s : %w", r.to, r.via, err)
 	}
 	return nil
 }
@@ -720,7 +742,7 @@ func (t *Tool) waitOpened(ctx context.Context, encl, name string, ended <-chan s
 
 func (t *Tool) dhclient(ctx context.Context, encl, name string) {
 	_, err := t.Exec(ctx, Command{Timeout: dhcpTimeout, Args: []string{"/usr/sbin/jexec", encl, "/sbin/dhclient",
-		"-c", inJail + "/dhclient.conf." + name, "-l", "/var/run/dhclient/leases." + name,
+		"-c", dhcpInJail + "/dhclient.conf." + name, "-l", "/var/run/dhclient/leases." + name,
 		"-p", "/var/run/dhclient/pid." + name, name}})
 	if err != nil {
 		audit.Alert(t.Audit, "enclave.dhcp.failed", "enclave", encl, "interface", name, "reason", clip(err.Error(), 200))
@@ -751,7 +773,7 @@ func (t *Tool) probe(ctx context.Context, name string, want []string, link strin
 // observe relève l'état des Enclaves et l'écrit. old : état précédent, dont la cause
 // d'échec est gardée tant que la jail manque.
 func (t *Tool) observe(ctx context.Context, old *enclavestate.File) error {
-	af, err := cinit.LoadAssignments(t.StateDir)
+	af, err := t.assignments()
 	if err != nil {
 		af = &cinit.AssignmentFile{}
 	}
@@ -826,15 +848,23 @@ func (t *Tool) networkFile() string {
 	return filepath.Join(filepath.Dir(t.StateFile), filepath.Base(enclavestate.NetworkPath))
 }
 
-// publish écrit pour l'API la configuration en vigueur, les cases déclarées et les règles
-// des Enclaves en place, dans l'ordre d'évaluation.
+// publish écrit pour l'API la configuration en vigueur, les cases déclarées, l'adressage et
+// les règles des Enclaves en place, dans l'ordre d'évaluation.
 func (t *Tool) publish(p *plan, st *enclavestate.File) error {
-	pol := t.policy()
+	af, err := cinit.LoadAssignments(t.StateDir)
+	if err != nil {
+		return err
+	}
+	pol, l := t.policy(), t.loadLedger(af)
 	n := &enclavestate.Network{Version: enclavestate.Version, UpdatedAt: st.UpdatedAt, BootID: st.BootID, Applied: pol.Config(),
 		Interfaces: []enclavestate.NetworkInterface{}, Rules: []enclavestate.Rule{}}
 	for _, e := range []*enclave{&p.Mgmt, &p.Edge} {
 		for _, pt := range e.Ports {
-			n.Interfaces = append(n.Interfaces, enclavestate.NetworkInterface{Name: pt.Name, Enclave: e.ID, Declared: pt.Declared})
+			i := enclavestate.NetworkInterface{Name: pt.Name, Enclave: e.ID, Declared: pt.Declared, Addressing: addressing(af, l, pt.Name, e.Name)}
+			if o := observed(st, e.Name, pt.Name); o != nil {
+				i.Addresses = o.Addresses
+			}
+			n.Interfaces = append(n.Interfaces, i)
 		}
 		if s, ok := st.Find(e.Name); !ok || s.Status != enclavestate.Up {
 			continue
@@ -859,16 +889,29 @@ func prior(old *enclavestate.File, name string) (enclavestate.Enclave, bool) {
 	return old.Find(name)
 }
 
-// Refresh relève l'état, remet en place un jeu pf altéré (guardPF), relance un dhclient
-// arrêté et, si les adresses d'administration ont changé, les services qui en dépendent.
+// Refresh applique les changements d'adressage, relève l'état, remet en place un jeu pf
+// altéré (guardPF), relance un dhclient arrêté et, si les adresses d'administration ont
+// changé, les services qui en dépendent.
 // Rien d'autre n'est réparé : une Enclave perdue reste en échec, et une Enclave sans
 // filtre est coupée.
 func (t *Tool) Refresh(ctx context.Context) error {
 	old, _ := enclavestate.Load(t.StateFile)
+	if t.inPlace() {
+		reason := ""
+		if err := t.readdress(ctx, old); err != nil {
+			reason = clip(err.Error(), 200)
+		}
+		if t.changed("addressing-failed", reason) && reason != "" {
+			audit.Alert(t.Audit, "enclave.addressing.failed", "reason", reason)
+		}
+		if p, err := t.planned(); err == nil {
+			t.restore(ctx, p)
+		}
+	}
 	if err := t.observe(ctx, old); err != nil {
 		return err
 	}
-	if af, err := cinit.LoadAssignments(t.StateDir); err == nil {
+	if af, err := t.assignments(); err == nil {
 		if t.reviveDHCP(ctx, af) {
 			if err := t.observe(ctx, old); err != nil {
 				return err
@@ -1064,7 +1107,7 @@ func (t *Tool) write(st *enclavestate.File) error {
 // Rulesets rend les jeux pf que donnent l'attribution et la configuration enregistrée, sans
 // rien toucher. Configuration refusée : jeux de la dernière valide, avec l'erreur.
 func (t *Tool) Rulesets() ([]*Ruleset, error) {
-	af, err := cinit.LoadAssignments(t.StateDir)
+	af, err := t.assignments()
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, errNoAssignment
 	}

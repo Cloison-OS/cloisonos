@@ -117,7 +117,7 @@ func TestPlanOldAssignmentDHCP(t *testing.T) {
 	af.Network = nil
 	af.Enclaves[2] = cinit.EnclaveRoute{Name: "edge", DefaultRoute: cinit.RouteGateway, Interface: "vtnet0", DHCP4: true}
 	p := mustPlan(t, af, both)
-	if !p.Edge.dhcp() || !p.Mgmt.dhcp() {
+	if !p.Edge.Ports[0].DHCP4 || !p.Mgmt.Ports[0].DHCP4 {
 		t.Errorf("DHCP perdu : %+v", p)
 	}
 }

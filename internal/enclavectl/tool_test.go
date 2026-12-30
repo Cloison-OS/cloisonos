@@ -43,12 +43,14 @@ type bench struct {
 	noEther bool              // règles Ethernet absentes
 	refused string            // note de refus DHCP dans edge
 	level   string            // kern.securelevel de l'hôte
+	clock   time.Time
 }
 
 func newBench(t *testing.T, af *cinit.AssignmentFile) *bench {
 	t.Helper()
 	dir := t.TempDir()
-	b := &bench{t: t, jails: map[string]bool{}, pfOff: map[string]bool{}, pf: map[string]string{}, anchors: 512, admin: "10.0.3.15/24", dhcp: true, level: "-1"}
+	b := &bench{t: t, jails: map[string]bool{}, pfOff: map[string]bool{}, pf: map[string]string{}, anchors: 512, admin: "10.0.3.15/24", dhcp: true, level: "-1",
+		clock: time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)}
 	b.Tool = &Tool{StateDir: filepath.Join(dir, "state"), StateFile: filepath.Join(dir, "run/enclaves/state.json"),
 		Roots: filepath.Join(dir, "roots"), Run: filepath.Join(dir, "run"), Anchors: filepath.Join(dir, "anchors"),
 		Config: filepath.Join(dir, "network.json"), Audit: &audit.Memory{}, NoChown: true, Exec: b.exec,
@@ -60,7 +62,7 @@ func newBench(t *testing.T, af *cinit.AssignmentFile) *bench {
 			return 0, errors.New("absente")
 		},
 		HasIface: func(string) bool { return true },
-		Now:      func() time.Time { return time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC) }}
+		Now:      func() time.Time { return b.clock }}
 	for _, e := range []string{"mgmt", "edge"} {
 		for _, d := range []string{"dev", "var/run", "var/empty", "var/db/unbound", "sbin", "bin"} {
 			if err := os.MkdirAll(filepath.Join(b.Roots, e, d), 0o755); err != nil {
@@ -155,6 +157,8 @@ func (b *bench) exec(_ context.Context, c Command) ([]byte, error) {
 		if !slices.ContainsFunc(b.log, func(l string) bool { return strings.Contains(l, "/sbin/dhclient -c") }) {
 			return nil, errors.New("aucun")
 		}
+	case has("/bin/pkill"): // arrêté aussitôt
+		return nil, errors.New("aucun")
 	case has("pgrep") && !b.dhcp:
 		return nil, errors.New("aucun")
 	case has(" " + ProbeArg + " 1"):

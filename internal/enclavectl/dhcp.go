@@ -16,6 +16,34 @@ import (
 	"github.com/Cloison-OS/cloisonos/internal/enclavestate"
 )
 
+// dhcpInJail : fichiers de dhclient dans la jail, en lecture seule.
+const dhcpInJail = inJail + "/dhcp"
+
+// dhcpDir est leur répertoire sur l'hôte, un par Enclave, monté dans la jail.
+func (t *Tool) dhcpDir(encl string) string { return filepath.Join(t.Run, "dhcp", encl) }
+
+// writeDHCP écrit les fichiers de dhclient des interfaces en DHCP.
+func (t *Tool) writeDHCP(e *enclave) error {
+	dir := t.dhcpDir(e.Name)
+	for _, d := range []string{filepath.Dir(dir), dir} {
+		if err := t.mkdir(d, 0o755, 0); err != nil {
+			return err
+		}
+	}
+	for _, pt := range e.Ports {
+		if !pt.DHCP4 {
+			continue
+		}
+		if err := atomicfile.Write(filepath.Join(dir, "dhclient.conf."+pt.Name), []byte(dhclientConf(pt.Name)), 0o444); err != nil {
+			return err
+		}
+		if err := atomicfile.Write(filepath.Join(dir, "dhclient-script."+pt.Name), []byte(dhclientScript(e, pt.Name)), 0o555); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // dhclientConf rend la configuration de dhclient pour une interface : adresse et
 // routes seulement, jamais de résolveur ni de nom (ADR-0031 : résolveur local seul).
 //
@@ -29,7 +57,7 @@ func dhclientConf(name string) string {
 		"\trequire subnet-mask;\n"+
 		"\tignore interface-mtu;\n"+
 		"\tsend host-name \"\";\n"+
-		"\tscript %q;\n}\n", name, inJail+"/dhclient-script."+name)
+		"\tscript %q;\n}\n", name, dhcpInJail+"/dhclient-script."+name)
 }
 
 // dhclientScript rend le script qu'appelle dhclient dans la jail. Il contrôle le bail,

@@ -516,8 +516,12 @@ func (t *Tool) createJail(ctx context.Context, e *enclave) error {
 		}
 	}
 
+	level, err := t.secureLevel(ctx)
+	if err != nil {
+		return err
+	}
 	args := []string{"/usr/sbin/jail", "-c", "name=" + e.Name, "path=" + root, "host.hostname=" + e.Name,
-		"vnet", "persist", "children.max=0", "securelevel=1", "enforce_statfs=2", "devfs_ruleset=" + ruleset,
+		"vnet", "persist", "children.max=0", "securelevel=" + strconv.Itoa(level), "enforce_statfs=2", "devfs_ruleset=" + ruleset,
 		"allow.noset_hostname", "allow.nosysvipc", "allow.noraw_sockets", "allow.nochflags", "allow.nomount",
 		"allow.noread_msgbuf", "allow.nosocket_af", "allow.nosetaudit"}
 	if e.Name == enclavestate.Mgmt {
@@ -531,6 +535,22 @@ func (t *Tool) createJail(ctx context.Context, e *enclave) error {
 		return err
 	}
 	return t.run(ctx, "/sbin/ifconfig", "-j", e.Name, "lo0", "inet", "127.0.0.1/8", "up")
+}
+
+// secureLevel rend le securelevel des jails : celui de l'hôte, au moins 1. Le noyau
+// refuse une jail moins stricte que l'hôte : à 2, une valeur fixe de 1 empêcherait de
+// refaire les Enclaves. Au démarrage, l'hôte est encore à -1 ; quand rc l'élève ensuite,
+// le noyau élève aussi les jails.
+func (t *Tool) secureLevel(ctx context.Context) (int, error) {
+	out, err := t.Exec(ctx, Command{Args: []string{"/sbin/sysctl", "-n", "kern.securelevel"}})
+	if err != nil {
+		return 0, err
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil {
+		return 0, fmt.Errorf("kern.securelevel illisible : %w", err)
+	}
+	return max(n, 1), nil
 }
 
 // placeholder crée un socket que personne n'écoute.

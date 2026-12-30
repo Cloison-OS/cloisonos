@@ -42,12 +42,13 @@ type bench struct {
 	noLink  bool              // interface de mgmt sans lien
 	noEther bool              // règles Ethernet absentes
 	refused string            // note de refus DHCP dans edge
+	level   string            // kern.securelevel de l'hôte
 }
 
 func newBench(t *testing.T, af *cinit.AssignmentFile) *bench {
 	t.Helper()
 	dir := t.TempDir()
-	b := &bench{t: t, jails: map[string]bool{}, pfOff: map[string]bool{}, pf: map[string]string{}, anchors: 512, admin: "10.0.3.15/24", dhcp: true}
+	b := &bench{t: t, jails: map[string]bool{}, pfOff: map[string]bool{}, pf: map[string]string{}, anchors: 512, admin: "10.0.3.15/24", dhcp: true, level: "-1"}
 	b.Tool = &Tool{StateDir: filepath.Join(dir, "state"), StateFile: filepath.Join(dir, "run/enclaves/state.json"),
 		Roots: filepath.Join(dir, "roots"), Run: filepath.Join(dir, "run"), Anchors: filepath.Join(dir, "anchors"),
 		Config: filepath.Join(dir, "network.json"), Audit: &audit.Memory{}, NoChown: true, Exec: b.exec,
@@ -98,6 +99,8 @@ func (b *bench) exec(_ context.Context, c Command) ([]byte, error) {
 	}
 	has := func(s string) bool { return strings.Contains(l, s) }
 	switch {
+	case l == "/sbin/sysctl -n kern.securelevel":
+		return []byte(b.level + "\n"), nil
 	case has("/mount -p"):
 		return []byte(strings.Join(b.mounts, "\n")), nil
 	case has("/mount -t"):
@@ -284,6 +287,35 @@ func TestPFMark(t *testing.T) {
 	}
 	if marked == 0 {
 		t.Error("aucun pfctl")
+	}
+}
+
+// Les jails sont au securelevel de l'hôte, au moins 1 : le noyau refuse une jail moins
+// stricte que l'hôte. Illisible, aucune jail n'est créée.
+func TestUpSecureLevel(t *testing.T) {
+	for host, want := range map[string]string{"-1": "1", "0": "1", "1": "1", "2": "2", "3": "3"} {
+		b := newBench(t, dual())
+		b.level = host
+		if err := b.Up(t.Context()); err != nil {
+			t.Fatalf("hôte à %s : %v", host, err)
+		}
+		n := 0
+		for _, l := range b.log {
+			if strings.Contains(l, "/jail -c") {
+				n++
+				if !strings.Contains(l, " securelevel="+want+" ") {
+					t.Errorf("hôte à %s : %s", host, l)
+				}
+			}
+		}
+		if n != 2 {
+			t.Errorf("hôte à %s : %d jails", host, n)
+		}
+	}
+	b := newBench(t, dual())
+	b.level = ""
+	if err := b.Up(t.Context()); !errors.Is(err, ErrFailed) || b.at("jail -c") >= 0 {
+		t.Errorf("securelevel illisible : %v", err)
 	}
 }
 

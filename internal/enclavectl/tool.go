@@ -304,13 +304,14 @@ func (t *Tool) create(ctx context.Context) error {
 		audit.Alert(t.Audit, n[0], n[1:]...)
 	}
 	// Présents dans le noyau ou déjà chargés, ils ne sont pas rechargés : securelevel 1
-	// l'interdit, même sans effet.
-	for _, m := range []string{"pf", "if_epair", "nullfs", "tmpfs"} {
+	// l'interdit, même sans effet. mac_cloisonpf réserve à l'hôte le pf des jails : sans
+	// lui, aucune Enclave.
+	for _, m := range []string{"mac_cloisonpf", "pf", "if_epair", "nullfs", "tmpfs"} {
 		if t.run(ctx, "/sbin/kldstat", "-q", "-m", m) == nil {
 			continue
 		}
 		if err := t.run(ctx, "/sbin/kldload", "-n", m); err != nil {
-			return err
+			return fmt.Errorf("module %s non chargé : %w", m, err)
 		}
 	}
 	if err := t.devfsRules(ctx); err != nil {
@@ -518,7 +519,7 @@ func (t *Tool) createJail(ctx context.Context, e *enclave) error {
 	args := []string{"/usr/sbin/jail", "-c", "name=" + e.Name, "path=" + root, "host.hostname=" + e.Name,
 		"vnet", "persist", "children.max=0", "securelevel=1", "enforce_statfs=2", "devfs_ruleset=" + ruleset,
 		"allow.noset_hostname", "allow.nosysvipc", "allow.noraw_sockets", "allow.nochflags", "allow.nomount",
-		"allow.noread_msgbuf", "allow.nosocket_af"}
+		"allow.noread_msgbuf", "allow.nosocket_af", "allow.nosetaudit"}
 	if e.Name == enclavestate.Mgmt {
 		// Privilèges horaires : à mgmt seule (ADR-0030).
 		args = append(args, "allow.adjtime", "allow.settime")

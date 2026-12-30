@@ -210,7 +210,7 @@ func TestPfd(t *testing.T) {
 		return string(out)
 	}
 	pfctl := func(args ...string) string {
-		out, _ := exec.Command("/usr/sbin/jexec", append([]string{"edge", "/sbin/pfctl"}, args...)...).Output()
+		out, _ := exec.Command("/usr/sbin/setaudit", append([]string{"-U", "-a", "64001", "/usr/sbin/jexec", "edge", "/sbin/pfctl"}, args...)...).Output()
 		return string(out)
 	}
 	host := func() string { return hostpf("-sr") + hostpf("-sA") + hostpf("-sT") + hostpf("-sm") }
@@ -240,7 +240,7 @@ func TestPfd(t *testing.T) {
 	host0 := host()
 	run(t, "", "jail", "-c", "name=edge", "path=/", "vnet", "persist", "securelevel=1", "children.max=0")
 	t.Cleanup(func() { _ = exec.Command("/usr/sbin/jail", "-r", "edge").Run() })
-	run(t, pfdMain, "jexec", "edge", "pfctl", "-q", "-f", "-")
+	run(t, pfdMain, "setaudit", "-U", "-a", "64001", "jexec", "edge", "pfctl", "-q", "-f", "-")
 	main0 := pfctl("-sr")
 	_ = os.RemoveAll(pfdDir)
 	if err := os.Mkdir(pfdDir, 0o755); err != nil {

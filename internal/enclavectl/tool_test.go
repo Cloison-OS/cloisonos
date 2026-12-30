@@ -93,6 +93,9 @@ func (b *bench) exec(_ context.Context, c Command) ([]byte, error) {
 		return nil, errors.New("échec simulé")
 	}
 	a := c.Args
+	if a[0] == "/usr/sbin/setaudit" {
+		a = a[4:]
+	}
 	has := func(s string) bool { return strings.Contains(l, s) }
 	switch {
 	case has("/mount -p"):
@@ -253,6 +256,55 @@ func TestUpOrder(t *testing.T) {
 	}
 	if b.at("jail -c") >= 0 || b.at("jail -r") >= 0 {
 		t.Errorf("relance : Enclaves refaites\n%s", strings.Join(b.log, "\n"))
+	}
+}
+
+// pf des jails est piloté par l'hôte seul : chaque pfctl porte l'identité d'audit, rien
+// d'autre ne la reçoit, et aucune jail ne peut la poser.
+func TestPFMark(t *testing.T) {
+	b := newBench(t, dual())
+	if err := b.Up(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	marked := 0
+	for _, l := range b.log {
+		mark := strings.HasPrefix(l, "/usr/sbin/setaudit -U -a 64001 /usr/sbin/jexec ")
+		if mark {
+			marked++
+		}
+		if mark != strings.Contains(l, "/sbin/pfctl ") || strings.Contains(l, "setaudit") != (mark || strings.Contains(l, "/jail -c")) {
+			t.Errorf("marque : %s", l)
+		}
+		if strings.Contains(l, "/jail -c") && !strings.Contains(l+" ", " allow.nosetaudit ") {
+			t.Errorf("jail : %s", l)
+		}
+	}
+	if marked == 0 {
+		t.Error("aucun pfctl")
+	}
+}
+
+// Un module requis qui ne se charge pas : aucune jail, aucune interface touchée, une
+// alerte qui le nomme.
+func TestUpWithoutModule(t *testing.T) {
+	for _, m := range []string{"mac_cloisonpf", "pf"} {
+		b := newBench(t, dual())
+		b.fail = func(l string) bool {
+			return strings.HasSuffix(l, "kldstat -q -m "+m) || strings.HasSuffix(l, "kldload -n "+m)
+		}
+		err := b.Up(t.Context())
+		if !errors.Is(err, ErrFailed) || !strings.Contains(err.Error(), "module "+m+" non chargé") {
+			t.Errorf("%s : %v", m, err)
+		}
+		if b.at("jail -c") >= 0 || b.at(" vnet ") >= 0 {
+			t.Errorf("%s : jail ou interface touchée", m)
+		}
+		if b.events("enclaves.failed") != 1 || len(b.state().Failures()) != 2 {
+			t.Errorf("%s : refus non signalé", m)
+		}
 	}
 }
 

@@ -32,11 +32,21 @@ const (
 	maxReloads = 3
 )
 
+// pfAudit : identité d'audit de ce qui pilote pf dans une jail (mac_cloisonpf).
+const pfAudit = "64001"
+
+// pfctlIn rend la commande du pfctl d'une jail. pf y est piloté par l'hôte seul : lui
+// seul peut poser cette identité, et rien d'autre que pfctl ne la reçoit. Comme tout ce
+// que lance l'outil (sandbox.NoTraceAll), ce pfctl ne peut pas être tracé.
+func pfctlIn(name string, args ...string) []string {
+	return append([]string{"/usr/sbin/setaudit", "-U", "-a", pfAudit, "/usr/sbin/jexec", name, "/sbin/pfctl"}, args...)
+}
+
 // pfctl lance le pfctl de la racine de la jail. /dev/pf n'est pas visible dans la
 // jail : l'hôte l'ouvre et le passe sur l'entrée standard.
 func (t *Tool) pfctl(ctx context.Context, name string, args ...string) ([]byte, error) {
 	out, err := t.Exec(ctx, Command{Stdin: pfDevice,
-		Args: append([]string{"/usr/sbin/jexec", name, "/sbin/pfctl", "-q", "-p", "/dev/stdin"}, args...)})
+		Args: pfctlIn(name, append([]string{"-q", "-p", "/dev/stdin"}, args...)...)})
 	if err == nil && len(out) > maxProbe {
 		err = errors.New("pfctl : sortie trop longue")
 	}
@@ -47,7 +57,7 @@ func (t *Tool) pfctl(ctx context.Context, name string, args ...string) ([]byte, 
 // sortie : rien n'est écrit dans la jail.
 func (t *Tool) pushPF(ctx context.Context, r *Ruleset) error {
 	_, err := t.Exec(ctx, Command{Input: []byte(r.Text()), Stdout: pfDevice,
-		Args: []string{"/usr/sbin/jexec", r.Enclave, "/sbin/pfctl", "-q", "-p", "/dev/stdout", "-f", "-"}})
+		Args: pfctlIn(r.Enclave, "-q", "-p", "/dev/stdout", "-f", "-")})
 	return err
 }
 
@@ -205,7 +215,7 @@ func sections(out []byte) map[Section][]string {
 // (-n), depuis la même jail, donc avec les mêmes noms de services et d'utilisateurs.
 func (t *Tool) diffPF(ctx context.Context, r *Ruleset) (string, error) {
 	out, err := t.Exec(ctx, Command{Input: []byte(r.text(false)), Stderr: pfDevice,
-		Args: []string{"/usr/sbin/jexec", r.Enclave, "/sbin/pfctl", "-p", "/dev/stderr", "-nvf", "-"}})
+		Args: pfctlIn(r.Enclave, "-p", "/dev/stderr", "-nvf", "-")})
 	if err != nil {
 		return "", err
 	}

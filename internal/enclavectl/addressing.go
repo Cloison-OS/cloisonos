@@ -42,6 +42,10 @@ const (
 	trialDelay = 5 * time.Minute
 )
 
+// enclaveIDs : Enclaves dont les interfaces s'adressent, et leur identifiant. Une Enclave de
+// plus s'ajoute ici, sans quoi ses interfaces ne sont pas adressables.
+var enclaveIDs = map[string]uint32{enclavestate.Mgmt: 1, enclavestate.Edge: 2}
+
 // needsTrial dit si un changement d'adresse doit être confirmé : là où passe
 // l'administration.
 func needsTrial(enclave string) bool { return enclave == enclavestate.Mgmt }
@@ -168,7 +172,7 @@ func addressable(af *cinit.AssignmentFile) []ifsel.Assignment {
 	}
 	var out []ifsel.Assignment
 	for _, a := range af.Interfaces {
-		if a.Enclave == enclavestate.Mgmt || a.Enclave == enclavestate.Edge {
+		if enclaveIDs[a.Enclave] != 0 {
 			out = append(out, a)
 		}
 	}
@@ -310,10 +314,7 @@ func reachable(n cinit.InterfaceNetwork, via netip.Addr) bool {
 
 // scopeOf rend la portée des contrôles d'une interface : son Enclave.
 func scopeOf(a ifsel.Assignment) netclass.Scope {
-	if a.Enclave == enclavestate.Mgmt {
-		return netclass.Scope{Enclave: 1}
-	}
-	return netclass.Scope{Enclave: 2}
+	return netclass.Scope{Enclave: enclaveIDs[a.Enclave]}
 }
 
 // neighbors rend les autres interfaces, telles que les contrôles les voient. st : dernier

@@ -8,11 +8,38 @@ package atomicfile
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 )
+
+// orphan : noms que Write donne à ses fichiers temporaires (os.CreateTemp, nombre décimal
+// de 32 bits).
+var orphan = regexp.MustCompile(`^\.tmp-[0-9]{1,10}$`)
+
+// Clean efface de dir les fichiers temporaires de Write qu'un arrêt brutal y a laissés, et
+// rend leur nombre. Fichiers réguliers seulement, sans descendre ni suivre de lien. À
+// appeler avant toute écriture dans dir. Une erreur n'arrête pas l'effacement des autres.
+func Clean(dir string) (n int, err error) {
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil // premier démarrage
+	}
+	for _, e := range entries {
+		if !e.Type().IsRegular() || !orphan.MatchString(e.Name()) {
+			continue
+		}
+		if rerr := os.Remove(filepath.Join(dir, e.Name())); rerr != nil {
+			err = errors.Join(err, rerr)
+			continue
+		}
+		n++
+	}
+	return n, err
+}
 
 // Write remplace path par data, avec les droits mode.
 func Write(path string, data []byte, mode os.FileMode) (err error) {

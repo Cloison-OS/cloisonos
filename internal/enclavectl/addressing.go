@@ -605,7 +605,7 @@ func (t *Tool) applyEnclave(ctx context.Context, before, after *plan, e *enclave
 		cut = t.dropAddrs(ctx, e.Name, pt.Name, drop, pt.Addrs) || cut
 	}
 	for _, pt := range changed {
-		if err := t.setIPv6(ctx, e.Name, pt, b.port(pt.Name)); err != nil {
+		if err := t.setIPv6(ctx, e, pt, b.port(pt.Name)); err != nil {
 			return nil, err
 		}
 	}
@@ -677,14 +677,33 @@ func (t *Tool) dropAddrs(ctx context.Context, encl, name string, drop, keep []ne
 	return len(done) > 0
 }
 
-// setIPv6 ouvre ou ferme IPv6 sur une interface qui en gagne ou en perd les adresses.
-func (t *Tool) setIPv6(ctx context.Context, encl string, pt, was port) error {
-	ifc := []string{"/sbin/ifconfig", "-j", encl, pt.Name, "inet6"}
-	switch {
-	case pt.v6():
+// setIPv6 ouvre ou ferme IPv6 sur une interface sans adresse. ifdisabled laisse l'adresse
+// de lien local en place, inutilisable : un service qui voudrait y écouter échouerait, le
+// relais le premier. Elle est donc retirée ; auto_linklocal la recrée au besoin.
+func (t *Tool) setIPv6(ctx context.Context, e *enclave, pt, was port) error {
+	ifc := []string{"/sbin/ifconfig", "-j", e.Name, pt.Name, "inet6"}
+	if pt.v6() {
 		return t.run(ctx, append(ifc, "-ifdisabled", "auto_linklocal")...)
-	case was.v6():
-		return t.run(ctx, append(ifc, "ifdisabled")...)
+	}
+	if !was.v6() {
+		return nil
+	}
+	if err := t.run(ctx, append(ifc, "ifdisabled")...); err != nil {
+		return err
+	}
+	ifs, err := t.probe(ctx, e.Name, e.names(), e.link())
+	if err != nil {
+		return err
+	}
+	for _, i := range ifs {
+		for _, a := range i.Addresses {
+			if i.Name != pt.Name || !a.Addr().Is6() || !a.Addr().IsLinkLocalUnicast() {
+				continue
+			}
+			if err := t.run(ctx, append(ifc, a.Addr().WithZone(pt.Name).String(), "-alias")...); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

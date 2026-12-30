@@ -164,7 +164,7 @@ func (b *bench) exec(_ context.Context, c Command) ([]byte, error) {
 	case has(" " + ProbeArg + " 1"):
 		return []byte(`[{"name":"epair0a","up":true,"addrs":[]},{"name":"vtnet0","up":true,"addrs":["` + b.admin + `"]},{"name":"vtnet1","up":true,"addrs":["` + b.admin + `"]}]`), nil
 	case has(" " + ProbeArg + " 2"):
-		return []byte(`[{"name":"epair0b","up":true,"addrs":[]},{"name":"vtnet0","up":true,"addrs":["203.0.113.10/24"],"refused":"` + b.refused + `"}]`), nil
+		return []byte(`[{"name":"epair0b","up":true,"addrs":[]},{"name":"vtnet0","up":true,"addrs":["203.0.113.10/24","fe80::1:2/64"],"refused":"` + b.refused + `"}]`), nil
 	case b.noLink && strings.HasSuffix(l, "ifconfig -j mgmt vtnet1"):
 		return []byte("vtnet1: flags=...\n\tstatus: no carrier\n"), nil
 	case has("ifconfig -j mgmt -l"):

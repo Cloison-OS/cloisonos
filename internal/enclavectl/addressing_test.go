@@ -110,7 +110,7 @@ func TestReaddressEdge(t *testing.T) {
 	b.save("vtnet0", static(change1, "192.0.2.1", "192.0.2.7/24", "192.0.2.8/24"))
 	b.refresh()
 	// IPv6 disparaît : pf d'abord ; les anciennes adresses avant les nouvelles, les routes ensuite.
-	b.has("jexec edge /sbin/pfctl -q -p /dev/stdout -f -", "vtnet0 inet 203.0.113.10 -alias", "vtnet0 inet6 2001:db8::10 -alias", "vtnet0 inet6 ifdisabled",
+	b.has("jexec edge /sbin/pfctl -q -p /dev/stdout -f -", "vtnet0 inet 203.0.113.10 -alias", "vtnet0 inet6 2001:db8::10 -alias", "vtnet0 inet6 ifdisabled", "vtnet0 inet6 fe80::1:2%vtnet0 -alias",
 		"vtnet0 inet 192.0.2.7/24 alias", "vtnet0 inet 192.0.2.8/24 alias", "route -j edge -n delete -inet default", "route -j edge -n add -inet default 192.0.2.1",
 		"jexec edge /sbin/pfctl -q -p /dev/stdin -F states")
 	if a := b.expect("vtnet0", "applied", "192.0.2.7/24,192.0.2.8/24"); a.Change != change1 {

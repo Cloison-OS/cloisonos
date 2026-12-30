@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/Cloison-OS/cloisonos/internal/api"
+	"github.com/Cloison-OS/cloisonos/internal/atomicfile"
 	"github.com/Cloison-OS/cloisonos/internal/audit"
 	"github.com/Cloison-OS/cloisonos/internal/authd"
 	"github.com/Cloison-OS/cloisonos/internal/enclavestate"
@@ -123,6 +124,15 @@ func main() {
 	}
 	if *netFile == "" {
 		*netFile = filepath.Join(dir, "network.json")
+	}
+	// Écritures interrompues par une coupure de courant. Rien n'écrit encore dans ce
+	// répertoire, que l'API est seule à modifier ; un échec n'empêche pas de servir.
+	n, err := atomicfile.Clean(dir)
+	if n > 0 {
+		log.Printf("%s : fichiers temporaires orphelins effacés : %d", dir, n)
+	}
+	if err != nil {
+		log.Printf("%s : fichiers temporaires orphelins non effacés : %v", dir, err)
 	}
 	// Une seule source de flavor, le fichier posé par l'image ; Locked au moindre doute.
 	fl, flReason := flavor.Read(*flavorFile)

@@ -132,6 +132,9 @@ func TestSecretd(t *testing.T) {
 		}
 		return p
 	}
+	// Écriture interrompue : effacée au démarrage de l'API (contrôle « fichiers »).
+	orphan := write("api/.tmp-1234567890", "{")
+	_ = os.Chown(orphan, apiUID, apiGID)
 	flavorFile := write("flavor", "Flex\n")
 	osRelease := write("os-release", "VERSION_ID=\"1.0\"\n")
 	apiArgs := []string{"-socket", filepath.Join(dir, "run", "api.sock"), "-data", filepath.Join(dir, "api"), "-flavor", flavorFile,

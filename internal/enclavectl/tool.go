@@ -1019,7 +1019,8 @@ func (t *Tool) Refresh(ctx context.Context) error {
 	return err
 }
 
-// notedAdmin : adresses d'administration du dernier relevé réussi de mgmt.
+// notedAdmin : adresses d'administration du dernier relevé réussi de mgmt, lues aussi par
+// cloison-secretd (enclavestate.AdminNote).
 const notedAdmin = "admin-addrs"
 
 // adminChanged compare les adresses d'administration à celles du dernier relevé réussi, et

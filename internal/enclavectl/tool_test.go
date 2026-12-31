@@ -713,6 +713,32 @@ func TestRefreshRestartsAfterUp(t *testing.T) {
 	}
 }
 
+// Un service qui démarre pendant un échec lit les adresses du dernier relevé réussi, sauf si les
+// Enclaves ont été défaites.
+func TestLastAdminAddrs(t *testing.T) {
+	b := newBench(t, dual())
+	last := func(when, want string) {
+		t.Helper()
+		if got := fmt.Sprint(enclavestate.LastAdminAddrs(b.StateFile)); got != want {
+			t.Errorf("%s : %s, attendu %s", when, got, want)
+		}
+	}
+	last("avant création", "[]")
+	b.up()
+	b.fail = func(l string) bool { return strings.HasSuffix(l, " "+ProbeArg+" 1") }
+	if err := b.Refresh(t.Context()); !errors.Is(err, ErrFailed) || len(b.state().AdminAddrs()) != 0 {
+		t.Fatalf("relevé en échec : %v", err)
+	}
+	last("en échec", "[10.0.3.15]")
+	b.fail, b.admin = nil, "10.0.3.99/24"
+	b.refresh()
+	last("adresse changée", "[10.0.3.99]")
+	if err := b.Down(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	last("arrêt", "[]")
+}
+
 // Un arrêt incomplet laisse la jail : le relevé suivant relance les services, à la même adresse.
 func TestRefreshRestartsAfterPartialDown(t *testing.T) {
 	b := newBench(t, dual())

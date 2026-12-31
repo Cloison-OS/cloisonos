@@ -37,11 +37,8 @@ import (
 // 0700), hors de portée de l'API.
 const AddressingFile = "addressing.json"
 
-// Choix à arbitrer.
-const (
-	// trialDelay : délai de confirmation, depuis la fin de l'application.
-	trialDelay = 5 * time.Minute
-)
+// trialDelay : délai de confirmation, depuis la fin de l'application.
+const trialDelay = 5 * time.Minute
 
 // enclaveIDs : Enclaves dont les interfaces s'adressent, et leur identifiant. Une Enclave de
 // plus s'ajoute ici, sans quoi ses interfaces ne sont pas adressables.

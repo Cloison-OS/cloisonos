@@ -79,7 +79,7 @@ type Scope struct {
 }
 
 // overlapRefused dit si deux interfaces ne peuvent pas porter des réseaux qui se recouvrent.
-// À arbitrer : entre deux Enclaves, c'est admis avec un avertissement (piles réseau séparées ;
+// Entre deux Enclaves, c'est admis avec un avertissement (piles réseau séparées ;
 // une appliance peut avoir ses deux cartes sur le même réseau).
 func (s Scope) overlapRefused(o Scope) bool { return s == o }
 

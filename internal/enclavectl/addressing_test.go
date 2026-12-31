@@ -376,17 +376,21 @@ func TestAddressOrder(t *testing.T) {
 		a.IPv6.Addresses, a.IPv6.Gateway = addrs, "fe80::1"
 		return a
 	}
+	b.wan = []string{"203.0.113.10/24", "fe80::1:2/64", "2001:db8::10/64"}
+	b.refresh()
 	b.save("vtnet0", v6(change1, "2001:db8::10/64", "2001:db8::11/64"))
 	b.refresh()
-	if b.at("2001:db8::10 -alias") >= 0 {
-		t.Error("première adresse retirée sans raison")
+	if b.at("2001:db8::10") >= 0 {
+		t.Error("première adresse retirée ou reposée sans raison")
 	}
+	b.wan = []string{"fe80::1:2/64", "2001:db8::10/64", "198.51.100.10/24", "2001:db8::11/64"}
+	b.refresh()
 	b.save("vtnet0", v6(change2, "2001:db8::11/64", "2001:db8::10/64"))
 	b.refresh()
-	b.has("vtnet0 inet6 2001:db8::10 -alias", "vtnet0 inet6 2001:db8::11/64 alias", "vtnet0 inet6 2001:db8::10/64 alias",
+	b.has("vtnet0 inet6 2001:db8::10 -alias", "vtnet0 inet6 2001:db8::10/64 alias",
 		"add -inet6 default fe80::1%vtnet0", "-F states")
-	if b.at("198.51.100.10 -alias") >= 0 || b.at("2001:db8::11 -alias") >= 0 {
-		t.Errorf("adresse à son rang retirée\n%s", strings.Join(b.log, "\n"))
+	if b.at("198.51.100.10") >= 0 || b.at("2001:db8::11") >= 0 {
+		t.Errorf("adresse à son rang touchée\n%s", strings.Join(b.log, "\n"))
 	}
 
 	// Bail : il passe devant les adresses statiques, où qu'il arrive.

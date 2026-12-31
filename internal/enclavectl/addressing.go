@@ -584,6 +584,7 @@ func (t *Tool) applyEnclave(ctx context.Context, before, after *plan, e *enclave
 	// adresse laisserait une route orpheline.
 	var dhcp []string
 	var changed []port
+	kept := map[string][]netip.Prefix{} // déjà en place, à leur rang
 	cut := force
 	for _, pt := range e.Ports {
 		was := b.port(pt.Name)
@@ -601,14 +602,14 @@ func (t *Tool) applyEnclave(ctx context.Context, before, after *plan, e *enclave
 		}
 		changed = append(changed, pt)
 		drop := slices.Clone(was.Addrs)
-		if o := observed(st, e.Name, pt.Name); o != nil && (force || relaunch || !pt.DHCP4) {
+		o := observed(st, e.Name, pt.Name)
+		if o != nil && !force {
+			kept[pt.Name] = inOrder(o.Addresses, pt.Addrs)
+		}
+		if o != nil && (force || relaunch || !pt.DHCP4) {
 			drop = append(drop, o.Addresses...) // bail compris
 		}
-		var keep []netip.Prefix // l'ordre compte : la première sert au trafic de la plateforme
-		if !force {
-			keep = inOrder(was.Addrs, pt.Addrs)
-		}
-		cut = t.dropAddrs(ctx, e.Name, pt.Name, drop, keep) || cut
+		cut = t.dropAddrs(ctx, e.Name, pt.Name, drop, kept[pt.Name]) || cut
 	}
 	for _, pt := range changed {
 		if err := t.setIPv6(ctx, e, pt, b.port(pt.Name)); err != nil {
@@ -616,7 +617,7 @@ func (t *Tool) applyEnclave(ctx context.Context, before, after *plan, e *enclave
 		}
 	}
 	for _, pt := range changed {
-		if err := t.setAddrs(ctx, e.Name, pt); err != nil {
+		if err := t.setAddrs(ctx, e.Name, pt, kept[pt.Name]); err != nil {
 			return nil, err
 		}
 	}
@@ -714,9 +715,13 @@ func (t *Tool) setIPv6(ctx context.Context, e *enclave, pt, was port) error {
 	return nil
 }
 
-// setAddrs pose les adresses statiques d'une interface et l'active.
-func (t *Tool) setAddrs(ctx context.Context, encl string, pt port) error {
+// setAddrs pose les adresses statiques d'une interface, sauf celles de kept, et l'active. Le
+// noyau retire puis recrée une adresse IPv4 reposée : elle passerait en dernier.
+func (t *Tool) setAddrs(ctx context.Context, encl string, pt port, kept []netip.Prefix) error {
 	for _, a := range pt.Addrs {
+		if slices.Contains(kept, a) {
+			continue
+		}
 		if err := t.alias(ctx, encl, pt.Name, a); err != nil {
 			return err
 		}

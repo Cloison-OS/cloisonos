@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"os/user"
@@ -256,7 +257,9 @@ func (t *Tool) Up(ctx context.Context) error {
 	}
 	if err == nil {
 		t.changed(notedDirty, "")
-		return t.observe(ctx, nil)
+		err = t.observe(ctx, nil)
+		t.adminChanged() // référence de Refresh : les services démarrent avec cet état
+		return err
 	}
 	// Tout ou rien : ce qui a été créé est défait avant d'écrire l'état, même si
 	// l'outil est interrompu.
@@ -990,33 +993,51 @@ func (t *Tool) Refresh(ctx context.Context) error {
 			t.restore(ctx, p)
 		}
 	}
-	if err := t.observe(ctx, old); err != nil {
-		return err
-	}
-	if af, err := t.assignments(); err == nil {
-		if t.reviveDHCP(ctx, af) {
-			if p, err := planOf(af); err == nil {
+	err := t.observe(ctx, old)
+	if err == nil {
+		if af, aerr := t.assignments(); aerr == nil && t.reviveDHCP(ctx, af) {
+			if p, perr := planOf(af); perr == nil {
 				t.restore(ctx, p)
 			}
-			if err := t.observe(ctx, old); err != nil {
-				return err
-			}
+			err = t.observe(ctx, old)
 		}
 	}
-	cur, err := enclavestate.Load(t.StateFile)
-	if err != nil {
+	// Un échec d'edge ne cache pas un changement sur mgmt.
+	if err != nil && !errors.Is(err, ErrFailed) {
 		return err
 	}
-	if old == nil || slices.Equal(old.AdminAddrs(), cur.AdminAddrs()) {
-		return nil
+	addrs, changed := t.adminChanged()
+	if !changed {
+		return err
 	}
-	t.Audit.Event("enclave.admin.changed", "enclave", enclavestate.Mgmt, "addresses", strconv.Itoa(len(cur.AdminAddrs())))
+	t.Audit.Event("enclave.admin.changed", "enclave", enclavestate.Mgmt, "addresses", strconv.Itoa(len(addrs)))
 	for _, s := range t.Restart {
 		if err := t.run(ctx, "/usr/sbin/service", s, "restart"); err != nil {
 			audit.Alert(t.Audit, "enclave.restart.failed", "service", s, "reason", clip(err.Error(), 200))
 		}
 	}
-	return nil
+	return err
+}
+
+// notedAdmin : adresses d'administration du dernier relevé réussi de mgmt.
+const notedAdmin = "admin-addrs"
+
+// adminChanged compare les adresses d'administration à celles du dernier relevé réussi, et
+// les garde. mgmt en échec : adresses inconnues, donc ni changement, ni nouvelle référence.
+func (t *Tool) adminChanged() ([]netip.Addr, bool) {
+	st, err := enclavestate.Load(t.StateFile)
+	if err != nil {
+		return nil, false
+	}
+	if e, ok := st.Find(enclavestate.Mgmt); !ok || e.Status != enclavestate.Up {
+		return nil, false
+	}
+	addrs := st.AdminAddrs()
+	var s []string
+	for _, a := range addrs {
+		s = append(s, a.String())
+	}
+	return addrs, t.changed(notedAdmin, strings.Join(s, " "))
 }
 
 // reviveDHCP relance dhclient là où il ne tourne plus (lien coupé au démarrage, par
@@ -1058,6 +1079,7 @@ func (t *Tool) Down(ctx context.Context) error {
 // teardown rend les interfaces à l'hôte, arrête les jails, détruit le lien et démonte
 // tout. Sans effet s'il n'y a rien. mgmt d'abord : l'administration ferme la première.
 func (t *Tool) teardown(ctx context.Context) error {
+	t.changed(notedAdmin, "") // rien à garder d'une Enclave défaite
 	var errs []error
 	for _, name := range []string{enclavestate.Mgmt, enclavestate.Edge} {
 		if _, err := t.JailID(name); err != nil {

@@ -181,7 +181,7 @@ Outil lancé en root par rc, une fois, après `cloison-init` et avant tout rése
 |---|---|
 | `up` | crée les Enclaves ; déjà en place, relève seulement leur état |
 | `down` | les défait : interfaces rendues à l'hôte, désactivées et sans adresse |
-| `refresh` | relève l'état, contrôle pf en entier et remet en place un jeu altéré, relance un `dhclient` arrêté (cron, chaque minute) ; `-restart` : services rc relancés si les adresses d'administration changent |
+| `refresh` | relève l'état, contrôle pf en entier et remet en place un jeu altéré, relance un `dhclient` arrêté (cron, chaque minute) ; `-restart` : services rc relancés si les adresses d'administration changent d'un relevé réussi de `mgmt` à l'autre |
 | `devd` | expose à `mgmt` le socket de devd, à chaque démarrage du démon de temps (ADR-0030) |
 | `rules` | affiche les règles pf que donnent l'attribution et la configuration enregistrée, sans rien appliquer |
 

@@ -21,8 +21,8 @@ func TestRoundTrip(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s : %v", s, err)
 		}
-		if h.Local || h.Source != src {
-			t.Fatalf("%s : source %v", s, h.Source)
+		if h.Local || h.Source != src || h.Destination != dst {
+			t.Fatalf("%s : source %v, destination %v", s, h.Source, h.Destination)
 		}
 		if rest := r.Len(); rest != len("suite") {
 			t.Fatalf("%s : %d octets consommés en trop", s, len("suite")-rest)

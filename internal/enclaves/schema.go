@@ -4,6 +4,7 @@ package enclaves
 
 import (
 	"github.com/Cloison-OS/cloisonos/internal/cinit/ifsel"
+	"github.com/Cloison-OS/cloisonos/internal/enclavestate"
 	"github.com/Cloison-OS/cloisonos/internal/naming"
 	"github.com/Cloison-OS/cloisonos/internal/netapply"
 	"github.com/Cloison-OS/cloisonos/internal/netclass"
@@ -57,7 +58,7 @@ func (Interface) Schema() schema.Object {
 			"name":    ifName,
 			"uuid":    uuidField("l'interface ; il suit le nom de l'interface"),
 			"enclave": {Description: "Enclave qui porte l'interface."},
-			"spec": {Description: "Cases en vigueur, défauts compris ; absent d'un lien entre Enclaves, et si l'outil de création " +
+			"spec": {Description: "Cases, défauts compris, et adressage ; absent d'un lien entre Enclaves, et si l'outil de création " +
 				"n'a rien publié depuis le démarrage."},
 			"status": {Description: "État constaté."},
 		}}
@@ -85,6 +86,7 @@ func (InterfaceStatus) Schema() schema.Object {
 				"de l'outil qui l'a fait (console) ; liste ouverte. Absente comme selector.", Pattern: `^[a-z][a-z0-9_-]{0,30}$`, MaxLength: 31},
 			"observed_at": observedAt,
 			"application": {Description: "Application des cases ; absent comme spec."},
+			"addressing":  {Description: "Dernier changement d'adressage ; absent comme spec."},
 			"warnings":    {Description: "Avertissements, sans blocage ; absent s'il n'y en a pas.", MaxItems: 8},
 		}}
 }
@@ -95,7 +97,47 @@ func (InterfaceSpec) Schema() schema.Object {
 	for name, fl := range (netclass.Blocks{}).Schema().Fields {
 		f[name] = schema.Field{Description: fl.Description}
 	}
-	return schema.Object{Name: "InterfaceSpec", Description: "Classes de sources que l'interface refuse en entrée (ADR-0037).", Fields: f}
+	f["ipv4"] = schema.Field{Description: "Adressage IPv4 ; absent s'il n'est pas connu."}
+	f["ipv6"] = schema.Field{Description: "Adressage IPv6 ; absent s'il n'est pas connu."}
+	return schema.Object{Name: "InterfaceSpec", Description: "Classes de sources que l'interface refuse en entrée (ADR-0037), et " +
+		"adressage voulu ; après un retour automatique, celui en vigueur.", Fields: f}
+}
+
+// Champs d'un adressage, communs à la lecture et aux écritures de l'API.
+var (
+	FieldDHCP = schema.Field{Description: "Bail DHCP. Avec des adresses statiques, elles s'y ajoutent, et celle du bail est la première."}
+	FieldIPv4 = schema.Field{Description: "Adresses statiques, en notation CIDR canonique ; les suivantes sont des alias. Sur edge, le " +
+		"trafic de la plateforme (DNS, NTP) sort par la première de l'interface.",
+		MaxItems: netclass.MaxAddresses, Items: &schema.Field{Description: "Adresse et longueur de préfixe.", MinLength: 1, MaxLength: 43}}
+	FieldIPv6     = FieldIPv4
+	FieldGateway4 = schema.Field{Description: "Passerelle statique, dans un réseau de l'interface ; absente : celle du bail, ou aucune. " +
+		"Vide dans une écriture : effacée.", MaxLength: 45}
+	FieldGateway6 = schema.Field{Description: "Passerelle statique, dans un réseau de l'interface ou de lien local (sans zone) ; absente : " +
+		"aucune. Vide dans une écriture : effacée.", MaxLength: 45}
+)
+
+// Schema déclare le schéma d'InterfaceIPv4.
+func (InterfaceIPv4) Schema() schema.Object {
+	return schema.Object{Name: "InterfaceIPv4", Description: "Adressage IPv4 d'une interface.",
+		Fields: map[string]schema.Field{"dhcp": FieldDHCP, "addresses": FieldIPv4, "gateway": FieldGateway4}}
+}
+
+// Schema déclare le schéma d'InterfaceIPv6.
+func (InterfaceIPv6) Schema() schema.Object {
+	return schema.Object{Name: "InterfaceIPv6", Description: "Adressage IPv6 d'une interface, statique seulement.",
+		Fields: map[string]schema.Field{"addresses": FieldIPv6, "gateway": FieldGateway6}}
+}
+
+// Schema déclare le schéma d'AddressingStatus.
+func (AddressingStatus) Schema() schema.Object {
+	return schema.Object{Name: "InterfaceAddressingStatus", Description: "Dernier changement d'adressage.",
+		Fields: map[string]schema.Field{
+			"state": {Description: "pending : enregistré, appliqué dans la minute ; applied : en vigueur ; unconfirmed : interface " +
+				"d'administration, en vigueur à l'essai jusqu'à deadline ; reverted : rejeté ou annulé (detail), l'adressage précédent " +
+				"est en vigueur.", Enum: []string{netapply.Pending, enclavestate.AddressingApplied, enclavestate.AddressingUnconfirmed, enclavestate.AddressingReverted}},
+			"detail":   {Description: "Cause du retour, pour un humain."},
+			"deadline": {Description: "Date du retour automatique sans confirmation, UTC ; présente avec unconfirmed seulement."},
+		}}
 }
 
 // Schema déclare le schéma d'Application.
@@ -111,10 +153,11 @@ func (Application) Schema() schema.Object {
 
 // Schema déclare le schéma de Warning.
 func (Warning) Schema() schema.Object {
-	return schema.Object{Name: "InterfaceWarning", Description: "Avertissement sur les cases d'une interface.",
+	return schema.Object{Name: "InterfaceWarning", Description: "Avertissement sur les cases ou l'adressage d'une interface.",
 		Fields: map[string]schema.Field{
 			"code": {Description: "public_address_private_sources : adresse publique, et sources privées acceptées ; " +
-				"public_and_private_refused : presque plus aucune source admise.", Enum: []string{WarnPrivateSources, WarnPublicAndPrivate}},
+				"public_and_private_refused : presque plus aucune source admise ; networks_overlap : même réseau qu'une interface " +
+				"d'une autre Enclave.", Enum: []string{WarnPrivateSources, WarnPublicAndPrivate, WarnNetworksOverlap}},
 			"detail": {Description: "Explication pour un humain."},
 		}}
 }

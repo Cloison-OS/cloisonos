@@ -75,13 +75,37 @@ type Interface struct {
 	Status InterfaceStatus `json:"status"`
 }
 
-// InterfaceSpec porte les cases d'une interface (ADR-0037), défauts compris.
+// InterfaceSpec porte les cases d'une interface (ADR-0037), défauts compris, et son
+// adressage ; IPv4 et IPv6 : nil si l'outil de création ne l'a pas publié.
 type InterfaceSpec struct {
 	Public     bool `json:"block_public_networks"`
 	PublicExt  bool `json:"block_public_networks_extended"`
 	Private    bool `json:"block_private_networks"`
 	PrivateExt bool `json:"block_private_networks_extended"`
 	Bogon      bool `json:"block_bogon_networks"`
+
+	IPv4 *InterfaceIPv4 `json:"ipv4,omitempty"`
+	IPv6 *InterfaceIPv6 `json:"ipv6,omitempty"`
+}
+
+// InterfaceIPv4 est l'adressage IPv4 d'une interface.
+type InterfaceIPv4 struct {
+	DHCP      bool     `json:"dhcp"`
+	Addresses []string `json:"addresses"`
+	Gateway   string   `json:"gateway,omitempty"`
+}
+
+// InterfaceIPv6 est l'adressage IPv6 d'une interface.
+type InterfaceIPv6 struct {
+	Addresses []string `json:"addresses"`
+	Gateway   string   `json:"gateway,omitempty"`
+}
+
+// AddressingStatus dit où en est le dernier changement d'adressage.
+type AddressingStatus struct {
+	State    string    `json:"state"`
+	Detail   string    `json:"detail,omitempty"`
+	Deadline time.Time `json:"deadline,omitzero"`
 }
 
 // Application dit où en est l'application d'une configuration (paquet netapply).
@@ -96,10 +120,11 @@ type Warning struct {
 	Detail string `json:"detail"`
 }
 
-// Avertissements sur les cases d'une interface (ADR-0037).
+// Avertissements sur les cases (ADR-0037) et l'adressage d'une interface.
 const (
 	WarnPrivateSources   = "public_address_private_sources"
 	WarnPublicAndPrivate = "public_and_private_refused"
+	WarnNetworksOverlap  = "networks_overlap"
 )
 
 // EnclaveRef désigne l'Enclave qui porte une interface.
@@ -121,6 +146,8 @@ type InterfaceStatus struct {
 	// Application et Warnings : comme Interface.Spec.
 	Application *Application `json:"application,omitempty"`
 	Warnings    []Warning    `json:"warnings,omitempty"`
+	// Addressing : comme Interface.Spec.
+	Addressing *AddressingStatus `json:"addressing,omitempty"`
 }
 
 // Selector est le sélecteur appliqué : un seul champ, comme dans le namespace cloison:.

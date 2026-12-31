@@ -217,11 +217,19 @@ var routes = []route{
 		headers: []string{hdrETag},
 		errors:  []string{apiv0.CodeInvalidParameter, apiv0.CodeEnclavesUnavailable}},
 	{method: "PATCH", path: apiv0.PathInterface, id: "updateInterface", tag: tagNetwork,
-		summary: "Régler les cases d'une interface",
-		description: "Classes de sources que l'interface refuse en entrée (ADR-0037). Une case absente du corps garde sa valeur. " +
-			"La configuration est enregistrée, puis appliquée ; cocher une case coupe les connexions qu'elle refuse. " +
-			applyDescription + " Avertissements sans blocage : status.warnings.",
+		summary: "Modifier une interface",
+		description: "Classes de sources que l'interface refuse en entrée (ADR-0037) et adressage. Un champ absent du corps garde sa valeur " +
+			"(RFC 7396). La configuration est enregistrée, puis appliquée ; cocher une case coupe les connexions qu'elle refuse. " +
+			applyDescription + " Avertissements sans blocage : status.warnings. " + addressingDescription,
 		session: (*Server).patchInterface, request: interfacePatch{}, maxBody: MaxObjectBody, conditional: true,
+		status: http.StatusOK, response: enclaves.Interface{}, okDesc: "Interface modifiée.", headers: []string{hdrETag},
+		query: []string{paramDryRun}, errors: []string{apiv0.CodeInvalidParameter, apiv0.CodeReadOnly, apiv0.CodeConfirmationRefused,
+			apiv0.CodeEnclavesUnavailable, apiv0.CodeConfigUnavailable}},
+	{method: "PUT", path: apiv0.PathInterface, id: "replaceInterface", tag: tagNetwork,
+		summary: "Remplacer la configuration d'une interface",
+		description: "Comme PATCH, avec tout spec : voie des automates. Un corps identique à la configuration en place ne change rien. " +
+			applyDescription + " " + addressingDescription,
+		session: (*Server).putInterface, request: interfacePut{}, maxBody: MaxObjectBody, conditional: true,
 		status: http.StatusOK, response: enclaves.Interface{}, okDesc: "Interface modifiée.", headers: []string{hdrETag},
 		query: []string{paramDryRun}, errors: []string{apiv0.CodeInvalidParameter, apiv0.CodeReadOnly, apiv0.CodeEnclavesUnavailable, apiv0.CodeConfigUnavailable}},
 	{method: "GET", path: apiv0.PathAliases, id: "listAliases", tag: tagNetwork,
@@ -267,6 +275,10 @@ var routes = []route{
 
 const applyDescription = "status.application dit où en est l'application : un échec n'annule pas la modification, il est rejoué. " +
 	"?dry_run=true contrôle tout sans rien écrire."
+
+const addressingDescription = "Adressage : appliqué dans la minute (status.addressing). Sur une interface d'administration, il est à " +
+	"l'essai : l'API redémarre avec ses nouvelles adresses, et sans confirmation (PATCH, confirm à true) par la nouvelle adresse avant " +
+	"status.addressing.deadline, ou après un redémarrage, l'adressage précédent revient de lui-même."
 
 // aliasPattern : nom d'un alias de la plateforme.
 const aliasPattern = `^[A-Z][A-Z0-9_]{0,30}$`
@@ -434,12 +446,6 @@ func (aliasPatchSpec) Schema() schema.Object {
 	return schema.Object{Name: "AliasPatchSpec", Description: "Nouveau contenu d'un alias.", Fields: map[string]schema.Field{
 		"members": {Description: "Tous les membres : noms d'alias du même étage ou d'un étage inférieur, ou préfixes canoniques.",
 			MaxItems: netclass.MaxMembers, Items: &schema.Field{MinLength: 1, MaxLength: 50}},
-	}}
-}
-
-func (interfacePatch) Schema() schema.Object {
-	return schema.Object{Name: "InterfacePatch", Description: "Modification d'une interface.", Fields: map[string]schema.Field{
-		"spec": {Description: "Cases à régler, une au moins ; une case absente garde sa valeur."},
 	}}
 }
 

@@ -28,14 +28,25 @@ identifiant. -json pour la réponse de l'API.
 `,
 	"interface": `Usage : cloison [options] interface list
         cloison [options] interface show <interface>
-        cloison [options] interface set [-dry-run] <interface> <case>=true|false…
+        cloison [options] interface set [-dry-run] <interface> <champ>=<valeur>…
+        cloison [options] interface confirm <interface>
 
-Interfaces réseau de l'appliance, et classes de sources qu'elles refusent en entrée.
+Interfaces réseau de l'appliance : adresses, et classes de sources refusées en entrée.
 Une interface se désigne par son nom ou son UUID. -json pour la réponse de l'API.
+Un champ non donné garde sa valeur.
 
-Cases : block_public_networks, block_public_networks_extended,
+Cases (true ou false) :
+        block_public_networks, block_public_networks_extended,
         block_private_networks, block_private_networks_extended,
-        block_bogon_networks. Une case non donnée garde sa valeur.
+        block_bogon_networks
+Adresses :
+        dhcp4=true|false
+        ipv4=<adresse/longueur>[,…]   remplace toutes les adresses statiques
+        ipv6=<adresse/longueur>[,…]   de la famille ; vide : aucune
+        gateway4=<adresse>, gateway6=<adresse>   vide : aucune
+
+Interface d'administration : la nouvelle adresse est à l'essai cinq minutes. Se
+reconnecter par elle, puis « interface confirm » ; sinon l'ancienne revient seule.
 `,
 	"alias": `Usage : cloison [options] alias list [-enclave <Enclave>]
         cloison [options] alias show [-enclave <Enclave>] <alias>
@@ -102,14 +113,14 @@ func (a *app) parseObject(cmd string, args []string) error {
 		ref, err := naming.ParseRef(pos[0], naming.MaxAnchorID)
 		a.object = ref.String()
 		return err
-	case "interface show", "interface set":
+	case "interface show", "interface set", "interface confirm":
 		ref, err := naming.ParseRef(pos[0], naming.MaxID)
 		if err != nil {
 			return err
 		}
 		a.object = ref.String()
 		if a.action == "set" {
-			a.blocks, err = parseBlocks(pos[1:])
+			a.spec, err = parseSpec(pos[1:])
 		}
 		return err
 	case "alias show", "alias set", "alias reset":
@@ -124,20 +135,48 @@ func (a *app) parseObject(cmd string, args []string) error {
 	return bad
 }
 
-func parseBlocks(args []string) (map[string]bool, error) {
-	out := map[string]bool{}
+// parseSpec lit les champs de « interface set » et rend le corps de la modification. Les
+// adresses sont contrôlées par l'API.
+func parseSpec(args []string) (map[string]any, error) {
+	out, seen := map[string]any{}, map[string]bool{}
+	in := func(family, field string, v any) {
+		m, _ := out[family].(map[string]any)
+		if m == nil {
+			m = map[string]any{}
+			out[family] = m
+		}
+		m[field] = v
+	}
 	for _, s := range args {
-		name, v, _ := strings.Cut(s, "=")
-		if !slices.Contains(blockNames, name) || (v != "true" && v != "false") {
-			return nil, errors.New("case attendue sous la forme block_…=true ou block_…=false")
+		name, v, ok := strings.Cut(s, "=")
+		if seen[name] {
+			return nil, errors.New("champ donné deux fois : " + name)
 		}
-		if _, dup := out[name]; dup {
-			return nil, errors.New("case donnée deux fois : " + name)
+		seen[name] = true
+		boolean := v == "true" || v == "false"
+		switch {
+		case !ok:
+			return nil, errors.New("champs attendus sous la forme <champ>=<valeur>")
+		case slices.Contains(blockNames, name) && boolean:
+			out[name] = v == "true"
+		case name == "dhcp4" && boolean:
+			in("ipv4", "dhcp", v == "true")
+		case name == "ipv4" || name == "ipv6":
+			list := []string{}
+			if v != "" {
+				list = strings.Split(v, ",")
+			}
+			in(name, "addresses", list)
+		case name == "gateway4" || name == "gateway6":
+			in("ipv"+name[len(name)-1:], "gateway", v)
+		case name == "dhcp4" || slices.Contains(blockNames, name):
+			return nil, errors.New("true ou false attendu : " + name)
+		default:
+			return nil, errors.New("champ inconnu : voir « cloison interface -h »")
 		}
-		out[name] = v == "true"
 	}
 	if len(out) == 0 {
-		return nil, errors.New("aucune case donnée")
+		return nil, errors.New("aucun champ donné")
 	}
 	return out, nil
 }
@@ -270,7 +309,7 @@ func refused(i apiclient.Interface) string {
 	}
 	var on []string
 	for _, n := range blockNames {
-		if i.Spec[n] {
+		if i.Spec.Blocks()[n] {
 			on = append(on, n)
 		}
 	}
@@ -338,9 +377,12 @@ func (a *app) iface(ctx context.Context, token string) error {
 		raw []byte
 		err error
 	)
-	if a.action == "set" {
-		i, raw, err = a.client.SetInterface(ctx, token, a.object, a.blocks, a.dry)
-	} else {
+	switch a.action {
+	case "set":
+		i, raw, err = a.client.SetInterface(ctx, token, a.object, a.spec, a.dry)
+	case "confirm":
+		i, raw, err = a.client.ConfirmInterface(ctx, token, a.object)
+	default:
 		i, raw, err = a.client.Interface(ctx, token, a.object)
 	}
 	if err != nil {
@@ -354,8 +396,22 @@ func (a *app) iface(ctx context.Context, token string) error {
 	} else {
 		err = a.printInterface(i)
 	}
-	if err != nil || a.action != "set" {
+	switch {
+	case err != nil || a.action == "show":
 		return err
+	case a.action == "confirm":
+		fmt.Fprintln(a.Stderr, "Adressage confirmé.")
+		return nil
+	}
+	if ad := i.Status.Addressing; ad != nil && ad.State == "pending" && !a.dry {
+		fmt.Fprintln(a.Stderr, "Adressage enregistré ; appliqué dans la minute.")
+		if i.Enclave.Name == "mgmt" {
+			fmt.Fprintf(a.Stderr, "Se reconnecter ensuite à la nouvelle adresse, puis « cloison interface confirm %s » dans les cinq minutes ; "+
+				"sinon l'ancienne revient seule.\n", clean(i.Name))
+		}
+		if app := i.Status.Application; app != nil && app.State != "pending" && app.State != "failed" {
+			return nil
+		}
 	}
 	return a.changed(i.Status.Application)
 }
@@ -368,7 +424,43 @@ func (a *app) printInterface(i apiclient.Interface) error {
 	if err == nil && i.Spec != nil {
 		_, err = fmt.Fprintf(a.Stdout, "Refuse    : %s\nAppliqué  : %s\n", refused(i), application(i.Status.Application))
 	}
+	if err == nil && i.Spec != nil && i.Spec.IPv4 != nil && i.Spec.IPv6 != nil {
+		_, err = fmt.Fprintf(a.Stdout, "IPv4      : %s\nIPv6      : %s\nAdressage : %s\n", family(i.Spec.IPv4), family(i.Spec.IPv6), addressing(i))
+	}
 	return err
+}
+
+// family rend un adressage : DHCP, adresses statiques, passerelle.
+func family(f *apiclient.Addressing) string {
+	list := slices.Clone(f.Addresses)
+	if f.DHCP {
+		list = append([]string{"DHCP"}, list...)
+	}
+	if len(list) == 0 {
+		return "aucune"
+	}
+	out := clean(strings.Join(list, ", "))
+	if f.Gateway != "" {
+		out += ", passerelle " + clean(f.Gateway)
+	}
+	return out
+}
+
+func addressing(i apiclient.Interface) string {
+	ad := i.Status.Addressing
+	switch {
+	case ad == nil:
+		return "-"
+	case ad.State == "pending":
+		return "enregistré, appliqué dans la minute"
+	case ad.State == "applied":
+		return "en vigueur"
+	case ad.State == "unconfirmed":
+		return "à l'essai jusqu'à " + date(ad.Deadline) + " ; à confirmer par la nouvelle adresse"
+	case ad.State == "reverted":
+		return "dernier changement annulé (" + clean(ad.Detail) + ")"
+	}
+	return clean(ad.State)
 }
 
 // selector rend le sélecteur appliqué comme il s'écrit dans le namespace cloison:.

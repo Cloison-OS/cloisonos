@@ -235,6 +235,7 @@ func main() {
 	// TLSConfig, les sert en HTTP/2 ou HTTP/1.1 selon l'ALPN négocié.
 	hs := &http.Server{
 		Handler:           srv.Handler(),
+		ConnContext:       api.ConnContext,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      15 * time.Second,

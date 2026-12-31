@@ -64,7 +64,7 @@ func TestProxyRequired(t *testing.T) {
 		t.Fatal("connexion avec en-tête non livrée")
 	}
 	defer c.Close()
-	if c.RemoteAddr().String() != "10.9.8.7:40000" {
+	if c.RemoteAddr().String() != "10.9.8.7:40000" || c.LocalAddr().String() != "198.51.100.1:443" {
 		t.Fatalf("adresse : %v", c.RemoteAddr())
 	}
 	buf := make([]byte, 5)

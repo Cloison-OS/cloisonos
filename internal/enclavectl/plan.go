@@ -106,10 +106,6 @@ type enclave struct {
 	GatewayPort string
 }
 
-func (e *enclave) dhcp() bool {
-	return slices.ContainsFunc(e.Ports, func(p port) bool { return p.DHCP4 })
-}
-
 func (e *enclave) v4() bool { return slices.ContainsFunc(e.Ports, port.v4) }
 func (e *enclave) v6() bool { return slices.ContainsFunc(e.Ports, port.v6) }
 

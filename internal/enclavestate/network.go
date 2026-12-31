@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"time"
 
@@ -34,11 +35,36 @@ type Network struct {
 	Rules []Rule `json:"rules"`
 }
 
-// NetworkInterface porte les cases que déclare l'attribution d'une interface.
+// NetworkInterface porte les cases que déclare l'attribution d'une interface, et son
+// adressage.
 type NetworkInterface struct {
 	Name     string          `json:"name"`
 	Enclave  uint32          `json:"enclave"`
 	Declared netclass.Blocks `json:"declared"`
+	// Addresses : adresses constatées, bail compris.
+	Addresses []netip.Prefix `json:"addresses,omitempty"`
+	// Addressing : nil si l'outil ne sait pas le modifier (attribution d'une version
+	// antérieure).
+	Addressing *Addressing `json:"addressing,omitempty"`
+}
+
+// États du dernier changement d'adressage traité.
+const (
+	AddressingApplied     = "applied"     // en vigueur
+	AddressingUnconfirmed = "unconfirmed" // en vigueur à l'essai, jusqu'à Deadline
+	AddressingReverted    = "reverted"    // rejeté ou annulé (Detail)
+)
+
+// Addressing dit quel adressage est en vigueur, et ce qu'est devenu le dernier changement
+// demandé.
+type Addressing struct {
+	InForce netclass.Addressing `json:"in_force"`
+	Change  string              `json:"change,omitempty"` // dernier changement traité
+	State   string              `json:"state"`
+	Detail  string              `json:"detail,omitempty"`
+	// AppliedAt et Deadline : essai en cours seulement.
+	AppliedAt time.Time `json:"applied_at,omitzero"`
+	Deadline  time.Time `json:"deadline,omitzero"`
 }
 
 // Rule est une règle pf posée par la plateforme.

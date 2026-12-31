@@ -183,14 +183,16 @@ func (p *plan) ruleset(e *enclave, pol *netclass.Policy, anchors int) *Ruleset {
 		calls := tunnelrules.Enclave{ID: e.ID}.TunnelsAnchor() + "/*"
 		const why = "Règles des tunnels, chacune dans l'ancre du sien."
 		r.add(SectionFilter, OriginTunnels, "", why, "anchor %q", calls)
-		// Traduction : les adresses du lien ne sortent jamais.
-		const nat = "Les adresses du lien entre Enclaves ne sortent jamais."
+		// Traduction : les adresses du lien ne sortent jamais. « :0 » : la première adresse de
+		// l'interface, hors lien local ; sans lui, pf alterne entre toutes. Leur ordre est tenu
+		// par applyEnclave et restoreAddrs.
+		const nat = "Les adresses du lien entre Enclaves ne sortent jamais : la première de l'interface les remplace."
 		for _, pt := range e.Ports {
 			if pt.v4() {
-				r.add(SectionNAT, OriginLink, pt.Name, nat, "nat on %s inet from %s to any -> (%s)", pt.Name, linkMgmt4.Addr(), pt.Name)
+				r.add(SectionNAT, OriginLink, pt.Name, nat, "nat on %s inet from %s to any -> (%s:0)", pt.Name, linkMgmt4.Addr(), pt.Name)
 			}
 			if pt.v6() {
-				r.add(SectionNAT, OriginLink, pt.Name, nat, "nat on %s inet6 from %s to any -> (%s)", pt.Name, linkMgmt6.Addr(), pt.Name)
+				r.add(SectionNAT, OriginLink, pt.Name, nat, "nat on %s inet6 from %s to any -> (%s:0)", pt.Name, linkMgmt6.Addr(), pt.Name)
 			}
 		}
 		r.add(SectionNAT, OriginTunnels, "", why, "rdr-anchor %q", calls)

@@ -90,7 +90,7 @@ func document() (*openapi.Document, error) {
 			{Name: tagSession, Description: "Sessions humaines : compte local et TOTP (A15, A33)."},
 			{Name: tagStatus, Description: "État de l'appliance."},
 			{Name: tagEnclaves, Description: "Enclaves et interfaces : lecture (ADR-0025, A46)."},
-			{Name: tagNetwork, Description: "Alias de la plateforme et cases des interfaces (ADR-0037)."},
+			{Name: tagNetwork, Description: "Alias de la plateforme, cases (ADR-0037) et adressage des interfaces."},
 			{Name: tagAutomatic, Description: "Objets automatiques en lecture seule (ADR-0034)."},
 			{Name: tagSpec, Description: "Cette spécification (A32.21)."},
 		},

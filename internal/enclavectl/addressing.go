@@ -624,7 +624,7 @@ func (t *Tool) applyEnclave(ctx context.Context, before, after *plan, e *enclave
 		if r.to == "default" && !r.v6 && e.GatewayPort != "" && e.Gateway4 == "" && len(dhcp) == 0 {
 			continue // posée par le bail, qui reste
 		}
-		_ = t.run(ctx, "/sbin/route", "-j", e.Name, "-n", "delete", family(r.v6), r.to)
+		_ = t.run(ctx, routeIn(e.Name, "delete", family(r.v6), r.to)...)
 	}
 	for _, r := range now {
 		if err := t.addRoute(ctx, e.Name, r); err != nil {
@@ -676,7 +676,7 @@ func (t *Tool) dropAddrs(ctx context.Context, encl, name string, drop, keep []ne
 			af = "inet6"
 		}
 		// Déjà partie : sans suite.
-		_ = t.run(ctx, "/sbin/ifconfig", "-j", encl, name, af, a.Addr().WithZone("").String(), "-alias")
+		_ = t.run(ctx, ifconfigIn(encl, name, af, a.Addr().WithZone("").String(), "-alias")...)
 	}
 	return len(done) > 0
 }
@@ -685,7 +685,7 @@ func (t *Tool) dropAddrs(ctx context.Context, encl, name string, drop, keep []ne
 // de lien local en place, inutilisable : un service qui voudrait y écouter échouerait, le
 // relais le premier. Elle est donc retirée ; auto_linklocal la recrée au besoin.
 func (t *Tool) setIPv6(ctx context.Context, e *enclave, pt, was port) error {
-	ifc := []string{"/sbin/ifconfig", "-j", e.Name, pt.Name, "inet6"}
+	ifc := ifconfigIn(e.Name, pt.Name, "inet6")
 	if pt.v6() {
 		return t.run(ctx, append(ifc, "-ifdisabled", "auto_linklocal")...)
 	}
@@ -726,7 +726,7 @@ func (t *Tool) setAddrs(ctx context.Context, encl string, pt port, kept []netip.
 	if !pt.DHCP4 && len(pt.Addrs) == 0 {
 		return nil
 	}
-	return t.run(ctx, "/sbin/ifconfig", "-j", encl, pt.Name, "up")
+	return t.run(ctx, ifconfigIn(encl, pt.Name, "up")...)
 }
 
 func (t *Tool) alias(ctx context.Context, encl, name string, a netip.Prefix) error {
@@ -734,7 +734,7 @@ func (t *Tool) alias(ctx context.Context, encl, name string, a netip.Prefix) err
 	if a.Addr().Is6() {
 		af = "inet6"
 	}
-	return t.run(ctx, "/sbin/ifconfig", "-j", encl, name, af, a.String(), "alias")
+	return t.run(ctx, ifconfigIn(encl, name, af, a.String(), "alias")...)
 }
 
 // restoreAddrs repose les adresses statiques qu'un bail a retirées ou devancées, d'après un
@@ -786,7 +786,7 @@ func (t *Tool) restoreAddrs(ctx context.Context, p *plan, e *enclave) error {
 		return nil
 	}
 	for _, r := range routes {
-		_ = t.run(ctx, "/sbin/route", "-j", e.Name, "-n", "delete", family(r.v6), r.to)
+		_ = t.run(ctx, routeIn(e.Name, "delete", family(r.v6), r.to)...)
 		if err := t.addRoute(ctx, e.Name, r); err != nil {
 			return err
 		}

@@ -32,14 +32,30 @@ const (
 	maxReloads = 3
 )
 
-// pfAudit : identité d'audit de ce qui pilote pf dans une jail (mac_cloisonpf).
-const pfAudit = "64001"
+// hostAudit : identité d'audit de ce qui pilote le réseau d'une jail (mac_cloisonpf).
+const hostAudit = "64001"
 
-// pfctlIn rend la commande du pfctl d'une jail. pf y est piloté par l'hôte seul : lui
-// seul peut poser cette identité, et rien d'autre que pfctl ne la reçoit. Comme tout ce
-// que lance l'outil (sandbox.NoTraceAll), ce pfctl ne peut pas être tracé.
+// asHost fait lancer une commande sous l'identité de l'hôte. Une jail ne peut changer ni son
+// pf, ni ses interfaces, adresses, routes ou sysctl : l'hôte seul peut poser cette identité.
+// Ne la reçoivent que pfctl, ifconfig, route, sysctl et dhclient. Comme tout ce que lance
+// l'outil (sandbox.NoTraceAll), ces processus ne peuvent pas être tracés depuis la jail.
+func asHost(args ...string) []string {
+	return append([]string{"/usr/sbin/setaudit", "-U", "-a", hostAudit}, args...)
+}
+
+// pfctlIn rend la commande du pfctl d'une jail.
 func pfctlIn(name string, args ...string) []string {
-	return append([]string{"/usr/sbin/setaudit", "-U", "-a", pfAudit, "/usr/sbin/jexec", name, "/sbin/pfctl"}, args...)
+	return append(asHost("/usr/sbin/jexec", name, "/sbin/pfctl"), args...)
+}
+
+// ifconfigIn rend la commande qui règle une interface d'une jail.
+func ifconfigIn(name, ifname string, args ...string) []string {
+	return slices.Clip(append(asHost("/sbin/ifconfig", "-j", name, ifname), args...))
+}
+
+// routeIn rend la commande qui change une route d'une jail.
+func routeIn(name string, args ...string) []string {
+	return append(asHost("/sbin/route", "-j", name, "-n"), args...)
 }
 
 // pfctl lance le pfctl de la racine de la jail. /dev/pf n'est pas visible dans la

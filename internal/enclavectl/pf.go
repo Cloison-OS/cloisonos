@@ -5,6 +5,7 @@ package enclavectl
 import (
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 
 	"github.com/Cloison-OS/cloisonos/internal/enclavestate"
@@ -23,6 +24,9 @@ const pfTag = "ENCLAVE"
 // adminTable : sources d'administration compilées. Une table et non une liste, qui
 // donnerait une règle par plage, donc autant de compteurs de débit.
 const adminTable = "SYS_ADMIN"
+
+// loopback n'est pas exemptée du filtrage : ce qui y passe a sa règle.
+const loopback = "lo0"
 
 // echoRate limite l'écho vers mgmt : demandes par seconde, par famille d'adresses et
 // toutes sources confondues (ADR-0032).
@@ -142,7 +146,6 @@ func (p *plan) ruleset(e *enclave, pol *netclass.Policy, anchors int) *Ruleset {
 	r := &Ruleset{Enclave: e.Name, Options: []string{
 		"set block-policy drop",
 		"set state-policy if-bound",
-		"set skip on lo0",
 		"set ruleset-optimization none",
 		fmt.Sprintf("set limit { states 100000, src-nodes 10000, frags 5000, table-entries 200000, anchors %d, eth-anchors 16 }", anchors),
 	}}
@@ -163,7 +166,7 @@ func (p *plan) ruleset(e *enclave, pol *netclass.Policy, anchors int) *Ruleset {
 	} else {
 		p.pfEdge(r, e)
 	}
-	opens := len(r.Rules) > 1
+	opens := slices.ContainsFunc(r.Rules, func(l Rule) bool { return l.Interface != "" && l.Interface != loopback })
 	// 2. Classes d'adresses, par source, en entrée. Une table vide ne refuse rien : la case
 	// n'est pas cochée.
 	for _, pt := range e.Ports {
@@ -219,6 +222,12 @@ func (r *Ruleset) neighbor(name string) {
 }
 
 func (p *plan) pfMgmt(r *Ruleset, e *enclave) {
+	// Seul échange par lo0, filtrée comme les autres interfaces. Un paquet y passe pf deux
+	// fois, en sortie puis en entrée : une règle par sens, sans état.
+	for _, l := range []string{"to 127.0.0.1 port 53", "port 53 to 127.0.0.1"} {
+		r.pass(OriginDNS, loopback, "Résolveur local de la plateforme.",
+			"quick on %s inet proto { tcp, udp } from 127.0.0.1 %s no state", loopback, l)
+	}
 	if len(e.Ports) > 0 {
 		t := Table{Name: adminTable, Const: true}
 		for _, m := range mgmtnet.Prefixes() {

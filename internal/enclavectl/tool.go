@@ -324,7 +324,7 @@ func (t *Tool) create(ctx context.Context) error {
 		audit.Alert(t.Audit, n[0], n[1:]...)
 	}
 	// Présents dans le noyau ou déjà chargés, ils ne sont pas rechargés : securelevel 1
-	// l'interdit, même sans effet. mac_cloisonpf réserve à l'hôte le pf des jails : sans
+	// l'interdit, même sans effet. mac_cloisonpf réserve à l'hôte le réseau des jails : sans
 	// lui, aucune Enclave.
 	for _, m := range []string{"mac_cloisonpf", "pf", "if_epair", "nullfs", "tmpfs"} {
 		if t.run(ctx, "/sbin/kldstat", "-q", "-m", m) == nil {
@@ -543,10 +543,38 @@ func (t *Tool) createJail(ctx context.Context, e *enclave) error {
 	if err := t.run(ctx, args...); err != nil {
 		return err
 	}
-	if err := t.run(ctx, append([]string{"/sbin/sysctl", "-j", e.Name}, e.sysctls()...)...); err != nil {
+	if err := t.run(ctx, append(asHost("/sbin/sysctl", "-j", e.Name), e.sysctls()...)...); err != nil {
 		return err
 	}
-	return t.run(ctx, "/sbin/ifconfig", "-j", e.Name, "lo0", "inet", "127.0.0.1/8", "up")
+	// Sommes de contrôle calculées, jamais différées : un paquet de lo0 peut être relayé.
+	if err := t.run(ctx, ifconfigIn(e.Name, "lo0", "-txcsum", "-txcsum6")...); err != nil {
+		return err
+	}
+	if err := t.checkJail(ctx, e.Name); err != nil {
+		return err
+	}
+	return t.run(ctx, ifconfigIn(e.Name, "lo0", "inet", "127.0.0.1/8", "up")...)
+}
+
+// checkJail contrôle ce que le noyau doit garantir dans une jail neuve : pf voit ce qu'IPsec
+// a déchiffré (mac_cloisonpf), et lo0 ne diffère aucune somme de contrôle.
+func (t *Tool) checkJail(ctx context.Context, name string) error {
+	out, err := t.Exec(ctx, Command{Args: []string{"/sbin/sysctl", "-j", name, "-n",
+		"net.inet.ipsec.filtertunnel", "net.inet6.ipsec6.filtertunnel"}})
+	if err != nil {
+		return err
+	}
+	if strings.Join(strings.Fields(string(out)), " ") != "1 1" {
+		return errors.New("filtertunnel n'est pas à 1")
+	}
+	out, err = t.Exec(ctx, Command{Args: []string{"/sbin/ifconfig", "-j", name, "lo0"}})
+	if err != nil {
+		return err
+	}
+	if !bytes.Contains(out, []byte("LOOPBACK")) || bytes.Contains(out, []byte("TXCSUM")) {
+		return errors.New("lo0 diffère encore les sommes de contrôle")
+	}
+	return nil
 }
 
 // secureLevel rend le securelevel des jails : celui de l'hôte, au moins 1. Le noyau
@@ -593,7 +621,7 @@ func (t *Tool) linkUp(ctx context.Context, e *enclave) error {
 	if e.Name == enclavestate.Mgmt {
 		a4, a6 = linkMgmt4, linkMgmt6
 	}
-	ifc := []string{"/sbin/ifconfig", "-j", e.Name, e.link()}
+	ifc := ifconfigIn(e.Name, e.link())
 	if err := t.run(ctx, append(ifc, "inet", a4.String())...); err != nil {
 		return err
 	}
@@ -608,7 +636,7 @@ func (t *Tool) linkUp(ctx context.Context, e *enclave) error {
 // address pose les adresses statiques, monte les interfaces et pose les routes.
 func (t *Tool) address(ctx context.Context, p *plan, e *enclave) error {
 	for _, pt := range e.Ports {
-		ifc := []string{"/sbin/ifconfig", "-j", e.Name, pt.Name}
+		ifc := ifconfigIn(e.Name, pt.Name)
 		if pt.MTU != 0 {
 			if err := t.run(ctx, append(ifc, "mtu", strconv.Itoa(pt.MTU))...); err != nil {
 				return err
@@ -653,7 +681,7 @@ func family(v6 bool) string {
 }
 
 func (t *Tool) addRoute(ctx context.Context, encl string, r route) error {
-	if err := t.run(ctx, "/sbin/route", "-j", encl, "-n", "add", family(r.v6), r.to, r.via); err != nil {
+	if err := t.run(ctx, routeIn(encl, "add", family(r.v6), r.to, r.via)...); err != nil {
 		return fmt.Errorf("route %s par %s : %w", r.to, r.via, err)
 	}
 	return nil
@@ -740,10 +768,12 @@ func (t *Tool) waitOpened(ctx context.Context, encl, name string, ended <-chan s
 	}
 }
 
+// dhclient pose l'adresse du bail : il porte l'identité de l'hôte. Il ne relit donc aucun bail
+// d'un fichier que la jail peut écrire.
 func (t *Tool) dhclient(ctx context.Context, encl, name string) {
-	_, err := t.Exec(ctx, Command{Timeout: dhcpTimeout, Args: []string{"/usr/sbin/jexec", encl, "/sbin/dhclient",
-		"-c", dhcpInJail + "/dhclient.conf." + name, "-l", "/var/run/dhclient/leases." + name,
-		"-p", "/var/run/dhclient/pid." + name, name}})
+	_, err := t.Exec(ctx, Command{Timeout: dhcpTimeout, Args: asHost("/usr/sbin/jexec", encl, "/sbin/dhclient",
+		"-c", dhcpInJail+"/dhclient.conf."+name, "-l", "/dev/null",
+		"-p", "/var/run/dhclient/pid."+name, name)})
 	if err != nil {
 		audit.Alert(t.Audit, "enclave.dhcp.failed", "enclave", encl, "interface", name, "reason", clip(err.Error(), 200))
 	}
@@ -808,7 +838,7 @@ func (t *Tool) observe(ctx context.Context, old *enclavestate.File) error {
 		if errors.Is(err, errUnfiltered) || errors.Is(err, errExposed) {
 			// Sans filtre sûr, l'Enclave est fermée : ses interfaces sont coupées. Up la recrée.
 			for _, n := range e.names() {
-				if derr := t.run(ctx, "/sbin/ifconfig", "-j", e.Name, n, "down"); derr != nil {
+				if derr := t.run(ctx, ifconfigIn(e.Name, n, "down")...); derr != nil {
 					audit.Alert(t.Audit, "enclave.close.failed", "enclave", e.Name, "interface", n)
 				}
 			}

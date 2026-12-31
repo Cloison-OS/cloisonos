@@ -3,6 +3,7 @@
 package enclavectl
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -44,7 +45,9 @@ type bench struct {
 	refused string            // note de refus DHCP dans edge
 	level   string            // kern.securelevel de l'hôte
 	wan     []string          // adresses de vtnet0 dans edge, dans l'ordre du noyau
-	clock   time.Time
+	// Réglages du noyau relevés dans une jail neuve ; vides : conformes.
+	tunnel, lo0 string
+	clock       time.Time
 }
 
 func newBench(t *testing.T, af *cinit.AssignmentFile) *bench {
@@ -104,6 +107,10 @@ func (b *bench) exec(_ context.Context, c Command) ([]byte, error) {
 	switch {
 	case l == "/sbin/sysctl -n kern.securelevel":
 		return []byte(b.level + "\n"), nil
+	case has(" -n net.inet.ipsec.filtertunnel"):
+		return []byte(cmp.Or(b.tunnel, "1\n1\n")), nil
+	case strings.HasSuffix(l, "ifconfig -j edge lo0"), strings.HasSuffix(l, "ifconfig -j mgmt lo0"):
+		return []byte(cmp.Or(b.lo0, "lo0: flags=8008<LOOPBACK,MULTICAST>\n\toptions=280001<RXCSUM,LINKSTATE,RXCSUM_IPV6>\n")), nil
 	case has("/mount -p"):
 		return []byte(strings.Join(b.mounts, "\n")), nil
 	case has("/mount -t"):
@@ -224,6 +231,73 @@ func (b *bench) statuses() string {
 	return strings.Join(s, " ")
 }
 
+// Ce qui change le réseau d'une jail, pf compris, porte l'identité de l'hôte ; rien d'autre
+// ne la porte, et aucune jail ne peut la poser.
+func TestHostIdentity(t *testing.T) {
+	b := newBench(t, dual())
+	if err := b.Up(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Refresh(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, l := range b.log {
+		if strings.Contains(l, "/jail -c") && !strings.Contains(l+" ", " allow.nosetaudit ") {
+			t.Errorf("jail : %s", l)
+		}
+		cmd, host := strings.CutPrefix(l, "/usr/sbin/setaudit -U -a 64001 ")
+		f := strings.Fields(cmd)
+		jail := slices.Contains(f, "-j") || f[0] == "/usr/sbin/jexec"
+		want := jail
+		switch {
+		case f[0] == "/bin/pgrep", f[0] == "/bin/pkill":
+			want = false
+		case f[0] == "/sbin/route" && slices.Contains(f, "get"): // lecture
+			want = false
+		case f[0] == "/sbin/ifconfig" && len(f) == 4: // lecture
+			want = false
+		case f[0] == "/sbin/sysctl" && slices.Contains(f, "-n"): // lecture
+			want = false
+		}
+		if host != want {
+			t.Errorf("identité de l'hôte %v, attendu %v : %s", host, want, l)
+		}
+		if host {
+			n++
+		}
+	}
+	if n == 0 {
+		t.Error("aucune commande sous l'identité de l'hôte")
+	}
+	// dhclient porte cette identité : il ne relit rien que la jail puisse écrire.
+	if b.at("/sbin/dhclient -c /var/run/cloison/dhcp/dhclient.conf.vtnet1 -l /dev/null ") < 0 {
+		t.Error("dhclient relit ses baux dans la jail")
+	}
+}
+
+// Une jail dont le noyau ne garantit pas les réglages n'est pas gardée.
+func TestUpKernelSettings(t *testing.T) {
+	for name, set := range map[string]func(*bench){
+		"filtertunnel IPv4 à 0": func(b *bench) { b.tunnel = "0\n1\n" },
+		"filtertunnel IPv6 à 0": func(b *bench) { b.tunnel = "1\n0\n" },
+		"filtertunnel absent":   func(b *bench) { b.fail = func(l string) bool { return strings.Contains(l, "filtertunnel") } },
+		"txcsum refusé":         func(b *bench) { b.fail = func(l string) bool { return strings.Contains(l, "-txcsum") } },
+		"txcsum sans effet":     func(b *bench) { b.lo0 = "lo0: flags=8008<LOOPBACK>\n\toptions=1<RXCSUM,TXCSUM>\n" },
+		"txcsum6 sans effet":    func(b *bench) { b.lo0 = "lo0: flags=8008<LOOPBACK>\n\toptions=1<TXCSUM_IPV6>\n" },
+		"lo0 illisible":         func(b *bench) { b.lo0 = "?" },
+	} {
+		b := newBench(t, dual())
+		set(b)
+		if err := b.Up(t.Context()); !errors.Is(err, ErrFailed) || len(b.jails) != 0 {
+			t.Errorf("%s : %v, jails %v", name, err, b.jails)
+		}
+		if b.at(" vnet edge") >= 0 || b.at("/sbin/dhclient -c") >= 0 {
+			t.Errorf("%s : interface donnée malgré l'échec", name)
+		}
+	}
+}
+
 func TestUpOrder(t *testing.T) {
 	b := newBench(t, dual())
 	if err := b.Up(t.Context()); err != nil {
@@ -266,34 +340,6 @@ func TestUpOrder(t *testing.T) {
 	}
 	if b.at("jail -c") >= 0 || b.at("jail -r") >= 0 {
 		t.Errorf("relance : Enclaves refaites\n%s", strings.Join(b.log, "\n"))
-	}
-}
-
-// pf des jails est piloté par l'hôte seul : chaque pfctl porte l'identité d'audit, rien
-// d'autre ne la reçoit, et aucune jail ne peut la poser.
-func TestPFMark(t *testing.T) {
-	b := newBench(t, dual())
-	if err := b.Up(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	if err := b.Refresh(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-	marked := 0
-	for _, l := range b.log {
-		mark := strings.HasPrefix(l, "/usr/sbin/setaudit -U -a 64001 /usr/sbin/jexec ")
-		if mark {
-			marked++
-		}
-		if mark != strings.Contains(l, "/sbin/pfctl ") || strings.Contains(l, "setaudit") != (mark || strings.Contains(l, "/jail -c")) {
-			t.Errorf("marque : %s", l)
-		}
-		if strings.Contains(l, "/jail -c") && !strings.Contains(l+" ", " allow.nosetaudit ") {
-			t.Errorf("jail : %s", l)
-		}
-	}
-	if marked == 0 {
-		t.Error("aucun pfctl")
 	}
 }
 

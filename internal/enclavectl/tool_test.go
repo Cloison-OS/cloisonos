@@ -47,6 +47,8 @@ type bench struct {
 	wan     []string          // adresses de vtnet0 dans edge, dans l'ordre du noyau
 	// Réglages du noyau relevés dans une jail neuve ; vides : conformes.
 	tunnel, lo0 string
+	limits      []string            // règles rctl ; elles survivent aux jails
+	posed       func(string) string // altère une règle posée ; vide : perdue
 	clock       time.Time
 }
 
@@ -111,6 +113,25 @@ func (b *bench) exec(_ context.Context, c Command) ([]byte, error) {
 		return []byte(cmp.Or(b.tunnel, "1\n1\n")), nil
 	case strings.HasSuffix(l, "ifconfig -j edge lo0"), strings.HasSuffix(l, "ifconfig -j mgmt lo0"):
 		return []byte(cmp.Or(b.lo0, "lo0: flags=8008<LOOPBACK,MULTICAST>\n\toptions=280001<RXCSUM,LINKSTATE,RXCSUM_IPV6>\n")), nil
+	case has("/rctl -a"):
+		for _, r := range a[2:] {
+			if b.posed != nil {
+				r = b.posed(r)
+			}
+			if r != "" {
+				b.limits = append(b.limits, r)
+			}
+		}
+	case has("/rctl -r"):
+		b.limits = slices.DeleteFunc(b.limits, func(r string) bool { return strings.HasPrefix(r, a[2]+":") })
+	case has("/rctl "):
+		var out string
+		for _, r := range slices.Backward(b.limits) {
+			if strings.HasPrefix(r, a[1]+":") {
+				out += r + "\n"
+			}
+		}
+		return []byte(out), nil
 	case has("/mount -p"):
 		return []byte(strings.Join(b.mounts, "\n")), nil
 	case has("/mount -t"):
@@ -294,6 +315,83 @@ func TestUpKernelSettings(t *testing.T) {
 		}
 		if b.at(" vnet edge") >= 0 || b.at("/sbin/dhclient -c") >= 0 {
 			t.Errorf("%s : interface donnée malgré l'échec", name)
+		}
+	}
+}
+
+// Chaque jail reçoit ses limites avant toute autre commande qui y entre, à la place de
+// celles d'une Enclave précédente.
+func TestUpLimits(t *testing.T) {
+	want := []string{
+		"jail:edge:maxproc:deny=128", "jail:edge:memoryuse:sigkill=268435456",
+		"jail:edge:openfiles:deny=2048", "jail:edge:swapuse:deny=268435456",
+		"jail:mgmt:maxproc:deny=256", "jail:mgmt:memoryuse:sigkill=1610612736",
+		"jail:mgmt:openfiles:deny=4096", "jail:mgmt:swapuse:deny=1610612736",
+	}
+	b := newBench(t, dual())
+	b.limits = []string{"jail:edge:maxproc:deny=9999", "jail:edge:nthr:deny=1", "jail:autre:maxproc:deny=5"}
+	for _, when := range []string{"création", "Enclaves refaites"} {
+		b.log = nil
+		if err := b.Up(t.Context()); err != nil {
+			t.Fatalf("%s : %v", when, err)
+		}
+		got := slices.Sorted(slices.Values(b.limits))
+		if !slices.Equal(got, append([]string{"jail:autre:maxproc:deny=5"}, want...)) {
+			t.Errorf("%s : %q", when, got)
+		}
+		for _, e := range []string{"mgmt", "edge"} {
+			made, posed := b.at("/jail -c name="+e+" "), b.at("/rctl -a jail:"+e+":")
+			in := slices.IndexFunc(b.log, func(l string) bool {
+				return strings.Contains(l, " -j "+e+" ") || strings.Contains(l, "/jexec "+e+" ")
+			})
+			if made < 0 || posed < made || in < posed {
+				t.Errorf("%s : %s : jail %d, limites %d, première entrée %d", when, e, made, posed, in)
+			}
+		}
+		if err := b.Down(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// Sans limites posées et relues à l'identique, aucune Enclave.
+func TestUpWithoutLimits(t *testing.T) {
+	failing := func(part string) func(*bench) {
+		return func(b *bench) { b.fail = func(l string) bool { return strings.Contains(l, part) } }
+	}
+	altered := func(from, to string) func(*bench) {
+		return func(b *bench) { b.posed = func(r string) string { return strings.Replace(r, from, to, 1) } }
+	}
+	for name, set := range map[string]func(*bench){
+		"comptage absent":        failing("/rctl "),
+		"pose refusée":           failing("/rctl -a"),
+		"pose refusée pour mgmt": failing("/rctl -a jail:mgmt:"),
+		"retrait refusé": func(b *bench) {
+			b.limits = []string{"jail:edge:maxproc:deny=9999"}
+			failing("/rctl -r")(b)
+		},
+		"valeur différente": altered("maxproc:deny=128", "maxproc:deny=1280"),
+		"action différente": altered("swapuse:deny", "swapuse:log"),
+		"règle perdue": func(b *bench) {
+			b.posed = func(r string) string {
+				if strings.Contains(r, "openfiles") {
+					return ""
+				}
+				return r
+			}
+		},
+	} {
+		b := newBench(t, dual())
+		set(b)
+		err := b.Up(t.Context())
+		if !errors.Is(err, ErrFailed) || !strings.Contains(err.Error(), "limites de ressources") || len(b.jails) != 0 {
+			t.Errorf("%s : %v, jails %v", name, err, b.jails)
+		}
+		if b.at(" vnet edge") >= 0 || b.at(" vnet mgmt") >= 0 || b.at("/sbin/dhclient -c") >= 0 {
+			t.Errorf("%s : interface donnée malgré l'échec", name)
+		}
+		if b.events("enclaves.failed") != 1 || len(b.state().Failures()) != 2 {
+			t.Errorf("%s : refus non signalé", name)
 		}
 	}
 }

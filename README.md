@@ -207,6 +207,14 @@ Outil lancé en root par rc, une fois, après `cloison-init` et avant tout rése
 - **Lien** : `epair0`, `192.0.0.0/29` et un réseau ULA. Sans interface dans `edge` (une seule carte), les mêmes flux sortent par la passerelle de `mgmt`.
 - **Réseau piloté par l'hôte** : `pfctl`, `ifconfig`, `route`, `sysctl` et `dhclient` agissent dans une jail sous l'identité d'audit 64001, que seul l'hôte peut poser et que le module `mac_cloisonpf` exige (dépôt build). Une Enclave ne change donc ni ses règles, ni ses interfaces, adresses et routes, ni ses sysctl. Depuis l'hôte, en dépannage : `setaudit -U -a 64001 ifconfig -j edge …`.
 - **Contrôle à la création** : `filtertunnel` vaut 1 en IPv4 et en IPv6 (pf voit ce qu'IPsec a déchiffré), et `lo0` calcule ses sommes de contrôle (`-txcsum -txcsum6`). Sinon, aucune Enclave n'est gardée.
+- **Ressources bornées** : les ressources de chaque Enclave ont un plafond, posé par l'hôte avec `rctl(8)` dès la création de la jail, avant tout processus, puis relu. Une Enclave ne peut ni le lire, ni le changer. Limites impossibles à poser ou relues différentes : aucune Enclave. Le noyau doit démarrer avec `kern.racct.enable="1"` (`loader.conf`, dépôt build). Les limites portent sur le nom de la jail et lui survivent : une Enclave refaite retire d'abord celles de la précédente. Consommation, depuis l'hôte : `rctl -hu jail:edge`.
+
+  | Plafond | `edge` | `mgmt` |
+  |---|---|---|
+  | mémoire résidente (`memoryuse:sigkill`) | 256 Mo | 1536 Mo |
+  | mémoire anonyme et partagée réservée (`swapuse:deny`) | 256 Mo | 1536 Mo |
+  | processus (`maxproc:deny`) | 128 | 256 |
+  | descripteurs (`openfiles:deny`) | 2048 | 4096 |
 - **`lo0` est filtrée** : dans `mgmt`, seul le résolveur local y passe (port 53 de `127.0.0.1`) ; dans `edge`, rien.
 - **DHCP** : `dhclient` tourne dans la jail. Il n'enregistre pas ses baux : sans réponse du serveur, pas d'adresse. Un bail hors des plages d'administration est refusé sur `mgmt`. Du serveur DHCP, l'Enclave ne prend que l'adresse et la route par défaut, avec au besoin le chemin de sa passerelle ; la MTU est ignorée, et les autres routes sont refusées, puis journalisées au relevé suivant, comme les baux refusés (`enclave.dhcp.refused`). Aucun nom n'est envoyé. Une absence de bail n'est pas un échec.
 - **État** (`internal/enclavestate`, `/var/run/cloison/enclaves/state.json`, `root:cloisonapi` 0640) : ce qui est constaté dans chaque jail, pour les services de `system`. Le relevé vient d'un processus de l'outil qui entre dans la jail et abandonne root ; aucun binaire de la jail n'est exécuté par l'hôte, et ce qu'elle rend est borné et contrôlé.

@@ -125,7 +125,9 @@ func TestPlanOldAssignmentDHCP(t *testing.T) {
 func TestPlanNoInterface(t *testing.T) {
 	p := mustPlan(t, &cinit.AssignmentFile{Version: 1, Mode: ifsel.ModeNone, Network: []cinit.InterfaceNetwork{}}, nil)
 	for _, e := range p.enclaves() {
-		if r := p.rules(e); strings.Contains(r, "pass") || !strings.Contains(r, "\nether block out\n") || !strings.Contains(r, "\nblock drop all\n") {
+		r := p.rules(e)
+		// Seul lo0 de mgmt reste ouvert, au résolveur local.
+		if strings.Count(r, "\npass") != strings.Count(r, "\npass quick on lo0 ") || !strings.Contains(r, "\nether block out\n") || !strings.Contains(r, "\nblock drop all\n") {
 			t.Errorf("%s sans interface :\n%s", e.Name, r)
 		}
 		if len(p.routes(e)) != 0 {
@@ -186,7 +188,6 @@ func TestPFDual(t *testing.T) {
 	want := `# Écrit par cloison-enclave pour l'Enclave mgmt : ne pas modifier.
 set block-policy drop
 set state-policy if-bound
-set skip on lo0
 set ruleset-optimization none
 set limit { states 100000, src-nodes 10000, frags 5000, table-entries 200000, anchors 512, eth-anchors 16 }
 table <SYS_ADMIN> const { }
@@ -202,6 +203,8 @@ ether block out
 block drop all
 pass out quick on vtnet1 inet proto udp from any port 68 to any port 67 tag ENCLAVE
 pass in quick on vtnet1 inet proto udp from any port 67 to any port 68 tag ENCLAVE
+pass quick on lo0 inet proto { tcp, udp } from 127.0.0.1 to 127.0.0.1 port 53 no state tag ENCLAVE
+pass quick on lo0 inet proto { tcp, udp } from 127.0.0.1 port 53 to 127.0.0.1 no state tag ENCLAVE
 pass in quick on vtnet1 inet proto tcp from <SYS_ADMIN> to (vtnet1) port 443 flags S/SA tag ENCLAVE
 pass in quick on vtnet1 inet proto icmp from <SYS_ADMIN> to (vtnet1) icmp-type echoreq keep state max-pkt-rate 20/1 tag ENCLAVE
 block in quick on vtnet1 inet proto icmp from any to any icmp-type echoreq
@@ -295,6 +298,10 @@ func TestPFInvariants(t *testing.T) {
 				if len(tb.Name) > 31 || len(tb.Content) == 0 {
 					t.Errorf("%s, %s : table %s, %d entrées", name, e.Name, tb.Name, len(tb.Content))
 				}
+			}
+			// lo0 est filtrée : aucune exemption, et rien n'y passe dans edge.
+			if strings.Contains(r.Text(), "set skip") || strings.Contains(r.Text(), " on lo0 ") != (e.Name == "mgmt") {
+				t.Errorf("%s, %s : lo0 :\n%s", name, e.Name, r.Text())
 			}
 			if !strings.Contains(r.Text(), "anchors 1024,") || strings.Contains(r.Text(), "rdr pass") {
 				t.Errorf("%s, %s :\n%s", name, e.Name, r.Text())

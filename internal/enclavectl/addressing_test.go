@@ -3,6 +3,7 @@
 package enclavectl
 
 import (
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -345,5 +346,75 @@ func TestSharedNetworks(t *testing.T) {
 	a := static(change1, "", netip.PrefixFrom(tunnelrules.DefaultProbe, 32).String())
 	if a.Valid() == nil {
 		t.Error("adresse de sonde admise")
+	}
+}
+
+func TestInOrder(t *testing.T) {
+	for _, c := range [][3]string{ // en place, voulues, gardées
+		{"192.0.2.1/24 192.0.2.2/24", "192.0.2.1/24 192.0.2.2/24", "192.0.2.1/24 192.0.2.2/24"},
+		{"192.0.2.1/24 192.0.2.2/24", "192.0.2.2/24 192.0.2.1/24", "192.0.2.2/24"},
+		{"192.0.2.1/24 192.0.2.2/24", "192.0.2.2/24", "192.0.2.2/24"},
+		{"192.0.2.1/24 192.0.2.2/24", "192.0.2.3/24 192.0.2.1/24", ""},
+		{"192.0.2.1/24", "192.0.2.1/25", ""},
+		{"", "192.0.2.1/24", ""},
+		// Une famille ne dérange pas l'autre.
+		{"192.0.2.1/24 fe80::1/64 2001:db8::1/64 2001:db8::2/64", "2001:db8::2/64 2001:db8::1/64 192.0.2.1/24", "192.0.2.1/24 2001:db8::2/64"},
+	} {
+		if got := inOrder(prefixes(strings.Fields(c[0])...), prefixes(strings.Fields(c[1])...)); fmt.Sprint(got) != fmt.Sprint(prefixes(strings.Fields(c[2])...)) {
+			t.Errorf("%v : %v", c, got)
+		}
+	}
+}
+
+// Le trafic de la plateforme sort par la première adresse : leur ordre dans le noyau est
+// celui que voit l'administrateur.
+func TestAddressOrder(t *testing.T) {
+	b := newBench(t, dual())
+	b.up()
+	v6 := func(change string, addrs ...string) netclass.Addressing {
+		a := static(change, "198.51.100.1", "198.51.100.10/24")
+		a.IPv6.Addresses, a.IPv6.Gateway = addrs, "fe80::1"
+		return a
+	}
+	b.save("vtnet0", v6(change1, "2001:db8::10/64", "2001:db8::11/64"))
+	b.refresh()
+	if b.at("2001:db8::10 -alias") >= 0 {
+		t.Error("première adresse retirée sans raison")
+	}
+	b.save("vtnet0", v6(change2, "2001:db8::11/64", "2001:db8::10/64"))
+	b.refresh()
+	b.has("vtnet0 inet6 2001:db8::10 -alias", "vtnet0 inet6 2001:db8::11/64 alias", "vtnet0 inet6 2001:db8::10/64 alias",
+		"add -inet6 default fe80::1%vtnet0", "-F states")
+	if b.at("198.51.100.10 -alias") >= 0 || b.at("2001:db8::11 -alias") >= 0 {
+		t.Errorf("adresse à son rang retirée\n%s", strings.Join(b.log, "\n"))
+	}
+
+	// Bail : il passe devant les adresses statiques, où qu'il arrive.
+	lease := static("33333333333333333333333333333333", "", "192.0.2.51/24", "192.0.2.52/24")
+	lease.IPv4.DHCP = true
+	b.save("vtnet0", lease)
+	b.wan = []string{"192.0.2.15/24", "192.0.2.51/24", "192.0.2.52/24"}
+	b.refresh()
+	b.refresh()
+	if b.at("alias") >= 0 || b.at("/sbin/route") >= 0 {
+		t.Errorf("ordre conforme, repris sans raison\n%s", strings.Join(b.log, "\n"))
+	}
+	b.wan = []string{"192.0.2.52/24", "192.0.2.15/24"}
+	b.refresh()
+	b.has("route -j edge -n get -inet default", "vtnet0 inet 192.0.2.52 -alias", "vtnet0 inet 192.0.2.51/24 alias", "vtnet0 inet 192.0.2.52/24 alias",
+		"add -inet default 192.0.2.254", "-F states")
+	if b.at("192.0.2.15 -alias") >= 0 {
+		t.Error("bail retiré")
+	}
+	// Passerelle statique : le noyau l'a retirée avec l'alias que le bail a remplacé.
+	lease.Change, lease.IPv4.Gateway = change1, "192.0.2.1"
+	b.save("vtnet0", lease)
+	b.wan = []string{"192.0.2.15/24", "192.0.2.51/24", "192.0.2.52/24"}
+	b.refresh()
+	b.wan = []string{"192.0.2.15/24", "192.0.2.52/24"}
+	b.refresh()
+	b.has("vtnet0 inet 192.0.2.52 -alias", "vtnet0 inet 192.0.2.51/24 alias", "vtnet0 inet 192.0.2.52/24 alias", "add -inet default 192.0.2.1")
+	if b.at("route -j edge -n get") >= 0 {
+		t.Error("passerelle du bail lue malgré une passerelle statique")
 	}
 }

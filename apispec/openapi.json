@@ -3118,7 +3118,7 @@
         "properties": {
           "addresses": {
             "type": "array",
-            "description": "Adresses statiques, en notation CIDR canonique ; les suivantes sont des alias.",
+            "description": "Adresses statiques, en notation CIDR canonique ; les suivantes sont des alias. Sur edge, le trafic de la plateforme (DNS, NTP) sort par la première de l'interface.",
             "items": {
               "type": "string",
               "description": "Adresse et longueur de préfixe.",
@@ -3129,7 +3129,7 @@
           },
           "dhcp": {
             "type": "boolean",
-            "description": "Bail DHCP. Avec des adresses statiques, elles s'y ajoutent."
+            "description": "Bail DHCP. Avec des adresses statiques, elles s'y ajoutent, et celle du bail est la première."
           },
           "gateway": {
             "type": "string",
@@ -3149,7 +3149,7 @@
         "properties": {
           "addresses": {
             "type": "array",
-            "description": "Adresses statiques, en notation CIDR canonique ; les suivantes sont des alias.",
+            "description": "Adresses statiques, en notation CIDR canonique ; les suivantes sont des alias. Sur edge, le trafic de la plateforme (DNS, NTP) sort par la première de l'interface.",
             "items": {
               "type": "string",
               "description": "Adresse et longueur de préfixe.",
@@ -3161,7 +3161,7 @@
           },
           "dhcp": {
             "type": "boolean",
-            "description": "Bail DHCP. Avec des adresses statiques, elles s'y ajoutent."
+            "description": "Bail DHCP. Avec des adresses statiques, elles s'y ajoutent, et celle du bail est la première."
           },
           "gateway": {
             "type": "string",
@@ -3178,7 +3178,7 @@
         "properties": {
           "addresses": {
             "type": "array",
-            "description": "Adresses statiques, en notation CIDR canonique ; les suivantes sont des alias.",
+            "description": "Adresses statiques, en notation CIDR canonique ; les suivantes sont des alias. Sur edge, le trafic de la plateforme (DNS, NTP) sort par la première de l'interface.",
             "items": {
               "type": "string",
               "description": "Adresse et longueur de préfixe.",
@@ -3190,7 +3190,7 @@
           },
           "dhcp": {
             "type": "boolean",
-            "description": "Bail DHCP. Avec des adresses statiques, elles s'y ajoutent."
+            "description": "Bail DHCP. Avec des adresses statiques, elles s'y ajoutent, et celle du bail est la première."
           },
           "gateway": {
             "type": "string",
@@ -3211,7 +3211,7 @@
         "properties": {
           "addresses": {
             "type": "array",
-            "description": "Adresses statiques, en notation CIDR canonique ; les suivantes sont des alias.",
+            "description": "Adresses statiques, en notation CIDR canonique ; les suivantes sont des alias. Sur edge, le trafic de la plateforme (DNS, NTP) sort par la première de l'interface.",
             "items": {
               "type": "string",
               "description": "Adresse et longueur de préfixe.",
@@ -3237,7 +3237,7 @@
         "properties": {
           "addresses": {
             "type": "array",
-            "description": "Adresses statiques, en notation CIDR canonique ; les suivantes sont des alias.",
+            "description": "Adresses statiques, en notation CIDR canonique ; les suivantes sont des alias. Sur edge, le trafic de la plateforme (DNS, NTP) sort par la première de l'interface.",
             "items": {
               "type": "string",
               "description": "Adresse et longueur de préfixe.",
@@ -3262,7 +3262,7 @@
         "properties": {
           "addresses": {
             "type": "array",
-            "description": "Adresses statiques, en notation CIDR canonique ; les suivantes sont des alias.",
+            "description": "Adresses statiques, en notation CIDR canonique ; les suivantes sont des alias. Sur edge, le trafic de la plateforme (DNS, NTP) sort par la première de l'interface.",
             "items": {
               "type": "string",
               "description": "Adresse et longueur de préfixe.",

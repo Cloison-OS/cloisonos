@@ -43,13 +43,14 @@ type bench struct {
 	noEther bool              // règles Ethernet absentes
 	refused string            // note de refus DHCP dans edge
 	level   string            // kern.securelevel de l'hôte
+	wan     []string          // adresses de vtnet0 dans edge, dans l'ordre du noyau
 	clock   time.Time
 }
 
 func newBench(t *testing.T, af *cinit.AssignmentFile) *bench {
 	t.Helper()
 	dir := t.TempDir()
-	b := &bench{t: t, jails: map[string]bool{}, pfOff: map[string]bool{}, pf: map[string]string{}, anchors: 512, admin: "10.0.3.15/24", dhcp: true, level: "-1",
+	b := &bench{t: t, jails: map[string]bool{}, pfOff: map[string]bool{}, pf: map[string]string{}, anchors: 512, admin: "10.0.3.15/24", dhcp: true, level: "-1", wan: []string{"203.0.113.10/24", "fe80::1:2/64"},
 		clock: time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)}
 	b.Tool = &Tool{StateDir: filepath.Join(dir, "state"), StateFile: filepath.Join(dir, "run/enclaves/state.json"),
 		Roots: filepath.Join(dir, "roots"), Run: filepath.Join(dir, "run"), Anchors: filepath.Join(dir, "anchors"),
@@ -164,9 +165,11 @@ func (b *bench) exec(_ context.Context, c Command) ([]byte, error) {
 	case has(" " + ProbeArg + " 1"):
 		return []byte(`[{"name":"epair0a","up":true,"addrs":[]},{"name":"vtnet0","up":true,"addrs":["` + b.admin + `"]},{"name":"vtnet1","up":true,"addrs":["` + b.admin + `"]}]`), nil
 	case has(" " + ProbeArg + " 2"):
-		return []byte(`[{"name":"epair0b","up":true,"addrs":[]},{"name":"vtnet0","up":true,"addrs":["203.0.113.10/24","fe80::1:2/64"],"refused":"` + b.refused + `"}]`), nil
+		return []byte(`[{"name":"epair0b","up":true,"addrs":[]},{"name":"vtnet0","up":true,"addrs":["` + strings.Join(b.wan, `","`) + `"],"refused":"` + b.refused + `"}]`), nil
 	case b.noLink && strings.HasSuffix(l, "ifconfig -j mgmt vtnet1"):
 		return []byte("vtnet1: flags=...\n\tstatus: no carrier\n"), nil
+	case has("route -j edge -n get -inet default"):
+		return []byte("   route to: default\n    gateway: 192.0.2.254\n  interface: vtnet0\n"), nil
 	case has("ifconfig -j mgmt -l"):
 		return []byte("lo0 epair0a vtnet1"), nil
 	case has("ifconfig -j edge -l"):

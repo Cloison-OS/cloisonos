@@ -236,8 +236,8 @@ block in log quick on vtnet1 from <IF_PRIVATE_EXT_vtnet1> to any label "class:vt
 		}
 	}
 	for _, l := range []string{
-		"nat on vtnet0 inet from 192.0.0.2 to any -> (vtnet0)",
-		"nat on vtnet0 inet6 from fd6b:3e91:c4d7::2 to any -> (vtnet0)",
+		"nat on vtnet0 inet from 192.0.0.2 to any -> (vtnet0:0)",
+		"nat on vtnet0 inet6 from fd6b:3e91:c4d7::2 to any -> (vtnet0:0)",
 		`rdr-anchor "cloison/enclaves/2/tunnels/*"`,
 		"pass in quick on epair0b inet proto tcp from 192.0.0.2 to { 80.67.169.12/32, 80.67.169.40/32 } port 853 tag ENCLAVE",
 		"pass out quick on vtnet0 inet proto udp from (vtnet0) to { 45.13.156.0/29 } port 123 tag ENCLAVE",

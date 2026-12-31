@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -552,9 +553,9 @@ func (t *Tool) apply(ctx context.Context, before, after *plan, st *enclavestate.
 	for _, encl := range slices.Sorted(maps.Keys(dhcp)) {
 		t.dhclients(ctx, encl, dhcp[encl])
 	}
-	// dhclient-script remplace la première adresse de l'interface : les statiques reviennent.
+	// dhclient-script remplace la première adresse de l'interface, et pose le bail en dernier.
 	for _, e := range after.enclaves() {
-		if err := t.restoreAddrs(ctx, e); err != nil {
+		if err := t.restoreAddrs(ctx, after, e); err != nil {
 			return &failure{e.Name, err}
 		}
 	}
@@ -603,7 +604,11 @@ func (t *Tool) applyEnclave(ctx context.Context, before, after *plan, e *enclave
 		if o := observed(st, e.Name, pt.Name); o != nil && (force || relaunch || !pt.DHCP4) {
 			drop = append(drop, o.Addresses...) // bail compris
 		}
-		cut = t.dropAddrs(ctx, e.Name, pt.Name, drop, pt.Addrs) || cut
+		var keep []netip.Prefix // l'ordre compte : la première sert au trafic de la plateforme
+		if !force {
+			keep = inOrder(was.Addrs, pt.Addrs)
+		}
+		cut = t.dropAddrs(ctx, e.Name, pt.Name, drop, keep) || cut
 	}
 	for _, pt := range changed {
 		if err := t.setIPv6(ctx, e, pt, b.port(pt.Name)); err != nil {
@@ -730,8 +735,10 @@ func (t *Tool) alias(ctx context.Context, encl, name string, a netip.Prefix) err
 	return t.run(ctx, "/sbin/ifconfig", "-j", encl, name, af, a.String(), "alias")
 }
 
-// restoreAddrs repose les adresses statiques absentes d'une Enclave, d'après un relevé.
-func (t *Tool) restoreAddrs(ctx context.Context, e *enclave) error {
+// restoreAddrs repose les adresses statiques qu'un bail a retirées ou devancées, d'après un
+// relevé : le bail d'abord, puis elles, dans l'ordre déclaré. Le noyau retire avec une adresse
+// les routes qui en dépendent : elles sont reposées aussi.
+func (t *Tool) restoreAddrs(ctx context.Context, p *plan, e *enclave) error {
 	if !slices.ContainsFunc(e.Ports, func(p port) bool { return p.DHCP4 && len(p.Addrs) > 0 }) {
 		return nil
 	}
@@ -739,20 +746,88 @@ func (t *Tool) restoreAddrs(ctx context.Context, e *enclave) error {
 	if err != nil {
 		return err
 	}
+	routes, changed, cut := p.routes(e), false, false
 	for _, pt := range e.Ports {
 		i := slices.IndexFunc(ifs, func(i enclavestate.Interface) bool { return i.Name == pt.Name })
 		if i < 0 || !pt.DHCP4 {
 			continue
 		}
+		var want, ours []netip.Prefix // ours : statiques en place
+		for _, a := range ifs[i].Addresses {
+			if slices.Contains(pt.Addrs, a) {
+				ours = append(ours, a)
+			} else if a.Addr().Is4() {
+				want = append(want, a) // bail
+			}
+		}
+		want = append(want, pt.Addrs...)
+		keep := inOrder(ifs[i].Addresses, want)
+		if len(keep) == len(want) {
+			continue
+		}
+		if !changed && e.GatewayPort != "" && e.Gateway4 == "" {
+			if gw := t.defaultGateway(ctx, e.Name); gw != "" { // celle du bail
+				routes = append(routes, route{to: "default", via: gw})
+			}
+		}
+		changed = true
+		cut = t.dropAddrs(ctx, e.Name, pt.Name, ours, keep) || cut
 		for _, a := range pt.Addrs {
-			if !slices.Contains(ifs[i].Addresses, a) {
+			if !slices.Contains(keep, a) {
 				if err := t.alias(ctx, e.Name, pt.Name, a); err != nil {
 					return err
 				}
 			}
 		}
 	}
-	return nil
+	if !changed {
+		return nil
+	}
+	for _, r := range routes {
+		_ = t.run(ctx, "/sbin/route", "-j", e.Name, "-n", "delete", family(r.v6), r.to)
+		if err := t.addRoute(ctx, e.Name, r); err != nil {
+			return err
+		}
+	}
+	if cut {
+		_, err = t.pfctl(ctx, e.Name, "-F", "states")
+	}
+	return err
+}
+
+// inOrder rend les adresses de want à laisser en place : les premières de chaque famille,
+// tant que cur les porte dans cet ordre. Le noyau ajoute une adresse à la suite des autres :
+// les suivantes sont à retirer, puis à reposer.
+func inOrder(cur, want []netip.Prefix) []netip.Prefix {
+	var keep []netip.Prefix
+	for _, v6 := range []bool{false, true} {
+		last := -1
+		for _, a := range want {
+			if a.Addr().Is6() != v6 {
+				continue
+			}
+			at := slices.Index(cur, a)
+			if at <= last {
+				break
+			}
+			keep, last = append(keep, a), at
+		}
+	}
+	return keep
+}
+
+var gatewayLine = regexp.MustCompile(`(?m)^ *gateway: ([0-9.]{7,15})$`)
+
+// defaultGateway rend la passerelle IPv4 en place dans une Enclave ; vide sans elle.
+func (t *Tool) defaultGateway(ctx context.Context, encl string) string {
+	out, err := t.Exec(ctx, Command{Args: []string{"/sbin/route", "-j", encl, "-n", "get", "-inet", "default"}})
+	if err != nil {
+		return ""
+	}
+	if m := gatewayLine.FindSubmatch(out); m != nil {
+		return string(m[1])
+	}
+	return ""
 }
 
 // addressing rend pour l'API l'adressage d'une interface et l'issue du dernier changement ;

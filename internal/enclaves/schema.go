@@ -105,8 +105,9 @@ func (InterfaceSpec) Schema() schema.Object {
 
 // Champs d'un adressage, communs à la lecture et aux écritures de l'API.
 var (
-	FieldDHCP = schema.Field{Description: "Bail DHCP. Avec des adresses statiques, elles s'y ajoutent."}
-	FieldIPv4 = schema.Field{Description: "Adresses statiques, en notation CIDR canonique ; les suivantes sont des alias.",
+	FieldDHCP = schema.Field{Description: "Bail DHCP. Avec des adresses statiques, elles s'y ajoutent, et celle du bail est la première."}
+	FieldIPv4 = schema.Field{Description: "Adresses statiques, en notation CIDR canonique ; les suivantes sont des alias. Sur edge, le " +
+		"trafic de la plateforme (DNS, NTP) sort par la première de l'interface.",
 		MaxItems: netclass.MaxAddresses, Items: &schema.Field{Description: "Adresse et longueur de préfixe.", MinLength: 1, MaxLength: 43}}
 	FieldIPv6     = FieldIPv4
 	FieldGateway4 = schema.Field{Description: "Passerelle statique, dans un réseau de l'interface ; absente : celle du bail, ou aucune. " +

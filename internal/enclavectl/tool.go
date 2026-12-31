@@ -375,10 +375,10 @@ func (t *Tool) create(ctx context.Context) error {
 	return nil
 }
 
-// restore repose les adresses statiques d'une interface en DHCP que dhclient a remplacées.
+// restore repose les adresses statiques d'une interface en DHCP, à leur rang.
 func (t *Tool) restore(ctx context.Context, p *plan) {
 	for _, e := range p.enclaves() {
-		if err := t.restoreAddrs(ctx, e); err != nil {
+		if err := t.restoreAddrs(ctx, p, e); err != nil {
 			audit.Alert(t.Audit, "enclave.addresses.failed", "enclave", e.Name, "reason", clip(err.Error(), 200))
 		}
 	}
@@ -913,6 +913,9 @@ func (t *Tool) Refresh(ctx context.Context) error {
 	}
 	if af, err := t.assignments(); err == nil {
 		if t.reviveDHCP(ctx, af) {
+			if p, err := planOf(af); err == nil {
+				t.restore(ctx, p)
+			}
 			if err := t.observe(ctx, old); err != nil {
 				return err
 			}

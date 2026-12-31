@@ -57,6 +57,18 @@ const (
 	uidNTP     = 123
 )
 
+// limits : ressources de chaque Enclave, bornées par l'hôte (rctl(8), sujet jail). Écrites
+// comme rctl les relit : tailles en octets. swapuse compte la mémoire anonyme et partagée
+// réservée, même sans swap ; memoryuse, la mémoire résidente, dont le noyau ignore deny.
+var limits = map[string][]string{
+	enclavestate.Edge: {
+		fmt.Sprint("memoryuse:sigkill=", 256<<20), fmt.Sprint("swapuse:deny=", 256<<20),
+		"maxproc:deny=128", "openfiles:deny=2048"},
+	enclavestate.Mgmt: {
+		fmt.Sprint("memoryuse:sigkill=", 1536<<20), fmt.Sprint("swapuse:deny=", 1536<<20),
+		"maxproc:deny=256", "openfiles:deny=4096"},
+}
+
 const (
 	cmdTimeout  = 30 * time.Second
 	dhcpTimeout = 45 * time.Second
@@ -543,6 +555,9 @@ func (t *Tool) createJail(ctx context.Context, e *enclave) error {
 	if err := t.run(ctx, args...); err != nil {
 		return err
 	}
+	if err := t.limit(ctx, e.Name); err != nil {
+		return fmt.Errorf("limites de ressources : %w", err)
+	}
 	if err := t.run(ctx, append(asHost("/sbin/sysctl", "-j", e.Name), e.sysctls()...)...); err != nil {
 		return err
 	}
@@ -554,6 +569,43 @@ func (t *Tool) createJail(ctx context.Context, e *enclave) error {
 		return err
 	}
 	return t.run(ctx, ifconfigIn(e.Name, "lo0", "inet", "127.0.0.1/8", "up")...)
+}
+
+// limit pose les limites d'une jail neuve, encore sans processus, puis les relit. Une règle
+// appartient au nom de la jail et lui survit : celles d'une Enclave précédente sont retirées
+// d'abord. Sans comptage dans le noyau (kern.racct.enable), rctl échoue dès la lecture.
+func (t *Tool) limit(ctx context.Context, name string) error {
+	old, err := t.rules(ctx, name)
+	if err != nil {
+		return err
+	}
+	if len(old) > 0 {
+		if err := t.run(ctx, "/usr/bin/rctl", "-r", "jail:"+name); err != nil {
+			return err
+		}
+	}
+	var want []string
+	for _, l := range limits[name] {
+		want = append(want, "jail:"+name+":"+l)
+	}
+	if err := t.run(ctx, append([]string{"/usr/bin/rctl", "-a"}, want...)...); err != nil {
+		return err
+	}
+	got, err := t.rules(ctx, name)
+	if err != nil {
+		return err
+	}
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		return fmt.Errorf("relues %q, attendues %q", got, want)
+	}
+	return nil
+}
+
+// rules rend les règles rctl d'une jail, triées.
+func (t *Tool) rules(ctx context.Context, name string) ([]string, error) {
+	out, err := t.Exec(ctx, Command{Args: []string{"/usr/bin/rctl", "jail:" + name}})
+	return slices.Sorted(slices.Values(strings.Fields(string(out)))), err
 }
 
 // checkJail contrôle ce que le noyau doit garantir dans une jail neuve : pf voit ce qu'IPsec

@@ -82,6 +82,21 @@ func TestCertNames(t *testing.T) {
 	if got := certNames("fw1, 10.0.3.15", p); !slices.Equal(got, []string{"fw1", "10.0.3.15", "fd00::5"}) {
 		t.Errorf("avec état : %v", got)
 	}
+	// Relevé en échec : adresses du dernier relevé réussi, contrôlées de même ; sinon -hosts seul.
+	st.Enclaves[0].Status, st.Enclaves[0].Error, st.Enclaves[0].Interfaces = enclavestate.Failed, "x", nil
+	if err := enclavestate.Write(p, st); err != nil {
+		t.Fatal(err)
+	}
+	if got := certNames("fw1", p); !slices.Equal(got, []string{"fw1"}) {
+		t.Errorf("Enclave jamais relevée : %v", got)
+	}
+	note := filepath.Join(filepath.Dir(p), enclavestate.AdminNote)
+	if err := os.WriteFile(note, []byte("10.0.3.15 fd00::5 203.0.113.1 fe80::1 10.0.3.15 nom.example"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := certNames("fw1", p); !slices.Equal(got, []string{"fw1", "10.0.3.15", "fd00::5"}) {
+		t.Errorf("relevé en échec : %v", got)
+	}
 	_ = os.WriteFile(p, []byte("{"), 0o600)
 	if got := certNames("fw1", p); !slices.Equal(got, []string{"fw1"}) {
 		t.Errorf("état illisible : %v", got)

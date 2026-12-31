@@ -4,7 +4,10 @@ package enclavestate
 
 import (
 	"net/netip"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/Cloison-OS/cloisonos/internal/mgmtnet"
 )
@@ -32,11 +35,33 @@ func (f *File) AdminAddrs() []netip.Addr {
 	var out []netip.Addr
 	for _, i := range f.AdminInterfaces() {
 		for _, p := range i.Addresses {
-			a := p.Addr().Unmap().WithZone("")
-			if a.IsLinkLocalUnicast() || a.IsUnspecified() || !mgmtnet.Allowed(a) || slices.Contains(out, a) {
-				continue
-			}
-			out = append(out, a)
+			out = admit(out, p.Addr())
+		}
+	}
+	return out
+}
+
+// admit ajoute une adresse si elle est d'administration et nouvelle.
+func admit(out []netip.Addr, a netip.Addr) []netip.Addr {
+	a = a.Unmap().WithZone("")
+	if a.IsLinkLocalUnicast() || a.IsUnspecified() || !mgmtnet.Allowed(a) || slices.Contains(out, a) {
+		return out
+	}
+	return append(out, a)
+}
+
+// AdminNote est le fichier, à côté de l'état, où cloison-enclave garde les adresses
+// d'administration du dernier relevé réussi de mgmt : root seul, séparées par des espaces.
+const AdminNote = "note.admin-addrs"
+
+// LastAdminAddrs rend ces adresses, contrôlées comme celles de l'état. Vide si les Enclaves
+// ont été défaites, ou n'ont jamais existé.
+func LastAdminAddrs(statePath string) []netip.Addr {
+	b, _ := os.ReadFile(filepath.Join(filepath.Dir(statePath), AdminNote))
+	var out []netip.Addr
+	for _, s := range strings.Fields(string(b)) {
+		if a, err := netip.ParseAddr(s); err == nil {
+			out = admit(out, a)
 		}
 	}
 	return out

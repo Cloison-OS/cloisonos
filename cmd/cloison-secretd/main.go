@@ -181,7 +181,8 @@ func main() {
 
 // certNames rend les noms de l'appliance : ceux de -hosts, puis les adresses
 // d'administration de mgmt. Elles viennent d'une jail : seules celles des plages
-// compilées sont gardées (AdminAddrs), un nom n'en vient jamais.
+// compilées sont gardées (AdminAddrs), un nom n'en vient jamais. Aucune dans l'état, relevé en
+// échec par exemple : celles du dernier relevé réussi, car leur retour ne relance pas ce démon.
 func certNames(hosts, statePath string) []string {
 	out := splitList(hosts)
 	st, err := enclavestate.Load(statePath)
@@ -191,7 +192,11 @@ func certNames(hosts, statePath string) []string {
 		}
 		return out
 	}
-	for _, a := range st.AdminAddrs() {
+	addrs := st.AdminAddrs()
+	if len(addrs) == 0 {
+		addrs = enclavestate.LastAdminAddrs(statePath)
+	}
+	for _, a := range addrs {
 		if s := a.String(); !slices.Contains(out, s) {
 			out = append(out, s)
 		}

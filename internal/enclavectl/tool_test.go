@@ -616,6 +616,144 @@ func TestRefreshRestartsOnAddressChange(t *testing.T) {
 	}
 }
 
+// Un relevé en échec n'est pas un changement d'adresses ; un vrai changement relance les
+// services au premier relevé réussi de mgmt.
+func TestRefreshRestartsAfterFailure(t *testing.T) {
+	const a, b2, none = "10.0.3.15/24", "10.0.3.99/24", "203.0.113.9/24" // none : hors plages
+	mgmt, edge := " "+ProbeArg+" 1", " "+ProbeArg+" 2"
+	type step struct {
+		fail, admin string // relevé en échec ; adresse de mgmt
+		restart     bool
+	}
+	for name, steps := range map[string][]step{
+		"mêmes adresses":              {{mgmt, a, false}, {"", a, false}},
+		"adresses différentes":        {{mgmt, b2, false}, {"", b2, true}, {"", b2, false}},
+		"plusieurs échecs":            {{mgmt, a, false}, {mgmt, a, false}, {mgmt, a, false}, {"", a, false}},
+		"plusieurs échecs, différent": {{mgmt, a, false}, {mgmt, b2, false}, {mgmt, b2, false}, {"", b2, true}, {"", b2, false}},
+		"changement juste après":      {{mgmt, a, false}, {"", a, false}, {"", b2, true}, {"", b2, false}},
+		"changement avant l'échec":    {{"", b2, true}, {mgmt, b2, false}, {"", b2, false}, {"", a, true}},
+		"adresse perdue":              {{mgmt, none, false}, {"", none, true}, {mgmt, a, false}, {"", a, true}},
+		"sans échec":                  {{"", a, false}, {"", b2, true}, {"", b2, false}},
+		"échec d'edge":                {{edge, a, false}, {edge, b2, true}, {edge, b2, false}, {"", b2, false}},
+	} {
+		b := newBench(t, dual())
+		b.Restart = []string{"cloison_secretd", "cloison_relayd"}
+		b.up()
+		for i, s := range steps {
+			b.log, b.admin = nil, s.admin
+			b.fail = func(l string) bool { return s.fail != "" && strings.HasSuffix(l, s.fail) }
+			err := b.Refresh(t.Context())
+			want := "system=up mgmt=up edge=up"
+			switch s.fail {
+			case mgmt:
+				want = "system=up mgmt=failed edge=up"
+			case edge:
+				want = "system=up mgmt=up edge=failed"
+			}
+			if errors.Is(err, ErrFailed) != (s.fail != "") || b.statuses() != want {
+				t.Errorf("%s, relevé %d : %v, %s", name, i, err, b.statuses())
+			}
+			if s.fail == mgmt && len(b.state().AdminAddrs()) != 0 {
+				t.Errorf("%s, relevé %d : adresses publiées malgré l'échec", name, i)
+			}
+			if got := b.at("service cloison_secretd restart") >= 0 && b.at("service cloison_relayd restart") >= 0; got != s.restart {
+				t.Errorf("%s, relevé %d : relance %v", name, i, got)
+			}
+		}
+	}
+}
+
+// Le relevé qui suit la relance de dhclient échoue : la référence reste celle d'avant.
+func TestRefreshRestartsAfterDHCPFailure(t *testing.T) {
+	for admin, want := range map[string]bool{"10.0.3.15/24": false, "10.0.3.99/24": true} {
+		b := newBench(t, dual())
+		b.Restart = []string{"cloison_relayd"}
+		b.up()
+		b.log, b.dhcp, b.admin = nil, false, "203.0.113.9/24"
+		probes := 0
+		b.fail = func(l string) bool {
+			if strings.HasSuffix(l, " "+ProbeArg+" 1") {
+				probes++
+			}
+			return probes == 2
+		}
+		if err := b.Refresh(t.Context()); !errors.Is(err, ErrFailed) || probes != 2 || b.at("service ") >= 0 {
+			t.Errorf("%s : %v, %d relevés de mgmt, ou relance", admin, err, probes)
+		}
+		b.fail, b.dhcp, b.admin = nil, true, admin
+		if b.refresh(); (b.at("service cloison_relayd restart") >= 0) != want {
+			t.Errorf("%s : relance %v", admin, !want)
+		}
+	}
+}
+
+// Une Enclave refaite donne la référence : c'est avec elle que les services démarrent. Sans
+// relevé réussi à ce moment, ils n'ont aucune adresse, et le premier les relance.
+func TestRefreshRestartsAfterUp(t *testing.T) {
+	for _, failed := range []bool{false, true} {
+		b := newBench(t, dual())
+		b.Restart = []string{"cloison_relayd"}
+		b.up()
+		for _, admin := range []string{"10.0.3.15/24", "10.0.3.99/24"} { // redémarrage, à la même adresse ou à une autre
+			if err := b.Down(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			b.admin = admin
+			b.fail = func(l string) bool { return failed && strings.HasSuffix(l, " "+ProbeArg+" 1") }
+			if err := b.Up(t.Context()); errors.Is(err, ErrFailed) != failed {
+				t.Fatal(err)
+			}
+			b.fail = nil
+			for _, want := range []bool{failed, false} {
+				if b.refresh(); (b.at("service cloison_relayd restart") >= 0) != want {
+					t.Errorf("%s, premier relevé en échec %v : relance %v", admin, failed, !want)
+				}
+			}
+		}
+	}
+}
+
+// Un service qui démarre pendant un échec lit les adresses du dernier relevé réussi, sauf si les
+// Enclaves ont été défaites.
+func TestLastAdminAddrs(t *testing.T) {
+	b := newBench(t, dual())
+	last := func(when, want string) {
+		t.Helper()
+		if got := fmt.Sprint(enclavestate.LastAdminAddrs(b.StateFile)); got != want {
+			t.Errorf("%s : %s, attendu %s", when, got, want)
+		}
+	}
+	last("avant création", "[]")
+	b.up()
+	b.fail = func(l string) bool { return strings.HasSuffix(l, " "+ProbeArg+" 1") }
+	if err := b.Refresh(t.Context()); !errors.Is(err, ErrFailed) || len(b.state().AdminAddrs()) != 0 {
+		t.Fatalf("relevé en échec : %v", err)
+	}
+	last("en échec", "[10.0.3.15]")
+	b.fail, b.admin = nil, "10.0.3.99/24"
+	b.refresh()
+	last("adresse changée", "[10.0.3.99]")
+	if err := b.Down(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	last("arrêt", "[]")
+}
+
+// Un arrêt incomplet laisse la jail : le relevé suivant relance les services, à la même adresse.
+func TestRefreshRestartsAfterPartialDown(t *testing.T) {
+	b := newBench(t, dual())
+	b.Restart = []string{"cloison_relayd"}
+	b.up()
+	b.fail = func(l string) bool { return strings.Contains(l, "/jail -r") }
+	if err := b.Down(t.Context()); err == nil || len(b.jails) != 2 {
+		t.Fatalf("arrêt : %v, jails %v", err, b.jails)
+	}
+	b.fail = nil
+	if b.refresh(); b.at("service cloison_relayd restart") < 0 {
+		t.Error("services non relancés")
+	}
+}
+
 func TestRefreshRevivesDHCP(t *testing.T) {
 	b := newBench(t, dual())
 	if err := b.Up(t.Context()); err != nil {

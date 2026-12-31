@@ -167,7 +167,7 @@ Seul détenteur du cache scellé, de la clé locale, de la KEK et des clés de l
   Aucune opération ne rend une KEK, une DEK ni une clé privée. Bornes : en-tête 64 octets, corps 2 Kio, 5 s par connexion, 8 connexions à la fois, 120 requêtes et 20 émissions par 10 min et par appelant.
 - **Répertoires**, 0700, à son seul utilisateur : `-data` (défaut `/var/db/cloison-secretd`) pour le cache scellé (`seal/`) et la racine publique que lit la console (`root.crt`) ; `-local-key-dir` (défaut `/var/db/cloison-secretd-key`) pour la clé locale, sur un dataset à elle seule.
 - **Noms** (`-hosts`) : noms, adresses et plages de l'appliance. Ils forment les contraintes de noms de l'intermédiaire « services » (avec `cloison.internal`) et, hors plages, les noms du certificat de l'API (`api.cloison.internal` si vide). Donnés à `cloison-secretd` et non à l'API : celle-ci ne peut pas se faire certifier sous un autre nom. S'ils changent, l'intermédiaire est recertifié au redémarrage du démon, et l'API l'apprend dans l'heure, ou à son propre redémarrage.
-  Avec les Enclaves, les adresses d'administration de `mgmt` s'y ajoutent, lues dans l'état des Enclaves (`-enclaves`) au démarrage.
+  Avec les Enclaves, les adresses d'administration de `mgmt` s'y ajoutent, lues dans l'état des Enclaves (`-enclaves`) au démarrage ; si le relevé de `mgmt` est en échec, celles du dernier relevé réussi.
 - **Rotation de la KEK** : au premier démarrage sous une autre version de l'OS (`VERSION_ID` de `-os-release`) ; la racine ne change pas. Un échec n'arrête pas le service : alerte, puis reprise chaque heure.
 - **Locked** : la KEK locale seule est refusée ; aucun autre facteur n'étant encore disponible, le démon refuse de démarrer, en le disant. Un facteur ou un connecteur externe s'ajoute par l'interface `seal.Factor`.
 - **Jamais recréé** : si aucun facteur n'ouvre un cache existant, le démon s'arrête sans y toucher ; l'autorité, que les clients épinglent, n'est jamais remplacée en silence.
@@ -181,7 +181,7 @@ Outil lancé en root par rc, une fois, après `cloison-init` et avant tout rése
 |---|---|
 | `up` | crée les Enclaves ; déjà en place, relève seulement leur état |
 | `down` | les défait : interfaces rendues à l'hôte, désactivées et sans adresse |
-| `refresh` | relève l'état, contrôle pf en entier et remet en place un jeu altéré, relance un `dhclient` arrêté (cron, chaque minute) ; `-restart` : services rc relancés si les adresses d'administration changent |
+| `refresh` | relève l'état, contrôle pf en entier et remet en place un jeu altéré, relance un `dhclient` arrêté (cron, chaque minute) ; `-restart` : services rc relancés si les adresses d'administration changent d'un relevé réussi de `mgmt` à l'autre |
 | `devd` | expose à `mgmt` le socket de devd, à chaque démarrage du démon de temps (ADR-0030) |
 | `rules` | affiche les règles pf que donnent l'attribution et la configuration enregistrée, sans rien appliquer |
 

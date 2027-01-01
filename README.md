@@ -292,6 +292,30 @@ Les adresses, la passerelle et le DHCP d'une interface de `mgmt` ou d'`edge` se 
 - **CLI** : `cloison interface set vtnet1 dhcp4=false ipv4=10.0.3.77/24 gateway4=10.0.3.2`, puis `cloison interface confirm vtnet1`.
 - **Audit** : `enclave.addressing.applied`, `….confirmed`, alertes `….reverted` (cause), `….failed`, `….unreadable`.
 
+### Tables de routage des réseaux locaux (J4)
+
+Chaque interface d'`edge` qui a une adresse statique et pas de passerelle a sa propre table de routage (`status.fib`), rang de l'interface dans l'Enclave. Deux réseaux locaux peuvent donc porter la même plage, et la même adresse, sans se voir.
+
+- **Table de l'Enclave** (0) : interfaces avec une passerelle, en DHCP ou sans adresse. L'interface y revient dès qu'elle reçoit une passerelle. Un recouvrement y reste refusé, et aussi entre elle et une table propre.
+- **Application** : `cloison-enclave` seul, à la création et à chaque changement, puis contrôle de chaque minute. L'hôte et `edge` ont 128 tables (`net.fibs`) ; `net.add_addr_allfibs` vaut 0.
+- **Plateforme** : DNS et temps ne sortent jamais par un réseau local.
+- **Routes de l'initialisation** : une route statique d'un réseau local va dans sa table.
+
+### Perimeters (J4, ADR-0005)
+
+Un Perimeter est une population : d'où elle vient (tunnels et réseaux distants), ce qu'elle peut joindre (réseaux locaux, traduits un pour un si besoin) et par quels services. Tout le reste est refusé, et compté. Paquets `internal/netclass` (modèle, refus, règles, routes), `internal/api`, `internal/enclavectl`.
+
+**Aucun tunnel n'existe encore dans le produit** : `Tool.Tunnels` est vide, et toute création est refusée (`400 invalid_field`, tunnel inconnu). Le lot des tunnels n'a qu'à fournir cette fonction.
+
+- **Routes** : `GET` et `POST /api/v1/enclaves/{enclave}/perimeters`, `GET`, `PUT`, `PATCH`, `DELETE` sur `…/{perimeter}`, `GET …/{perimeter}/automatic` (règles et routes que le Perimeter donne). `If-Match` et `dry_run` comme pour les autres objets. `default` (0) existe dans chaque Enclave, vide et en lecture seule.
+- **Refusés** par l'API, puis par root à chaque relevé (`Site.Check`) : tunnel ou interface inconnus, interface dans la table de l'Enclave, réseau non connecté, réseau distant qui recouvre une plage réservée, un réseau de la même interface ou un autre Perimeter, toutes les adresses, identités qui se recouvrent, ICMP avec des ports, plus de 2 000 règles. Un adressage qui casserait un Perimeter est refusé (`409 conflict`).
+- **Règles** : ancre `cloison/enclaves/2/perimeters/<id>`. Le service se contrôle à l'entrée ; la sortie n'admet que ce qui est entré par l'autre côté du même Perimeter (`received-on`). États liés à leur interface. La traduction se fait sur l'interface locale.
+- **Adresses de l'appliance** : refusées avant tout Perimeter, depuis un réseau local comme depuis un tunnel, et sous l'identité traduite aussi.
+- **Changement** : règles retirées, connexions de ce Perimeter coupées, routes, règles nouvelles. Nom et description ne coupent rien. Application dans la minute, `status.application` : `pending`, `applied`, `failed` (cause dans `detail`, réessayée).
+- **Échec** : un Perimeter refusé, ou qui ne s'applique pas, est fermé ; les autres restent. Liste des tunnels illisible : tous sont fermés. Une règle ou une route en trop ou en moins est réparée dans la minute, avec l'alerte `perimeter.drift` pour les règles.
+- **CLI** : `cloison perimeter list|show|rules|create|set|delete` ; `cloison perimeter -h`.
+- **Audit** : `network.perimeter.changed`, `….refused`, `perimeter.applied`, `perimeter.closed`, alertes `perimeter.failed`, `perimeter.drift`, `perimeters.tunnels.unreadable`.
+
 ## cloison-relayd : relais L4 de mgmt (#20)
 
 Seule voie réseau vers l'API (ADR-0025 § 5). Il ne déchiffre rien, ne garde aucun état ni secret, et n'authentifie personne.

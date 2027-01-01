@@ -287,6 +287,10 @@ func (a *app) rules(ctx context.Context, token string) error {
 	if all == nil {
 		return errors.New("règles inconnues de l'API : rien de publié depuis le démarrage")
 	}
+	return a.printRules(all)
+}
+
+func (a *app) printRules(all []apiclient.Rule) error {
 	for _, r := range all {
 		on := ""
 		if r.Interface != "" {
@@ -434,6 +438,9 @@ func (a *app) printInterface(i apiclient.Interface) error {
 			table = strconv.Itoa(*i.Status.FIB) + ", propre à l'interface"
 		}
 		_, err = fmt.Fprintf(a.Stdout, "Table     : %s\n", table)
+		if err == nil && len(i.Status.Perimeters) > 0 {
+			_, err = fmt.Fprintf(a.Stdout, "Perimeters: %s\n", names(i.Status.Perimeters))
+		}
 	}
 	return err
 }

@@ -39,9 +39,9 @@ import (
 	"github.com/Cloison-OS/cloisonos/internal/apiv0"
 )
 
-// MaxBody borne le corps des réponses lues ; une page d'interfaces chargées
-// d'adresses peut dépasser 64 Kio.
-const MaxBody = 1 << 20
+// MaxBody borne le corps des réponses lues : une page de Perimeters, ou les règles de l'un
+// d'eux, peut dépasser 1 Mio.
+const MaxBody = 4 << 20
 
 // ErrPin signale une racine dont l'empreinte n'est pas celle épinglée, ou une
 // API qui ne présente pas de racine.
@@ -226,6 +226,8 @@ type Interface struct {
 			Code   string `json:"code"`
 			Detail string `json:"detail"`
 		} `json:"warnings"`
+		FIB        *int     `json:"fib"` // nil comme Spec
+		Perimeters []string `json:"perimeters"`
 		// Addressing : dernier changement d'adressage ; nil comme Spec.
 		Addressing *struct {
 			State    string    `json:"state"` // pending, applied, unconfirmed, reverted
@@ -502,7 +504,7 @@ func (c *Client) do(ctx context.Context, method, path, token string, in any, wan
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	if method == http.MethodPatch {
+	if method == http.MethodPatch || (method == http.MethodDelete && path != apiv0.PathSession) {
 		req.Header.Set("If-Match", c.etag)
 	}
 	req.Header.Set("Accept", "application/json, "+apiv0.ProblemType)
@@ -662,6 +664,10 @@ func (c *Client) patchInterface(ctx context.Context, token, ref string, in any, 
 // patch lit l'objet, puis le modifie : une autre modification entre les deux est refusée
 // par l'API (412).
 func (c *Client) patch(ctx context.Context, path, token string, in any, dry bool, out any) ([]byte, error) {
+	return c.write(ctx, http.MethodPatch, path, token, in, dry, out)
+}
+
+func (c *Client) write(ctx context.Context, method, path, token string, in any, dry bool, out any) ([]byte, error) {
 	if _, err := c.do(ctx, http.MethodGet, path, token, nil, http.StatusOK); err != nil {
 		return nil, err
 	}
@@ -669,8 +675,8 @@ func (c *Client) patch(ctx context.Context, path, token string, in any, dry bool
 	if dry {
 		target += "?dry_run=true"
 	}
-	raw, err := c.do(ctx, http.MethodPatch, target, token, in, http.StatusOK)
-	if err != nil {
+	raw, err := c.do(ctx, method, target, token, in, http.StatusOK, http.StatusNoContent)
+	if err != nil || raw == nil {
 		return nil, err
 	}
 	if err := json.Unmarshal(raw, out); err != nil {

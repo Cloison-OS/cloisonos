@@ -37,6 +37,9 @@ const (
 	PathAliases          = PathEnclaves + "/{enclave}/aliases"
 	PathAlias            = PathAliases + "/{alias}"
 	PathEnclave          = PathEnclaves + "/{enclave}"
+	PathPerimeters       = PathEnclaves + "/{enclave}/perimeters"
+	PathPerimeter        = PathPerimeters + "/{perimeter}"
+	PathPerimeterAuto    = PathPerimeter + "/automatic"
 	PathInterfaces       = "/interfaces"
 	PathInterface        = PathInterfaces + "/{interface}"
 	PathOpenAPI          = "/openapi.json"
@@ -126,10 +129,13 @@ var catalog = []struct {
 	{CodeInvalidToken, http.StatusUnauthorized, "Session inconnue, expirée ou fermée (WWW-Authenticate avec error=\"invalid_token\" ; par cookie : cookie effacé)."},
 	{CodeAuthenticationFailed, http.StatusUnauthorized, "Identifiants refusés ; le motif n'est jamais dit (réponse indistincte, délai plancher)."},
 	{CodeCSRFFailed, http.StatusForbidden, "Écriture par cookie sans jeton anti-CSRF valable (CloisonOS-API-CSRF-Token)."},
-	{CodeReadOnly, http.StatusForbidden, "Objet en lecture seule : alias RFC_… ou calculé, alias de system désigné par une autre Enclave, cases d'un lien entre Enclaves."},
+	{CodeReadOnly, http.StatusForbidden, "Objet en lecture seule : alias RFC_… ou calculé, alias de system désigné par une autre Enclave, lien entre Enclaves, Perimeter default, tout Perimeter de mgmt et de system."},
 	{CodeNotFound, http.StatusNotFound, "Route ou objet inconnu (générique)."},
 	{CodeMethodNotAllowed, http.StatusMethodNotAllowed, "Méthode non admise sur une route connue (générique, en-tête Allow)."},
 	{CodeConfirmationRefused, http.StatusConflict, "Rien à confirmer, délai passé, ou connexion qui n'arrive pas par la nouvelle adresse de l'interface."},
+	{CodeAlreadyExists, http.StatusConflict, "Nom ou identifiant déjà pris dans l'Enclave (errors[].pointer)."},
+	{CodeConflict, http.StatusConflict, "Recouvrement ou incompatibilité avec un autre objet, que nomme errors[].detail (errors[].pointer)."},
+	{CodeLimitExceeded, http.StatusConflict, "Plafond d'objets ou de règles atteint."},
 	{CodePreconditionFailed, http.StatusPreconditionFailed, "Objet modifié depuis sa lecture : If-Match ne porte pas son ETag. Relire, puis recommencer."},
 	{CodePayloadTooLarge, http.StatusRequestEntityTooLarge, "Corps au-delà de sa limite (max_bytes : la limite dépassée)."},
 	{CodeUnsupportedMediaType, http.StatusUnsupportedMediaType, "Corps d'un autre type que application/json (seul paramètre toléré : charset=utf-8)."},
@@ -168,6 +174,9 @@ const (
 	CodeNotFound             = "not_found"              // 404
 	CodeMethodNotAllowed     = "method_not_allowed"     // 405, avec Allow
 	CodeConfirmationRefused  = "confirmation_refused"   // 409 : changement d'adresse non confirmable
+	CodeAlreadyExists        = "already_exists"         // 409 : nom ou identifiant pris
+	CodeConflict             = "conflict"               // 409 : incompatible avec un autre objet
+	CodeLimitExceeded        = "limit_exceeded"         // 409 : plafond atteint
 	CodePreconditionFailed   = "precondition_failed"    // 412 : objet modifié depuis sa lecture
 	CodePayloadTooLarge      = "payload_too_large"      // 413, avec max_bytes : corps au-delà de la limite
 	CodeUnsupportedMediaType = "unsupported_media_type" // 415 : application/json attendu

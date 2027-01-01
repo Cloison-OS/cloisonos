@@ -146,6 +146,10 @@ type InterfaceStatus struct {
 	// Application et Warnings : comme Interface.Spec.
 	Application *Application `json:"application,omitempty"`
 	Warnings    []Warning    `json:"warnings,omitempty"`
+	// FIB : table de routage ; nil comme Addressing.
+	FIB *int `json:"fib,omitempty"`
+	// Perimeters : noms de ceux qui l'exposent ; absent s'il n'y en a pas.
+	Perimeters []string `json:"perimeters,omitempty"`
 	// Addressing : comme Interface.Spec.
 	Addressing *AddressingStatus `json:"addressing,omitempty"`
 }

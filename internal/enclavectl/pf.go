@@ -57,6 +57,8 @@ const (
 	OriginTime     Origin = "time"     // NTS et NTP (ADR-0030)
 	OriginClass    Origin = "class"    // classes d'adresses de l'interface (ADR-0037)
 	OriginTunnels  Origin = "tunnels"  // point d'appel des tunnels (ADR-0034)
+	// OriginPerimeters : point d'appel des Perimeters, et ce qu'aucun n'ouvre (ADR-0005).
+	OriginPerimeters Origin = "perimeters"
 )
 
 // Rule est une règle du jeu principal : son texte, d'où elle vient et pourquoi elle est là.
@@ -150,6 +152,11 @@ func (p *plan) ruleset(e *enclave, pol *netclass.Policy, anchors int) *Ruleset {
 		fmt.Sprintf("set limit { states 100000, src-nodes 10000, frags 5000, table-entries 200000, anchors %d, eth-anchors 16 }", anchors),
 	}}
 
+	if e.Name == enclavestate.Edge {
+		// Sans réassemblage, un fragment échapperait aux ports et à la traduction.
+		r.Options = append(r.Options, "set reassemble yes")
+	}
+
 	r.add(SectionFilter, OriginBase, "", "Refus par défaut, dans les deux sens.", "block drop all")
 	// 1. Règles indispensables.
 	for _, pt := range e.Ports {
@@ -181,6 +188,27 @@ func (p *plan) ruleset(e *enclave, pol *netclass.Policy, anchors int) *Ruleset {
 				`block in log quick on %s from <%s> to any label "class:%s:%s"`, pt.Name, t.Name, pt.Name, c)
 		}
 	}
+	// Perimeters : rien de ce qu'ils ouvrent n'atteint l'appliance elle-même.
+	if e.Name == enclavestate.Edge {
+		guarded := []string{"ipsec"} // groupe de toutes les interfaces de tunnel
+		for _, pt := range e.Ports {
+			if pt.FIB != 0 {
+				guarded = append(guarded, pt.Name)
+			}
+		}
+		for _, n := range guarded {
+			r.add(SectionFilter, OriginPerimeters, n, "Adresses de l'appliance : aucun Perimeter n'y mène.",
+				`block in log quick on %s from any to (self) label "perimeter:0:appliance"`, n)
+		}
+		r.add(SectionFilter, OriginPerimeters, "", "Règles des Perimeters, chacune dans l'ancre du sien.", "anchor %q", netclass.PerimetersAnchor(e.ID)+"/*")
+	}
+	// Une interface qui a sa table de routage ne porte rien d'autre : ni flux de la plateforme,
+	// ni paquet d'un tunnel hors Perimeter.
+	for _, pt := range e.Ports {
+		if pt.FIB != 0 {
+			r.add(SectionFilter, OriginBase, pt.Name, "Réseau local : rien n'y passe sans une règle qui le nomme.", "block drop quick on %s all", pt.Name)
+		}
+	}
 	// 3. Tunnels.
 	if e.Name == enclavestate.Edge {
 		calls := tunnelrules.Enclave{ID: e.ID}.TunnelsAnchor() + "/*"
@@ -190,7 +218,7 @@ func (p *plan) ruleset(e *enclave, pol *netclass.Policy, anchors int) *Ruleset {
 		// l'interface, hors lien local ; sans lui, pf alterne entre toutes. Leur ordre est tenu
 		// par applyEnclave et restoreAddrs.
 		const nat = "Les adresses du lien entre Enclaves ne sortent jamais : la première de l'interface les remplace."
-		for _, pt := range e.Ports {
+		for _, pt := range e.shared() {
 			if pt.v4() {
 				r.add(SectionNAT, OriginLink, pt.Name, nat, "nat on %s inet from %s to any -> (%s:0)", pt.Name, linkMgmt4.Addr(), pt.Name)
 			}
@@ -307,7 +335,7 @@ func (p *plan) pfEdge(r *Ruleset, e *enclave) {
 		for _, s := range services {
 			for _, l := range s.lines(v6) {
 				r.pass(s.origin, linkEdge, s.name+" de la plateforme, reçu de mgmt.", "in quick on %s %s", linkEdge, fmt.Sprintf(l, linkSource(v6)))
-				for _, pt := range e.Ports {
+				for _, pt := range e.shared() {
 					if (v6 && pt.v6()) || (!v6 && pt.v4()) {
 						r.pass(s.origin, pt.Name, s.name+" de la plateforme, vers ses seuls serveurs.", "out quick on %s %s", pt.Name, fmt.Sprintf(l, "("+pt.Name+")"))
 					}

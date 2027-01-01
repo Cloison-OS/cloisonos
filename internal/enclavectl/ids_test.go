@@ -111,7 +111,7 @@ func TestIdentitiesUnknownInstance(t *testing.T) {
 
 func TestNewUUID(t *testing.T) {
 	now := time.UnixMilli(0x019b59e82c41)
-	a, b := newUUID(now), newUUID(now)
+	a, b := naming.NewUUID(now), naming.NewUUID(now)
 	if !enclavestate.ValidUUID(a) || a == b || !strings.HasPrefix(a, "019b59e8-2c41-7") {
 		t.Errorf("%s %s", a, b)
 	}

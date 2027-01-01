@@ -71,24 +71,45 @@ type AddressingRefusal struct{ Pointer, Detail string }
 
 func (r *AddressingRefusal) Error() string { return r.Pointer + " : " + r.Detail }
 
-// Scope est la portée d'un contrôle entre interfaces : ce qui a sa propre table de routage.
-// Aujourd'hui l'Enclave. Les Perimeters, qui auront chacun la leur, s'ajouteront ici ; seules
-// les fonctions de Scope décident de ce qui est admis entre deux portées.
+// OwnFIB dit si une interface a sa propre table de routage (ADR-0005, A54) : adressée, hors de
+// mgmt et de system, sans passerelle. Un bail peut en donner une, et son réseau n'est pas connu
+// d'avance : une interface en DHCP reste dans la table de l'Enclave.
+func (a Addressing) OwnFIB(enclave uint32) bool {
+	return enclave > mgmtID && !a.IPv4.DHCP && a.IPv4.Gateway == "" && a.IPv6.Gateway == "" &&
+		len(a.IPv4.Addresses)+len(a.IPv6.Addresses) > 0
+}
+
+// Scope rend la portée d'une interface ainsi adressée.
+func (a Addressing) Scope(enclave uint32, name string) Scope {
+	if !a.OwnFIB(enclave) {
+		name = ""
+	}
+	return Scope{Enclave: enclave, LAN: name}
+}
+
+// Scope est la portée d'un contrôle entre interfaces : une table de routage. Seules les
+// fonctions de Scope décident de ce qui est admis entre deux portées.
 type Scope struct {
 	Enclave uint32
+	LAN     string // interface qui a sa propre table ; vide : table de l'Enclave
+}
+
+// separate dit si deux interfaces d'une même Enclave ont chacune leur table.
+func (s Scope) separate(o Scope) bool {
+	return s.Enclave == o.Enclave && s.LAN != "" && o.LAN != "" && s.LAN != o.LAN
 }
 
 // overlapRefused dit si deux interfaces ne peuvent pas porter des réseaux qui se recouvrent.
 // Entre deux Enclaves, c'est admis avec un avertissement (piles réseau séparées ;
 // une appliance peut avoir ses deux cartes sur le même réseau).
-func (s Scope) overlapRefused(o Scope) bool { return s == o }
+func (s Scope) overlapRefused(o Scope) bool { return s.Enclave == o.Enclave && !s.separate(o) }
 
 // sameAddressRefused dit si deux interfaces ne peuvent pas porter la même adresse : jamais
-// dans une même appliance, tant qu'une portée est une Enclave.
-func (s Scope) sameAddressRefused(Scope) bool { return true }
+// dans une même appliance, sauf si chacune a sa table dans la même Enclave.
+func (s Scope) sameAddressRefused(o Scope) bool { return !s.separate(o) }
 
 // gatewayShared dit si deux interfaces se partagent une passerelle par famille.
-func (s Scope) gatewayShared(o Scope) bool { return s == o }
+func (s Scope) gatewayShared(o Scope) bool { return s.Enclave == o.Enclave }
 
 // Neighbor est une autre interface de l'appliance, telle qu'un contrôle la voit.
 type Neighbor struct {
@@ -223,12 +244,13 @@ func last4(p netip.Prefix) netip.Addr {
 	return netip.AddrFrom4(b)
 }
 
-// Check ajoute à Valid ce qui dépend de l'appliance : la portée de l'interface et les autres
-// interfaces.
-func (a Addressing) Check(scope Scope, others []Neighbor) error {
+// Check ajoute à Valid ce qui dépend de l'appliance : l'Enclave de l'interface name et les
+// autres interfaces.
+func (a Addressing) Check(enclave uint32, name string, others []Neighbor) error {
 	if err := a.Valid(); err != nil {
 		return err
 	}
+	scope := a.Scope(enclave, name)
 	if scope.Enclave == mgmtID && !a.IPv4.DHCP && len(a.IPv4.Addresses)+len(a.IPv6.Addresses) == 0 {
 		return &AddressingRefusal{"/ipv4", "interface d'administration sans aucune adresse"}
 	}
@@ -266,11 +288,11 @@ func (a Addressing) Check(scope Scope, others []Neighbor) error {
 	return nil
 }
 
-// Overlapping rend les interfaces d'une autre portée dont un réseau recouvre l'un des siens.
+// Overlapping rend les interfaces d'une autre Enclave dont un réseau recouvre l'un des siens.
 func Overlapping(self Neighbor, others []Neighbor) []string {
 	var out []string
 	for _, o := range others {
-		if !self.Scope.overlapRefused(o.Scope) && slices.ContainsFunc(self.Addresses, func(p netip.Prefix) bool {
+		if self.Scope.Enclave != o.Scope.Enclave && slices.ContainsFunc(self.Addresses, func(p netip.Prefix) bool {
 			return !p.Addr().IsLinkLocalUnicast() && slices.ContainsFunc(o.Addresses, p.Overlaps)
 		}) {
 			out = append(out, o.Name)

@@ -73,8 +73,30 @@ func TestAddressingCheck(t *testing.T) {
 		{v4("", "10.0.3.9/24"), 2, ""},                   // autre Enclave : avertissement
 		{v4("198.51.100.1", "198.51.100.7/24"), 2, "/ipv4/gateway"}, {v6("fe80::1", "fd12::7/64"), 1, "/ipv6/gateway"}, {v6("fe80::1", "fd12::7/64"), 2, ""},
 	} {
-		if err := c.a.Check(Scope{Enclave: c.enclave}, others); pointer(err) != c.at || (err == nil) != (c.at == "") {
+		if err := c.a.Check(c.enclave, "vtnet2", others); pointer(err) != c.at || (err == nil) != (c.at == "") {
 			t.Errorf("Enclave %d, %+v : %v", c.enclave, c.a, err)
+		}
+	}
+	// Deux réseaux locaux d'edge ont chacun leur table : même plage, même adresse. Une
+	// passerelle, un bail ou l'absence d'adresse ramène dans celle de l'Enclave.
+	lan := v4("", "172.16.0.1/24")
+	others = append(others, Neighbor{Name: "vtnet3", Scope: lan.Scope(2, "vtnet3"), Addresses: lan.Prefixes()})
+	for _, c := range []struct {
+		a       Addressing
+		enclave uint32
+		at      string
+	}{
+		{lan, 2, ""}, {v4("", "172.16.0.9/16"), 2, ""}, {v4("172.16.0.2", "172.16.0.1/24"), 2, "/ipv4/addresses/0"},
+		{Addressing{IPv4: IPv4{DHCP: true, Addresses: []string{"172.16.0.9/24"}}}, 2, "/ipv4/addresses/0"},
+		{v4("", "172.16.0.9/24"), 1, ""}, {lan, 1, "/ipv4/addresses/0"}, // avertissement ; adresse en double
+	} {
+		if err := c.a.Check(c.enclave, "vtnet2", others); pointer(err) != c.at || (err == nil) != (c.at == "") {
+			t.Errorf("Enclave %d, %+v : %v", c.enclave, c.a, err)
+		}
+	}
+	for enclave, own := range map[uint32]bool{0: false, 1: false, 2: true, 3: true} {
+		if lan.OwnFIB(enclave) != own || (Addressing{}).OwnFIB(enclave) || v6("fe80::1", "fd12::7/64").OwnFIB(enclave) {
+			t.Errorf("Enclave %d : table", enclave)
 		}
 	}
 	self := Neighbor{Name: "vtnet2", Scope: Scope{Enclave: 2}, Addresses: []netip.Prefix{netip.MustParsePrefix("10.0.0.9/16"), netip.MustParsePrefix("fe80::2/64")}}

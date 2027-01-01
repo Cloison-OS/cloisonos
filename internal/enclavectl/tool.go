@@ -96,6 +96,8 @@ type Tool struct {
 	// Restart : services rc relancés par Refresh quand les adresses d'administration
 	// changent (certificat, écoute du relais).
 	Restart []string
+	// Tunnels rend les tunnels que les Perimeters peuvent citer ; nil : aucun.
+	Tunnels func() ([]netclass.Tunnel, error)
 
 	// Remplaçables dans les essais.
 	Exec       func(ctx context.Context, c Command) ([]byte, error)
@@ -169,11 +171,14 @@ func SystemExec(ctx context.Context, c Command) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
-// limited garde au plus maxProbe octets et un de plus, puis jette la suite.
+// maxOutput borne la sortie d'une commande : les règles d'un Perimeter et leurs compteurs.
+const maxOutput = 2 << 20
+
+// limited garde au plus maxOutput octets et un de plus, puis jette la suite.
 type limited struct{ bytes.Buffer }
 
 func (l *limited) Write(p []byte) (int, error) {
-	if room := maxProbe + 1 - l.Len(); room > 0 {
+	if room := maxOutput + 1 - l.Len(); room > 0 {
 		l.Buffer.Write(p[:min(room, len(p))])
 	}
 	return len(p), nil
@@ -350,6 +355,10 @@ func (t *Tool) create(ctx context.Context) error {
 		}
 	}
 	if err := t.devfsRules(ctx); err != nil {
+		return err
+	}
+	// Une interface garde sa table en changeant de pile réseau : l'hôte en a autant que edge.
+	if err := t.run(ctx, "/sbin/sysctl", "net.fibs="+strconv.Itoa(fibs)); err != nil {
 		return err
 	}
 	for _, e := range p.enclaves() {
@@ -658,11 +667,14 @@ func placeholder(path string) error {
 	return l.Close()
 }
 
-// moveInterfaces donne à la jail son bout du lien et ses interfaces, non montées.
+// moveInterfaces donne à la jail son bout du lien et ses interfaces, non montées, dans la
+// première table de routage, la seule que toute Enclave possède.
 func (t *Tool) moveInterfaces(ctx context.Context, e *enclave) error {
 	for _, n := range e.names() {
-		if err := t.run(ctx, "/sbin/ifconfig", n, "down"); err != nil {
-			return err
+		for _, set := range [][]string{{"down"}, {"fib", "0"}} {
+			if err := t.run(ctx, append([]string{"/sbin/ifconfig", n}, set...)...); err != nil {
+				return err
+			}
 		}
 		if err := t.run(ctx, "/sbin/ifconfig", n, "vnet", e.Name); err != nil {
 			return err
@@ -692,6 +704,11 @@ func (t *Tool) linkUp(ctx context.Context, e *enclave) error {
 func (t *Tool) address(ctx context.Context, p *plan, e *enclave) error {
 	for _, pt := range e.Ports {
 		ifc := ifconfigIn(e.Name, pt.Name)
+		if pt.FIB != 0 {
+			if err := t.run(ctx, append(ifc, "fib", strconv.Itoa(pt.FIB))...); err != nil {
+				return err
+			}
+		}
 		if pt.MTU != 0 {
 			if err := t.run(ctx, append(ifc, "mtu", strconv.Itoa(pt.MTU))...); err != nil {
 				return err
@@ -736,7 +753,7 @@ func family(v6 bool) string {
 }
 
 func (t *Tool) addRoute(ctx context.Context, encl string, r route) error {
-	if err := t.run(ctx, routeIn(encl, "add", family(r.v6), r.to, r.via)...); err != nil {
+	if err := t.run(ctx, routeIn(encl, r.args("add")...)...); err != nil {
 		return fmt.Errorf("route %s par %s : %w", r.to, r.via, err)
 	}
 	return nil
@@ -921,7 +938,7 @@ func (t *Tool) observe(ctx context.Context, old *enclavestate.File) error {
 		return err
 	}
 	if p != nil {
-		if err := t.publish(p, st); err != nil {
+		if err := t.publish(ctx, p, st); err != nil {
 			return err
 		}
 	}
@@ -934,8 +951,9 @@ func (t *Tool) networkFile() string {
 }
 
 // publish écrit pour l'API la configuration en vigueur, les cases déclarées, l'adressage et
-// les règles des Enclaves en place, dans l'ordre d'évaluation.
-func (t *Tool) publish(p *plan, st *enclavestate.File) error {
+// les règles des Enclaves en place, dans l'ordre d'évaluation. Il met d'abord les Perimeters en
+// place d'après ce même contenu : l'API et pf partent des mêmes adresses.
+func (t *Tool) publish(ctx context.Context, p *plan, st *enclavestate.File) error {
 	af, err := cinit.LoadAssignments(t.StateDir)
 	if err != nil {
 		return err
@@ -945,9 +963,9 @@ func (t *Tool) publish(p *plan, st *enclavestate.File) error {
 		Interfaces: []enclavestate.NetworkInterface{}, Rules: []enclavestate.Rule{}}
 	for _, e := range []*enclave{&p.Mgmt, &p.Edge} {
 		for _, pt := range e.Ports {
-			i := enclavestate.NetworkInterface{Name: pt.Name, Enclave: e.ID, Declared: pt.Declared, Addressing: addressing(af, l, pt.Name, e.Name)}
+			i := enclavestate.NetworkInterface{Name: pt.Name, Enclave: e.ID, Declared: pt.Declared, FIB: pt.FIB, Addressing: addressing(af, l, pt.Name, e.Name)}
 			if o := observed(st, e.Name, pt.Name); o != nil {
-				i.Addresses = o.Addresses
+				i.UUID, i.Addresses = o.UUID, o.Addresses
 			}
 			n.Interfaces = append(n.Interfaces, i)
 		}
@@ -964,6 +982,7 @@ func (t *Tool) publish(p *plan, st *enclavestate.File) error {
 			}
 		}
 	}
+	t.perimeters(ctx, p, st, n)
 	return enclavestate.WriteNetwork(t.networkFile(), n)
 }
 
@@ -1080,7 +1099,9 @@ func (t *Tool) Down(ctx context.Context) error {
 // teardown rend les interfaces à l'hôte, arrête les jails, détruit le lien et démonte
 // tout. Sans effet s'il n'y a rien. mgmt d'abord : l'administration ferme la première.
 func (t *Tool) teardown(ctx context.Context) error {
-	t.changed(notedAdmin, "") // rien à garder d'une Enclave défaite
+	// Rien à garder d'une Enclave défaite.
+	t.changed(notedAdmin, "")
+	t.forgetPerimeters()
 	var errs []error
 	for _, name := range []string{enclavestate.Mgmt, enclavestate.Edge} {
 		if _, err := t.JailID(name); err != nil {

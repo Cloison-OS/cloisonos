@@ -35,6 +35,10 @@
       "description": "Alias de la plateforme, cases (ADR-0037) et adressage des interfaces."
     },
     {
+      "name": "perimeters",
+      "description": "Perimeters : qui joint quoi, par quel tunnel et par quels services (ADR-0005)."
+    },
+    {
       "name": "automatic",
       "description": "Objets automatiques en lecture seule (ADR-0034)."
     },
@@ -804,7 +808,7 @@
             }
           },
           "403": {
-            "description": "csrf_failed : Écriture par cookie sans jeton anti-CSRF valable (CloisonOS-API-CSRF-Token). read_only : Objet en lecture seule : alias RFC_… ou calculé, alias de system désigné par une autre Enclave, cases d'un lien entre Enclaves.",
+            "description": "csrf_failed : Écriture par cookie sans jeton anti-CSRF valable (CloisonOS-API-CSRF-Token). read_only : Objet en lecture seule : alias RFC_… ou calculé, alias de system désigné par une autre Enclave, lien entre Enclaves, Perimeter default, tout Perimeter de mgmt et de system.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1029,6 +1033,1316 @@
                   "oneOf": [
                     {
                       "$ref": "#/components/schemas/Problem.enclaves_unavailable"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.not_initialized"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "cookie": []
+          }
+        ]
+      }
+    },
+    "/enclaves/{enclave}/perimeters": {
+      "get": {
+        "operationId": "listPerimeters",
+        "summary": "Perimeters d'une Enclave",
+        "description": "Triés par identifiant. default (0) existe toujours : en lecture seule, il dit que tout est refusé.",
+        "tags": [
+          "perimeters"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/enclave"
+          },
+          {
+            "$ref": "#/components/parameters/limit"
+          },
+          {
+            "$ref": "#/components/parameters/cursor"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Perimeters.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PerimeterList"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_parameter : Paramètre de requête non admis par la route, répété, ou de valeur invalide (errors[].parameter). invalid_header : En-tête CloisonOS-* qu'un client n'a pas à envoyer, ou répété (errors[].parameter : son nom, jamais sa valeur). invalid_reference : Désignation illisible : ni nom valide, ni UUID, ni identifiant dans ses bornes (errors[].parameter). reserved_name : Mot réservé employé comme nom ou désignation (errors[].parameter).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_parameter"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_header"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_reference"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.reserved_name"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated : Aucune session présentée (WWW-Authenticate). invalid_token : Session inconnue, expirée ou fermée (WWW-Authenticate avec error=\"invalid_token\" ; par cookie : cookie effacé).",
+            "headers": {
+              "Set-Cookie": {
+                "$ref": "#/components/headers/Set-Cookie",
+                "description": "Avec invalid_token."
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate",
+                "description": "Avec invalid_token, unauthenticated."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.unauthenticated"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_token"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found : Route ou objet inconnu (générique).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.not_found"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "payload_too_large : Corps au-delà de sa limite (max_bytes : la limite dépassée).",
+            "headers": {
+              "Connection": {
+                "$ref": "#/components/headers/Connection",
+                "description": "Avec payload_too_large."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.payload_too_large"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "enclaves_unavailable : État des Enclaves absent (image sans Enclaves, ou création pas encore passée depuis le démarrage), illisible, invalide ou sans l'UUID demandé : l'API ne peut pas répondre. config_unavailable : Configuration réseau indisponible, ou non enregistrée : rien n'a été modifié. not_initialized : Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After).",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After",
+                "description": "Avec not_initialized."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.enclaves_unavailable"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.config_unavailable"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.not_initialized"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "cookie": []
+          }
+        ]
+      },
+      "post": {
+        "operationId": "createPerimeter",
+        "summary": "Créer un Perimeter",
+        "description": "mgmt et system n'ont que default : 403 read_only. Enregistré d'un bloc, puis contrôlé de nouveau et appliqué dans la minute (status.application). Un changement qui touche le trafic coupe les connexions de ce Perimeter, pas celles des autres. 400 : le corps est fautif à lui seul ; 409 : il se heurte à un autre objet. ?dry_run=true contrôle tout sans rien écrire.",
+        "tags": [
+          "perimeters"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/enclave"
+          },
+          {
+            "$ref": "#/components/parameters/dry_run"
+          }
+        ],
+        "requestBody": {
+          "description": "Objet JSON, 65536 octets au plus (413 au-delà).",
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PerimeterCreate"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Essai (dry_run) : admis, rien n'est écrit.",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Perimeter"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "Perimeter créé.",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              },
+              "Location": {
+                "$ref": "#/components/headers/Location"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Perimeter"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_body : Corps refusé par l'analyse stricte (ADR-0041) : JSON mal formé ou vide, UTF-8 invalide, octet nul, clé en double, champ inconnu ou interdit, nombre hors des entiers sûrs, racine qui n'est pas un objet, donnée après elle, profondeur ou nombre d'éléments dépassés (errors[].pointer : le champ, s'il est connu). invalid_field : Valeur d'un champ refusée par le schéma de la route : type, null, longueur, motif, énumération, borne, ou champ obligatoire absent (errors[].pointer, jamais la valeur). invalid_parameter : Paramètre de requête non admis par la route, répété, ou de valeur invalide (errors[].parameter). invalid_header : En-tête CloisonOS-* qu'un client n'a pas à envoyer, ou répété (errors[].parameter : son nom, jamais sa valeur). invalid_reference : Désignation illisible : ni nom valide, ni UUID, ni identifiant dans ses bornes (errors[].parameter). reserved_name : Mot réservé employé comme nom ou désignation (errors[].parameter).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_body"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_field"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_parameter"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_header"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_reference"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.reserved_name"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated : Aucune session présentée (WWW-Authenticate). invalid_token : Session inconnue, expirée ou fermée (WWW-Authenticate avec error=\"invalid_token\" ; par cookie : cookie effacé).",
+            "headers": {
+              "Set-Cookie": {
+                "$ref": "#/components/headers/Set-Cookie",
+                "description": "Avec invalid_token."
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate",
+                "description": "Avec invalid_token, unauthenticated."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.unauthenticated"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_token"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "csrf_failed : Écriture par cookie sans jeton anti-CSRF valable (CloisonOS-API-CSRF-Token). read_only : Objet en lecture seule : alias RFC_… ou calculé, alias de system désigné par une autre Enclave, lien entre Enclaves, Perimeter default, tout Perimeter de mgmt et de system.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.csrf_failed"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.read_only"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found : Route ou objet inconnu (générique).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.not_found"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "already_exists : Nom ou identifiant déjà pris dans l'Enclave (errors[].pointer). conflict : Recouvrement ou incompatibilité avec un autre objet, que nomme errors[].detail (errors[].pointer). limit_exceeded : Plafond d'objets ou de règles atteint.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.already_exists"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.conflict"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.limit_exceeded"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "payload_too_large : Corps au-delà de sa limite (max_bytes : la limite dépassée).",
+            "headers": {
+              "Connection": {
+                "$ref": "#/components/headers/Connection",
+                "description": "Avec payload_too_large."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.payload_too_large"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "unsupported_media_type : Corps d'un autre type que application/json (seul paramètre toléré : charset=utf-8).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.unsupported_media_type"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "enclaves_unavailable : État des Enclaves absent (image sans Enclaves, ou création pas encore passée depuis le démarrage), illisible, invalide ou sans l'UUID demandé : l'API ne peut pas répondre. config_unavailable : Configuration réseau indisponible, ou non enregistrée : rien n'a été modifié. not_initialized : Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After).",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After",
+                "description": "Avec not_initialized."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.enclaves_unavailable"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.config_unavailable"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.not_initialized"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "cookie": [],
+            "csrf": []
+          }
+        ],
+        "x-cloison-max-body": 65536
+      }
+    },
+    "/enclaves/{enclave}/perimeters/{perimeter}": {
+      "get": {
+        "operationId": "getPerimeter",
+        "summary": "Un Perimeter",
+        "description": "Tunnels et interfaces y sont rendus par leur nom.",
+        "tags": [
+          "perimeters"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/enclave"
+          },
+          {
+            "$ref": "#/components/parameters/perimeter"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Perimeter ; ETag, sauf pour default.",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Perimeter"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_parameter : Paramètre de requête non admis par la route, répété, ou de valeur invalide (errors[].parameter). invalid_header : En-tête CloisonOS-* qu'un client n'a pas à envoyer, ou répété (errors[].parameter : son nom, jamais sa valeur). invalid_reference : Désignation illisible : ni nom valide, ni UUID, ni identifiant dans ses bornes (errors[].parameter). reserved_name : Mot réservé employé comme nom ou désignation (errors[].parameter).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_parameter"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_header"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_reference"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.reserved_name"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated : Aucune session présentée (WWW-Authenticate). invalid_token : Session inconnue, expirée ou fermée (WWW-Authenticate avec error=\"invalid_token\" ; par cookie : cookie effacé).",
+            "headers": {
+              "Set-Cookie": {
+                "$ref": "#/components/headers/Set-Cookie",
+                "description": "Avec invalid_token."
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate",
+                "description": "Avec invalid_token, unauthenticated."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.unauthenticated"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_token"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found : Route ou objet inconnu (générique).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.not_found"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "payload_too_large : Corps au-delà de sa limite (max_bytes : la limite dépassée).",
+            "headers": {
+              "Connection": {
+                "$ref": "#/components/headers/Connection",
+                "description": "Avec payload_too_large."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.payload_too_large"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "enclaves_unavailable : État des Enclaves absent (image sans Enclaves, ou création pas encore passée depuis le démarrage), illisible, invalide ou sans l'UUID demandé : l'API ne peut pas répondre. config_unavailable : Configuration réseau indisponible, ou non enregistrée : rien n'a été modifié. not_initialized : Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After).",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After",
+                "description": "Avec not_initialized."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.enclaves_unavailable"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.config_unavailable"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.not_initialized"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "cookie": []
+          }
+        ]
+      },
+      "put": {
+        "operationId": "replacePerimeter",
+        "summary": "Remplacer un Perimeter",
+        "description": "Comme PATCH, avec le nom et toute la déclaration : voie des automates. Un corps identique ne change rien. Enregistré d'un bloc, puis contrôlé de nouveau et appliqué dans la minute (status.application). Un changement qui touche le trafic coupe les connexions de ce Perimeter, pas celles des autres. 400 : le corps est fautif à lui seul ; 409 : il se heurte à un autre objet. ?dry_run=true contrôle tout sans rien écrire.",
+        "tags": [
+          "perimeters"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/enclave"
+          },
+          {
+            "$ref": "#/components/parameters/perimeter"
+          },
+          {
+            "$ref": "#/components/parameters/dry_run"
+          },
+          {
+            "$ref": "#/components/parameters/If-Match"
+          }
+        ],
+        "requestBody": {
+          "description": "Objet JSON, 65536 octets au plus (413 au-delà).",
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PerimeterPut"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Perimeter modifié.",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Perimeter"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_body : Corps refusé par l'analyse stricte (ADR-0041) : JSON mal formé ou vide, UTF-8 invalide, octet nul, clé en double, champ inconnu ou interdit, nombre hors des entiers sûrs, racine qui n'est pas un objet, donnée après elle, profondeur ou nombre d'éléments dépassés (errors[].pointer : le champ, s'il est connu). invalid_field : Valeur d'un champ refusée par le schéma de la route : type, null, longueur, motif, énumération, borne, ou champ obligatoire absent (errors[].pointer, jamais la valeur). invalid_parameter : Paramètre de requête non admis par la route, répété, ou de valeur invalide (errors[].parameter). invalid_header : En-tête CloisonOS-* qu'un client n'a pas à envoyer, ou répété (errors[].parameter : son nom, jamais sa valeur). invalid_reference : Désignation illisible : ni nom valide, ni UUID, ni identifiant dans ses bornes (errors[].parameter). reserved_name : Mot réservé employé comme nom ou désignation (errors[].parameter).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_body"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_field"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_parameter"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_header"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_reference"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.reserved_name"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated : Aucune session présentée (WWW-Authenticate). invalid_token : Session inconnue, expirée ou fermée (WWW-Authenticate avec error=\"invalid_token\" ; par cookie : cookie effacé).",
+            "headers": {
+              "Set-Cookie": {
+                "$ref": "#/components/headers/Set-Cookie",
+                "description": "Avec invalid_token."
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate",
+                "description": "Avec invalid_token, unauthenticated."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.unauthenticated"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_token"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "csrf_failed : Écriture par cookie sans jeton anti-CSRF valable (CloisonOS-API-CSRF-Token). read_only : Objet en lecture seule : alias RFC_… ou calculé, alias de system désigné par une autre Enclave, lien entre Enclaves, Perimeter default, tout Perimeter de mgmt et de system.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.csrf_failed"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.read_only"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found : Route ou objet inconnu (générique).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.not_found"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "already_exists : Nom ou identifiant déjà pris dans l'Enclave (errors[].pointer). conflict : Recouvrement ou incompatibilité avec un autre objet, que nomme errors[].detail (errors[].pointer). limit_exceeded : Plafond d'objets ou de règles atteint.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.already_exists"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.conflict"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.limit_exceeded"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "precondition_failed : Objet modifié depuis sa lecture : If-Match ne porte pas son ETag. Relire, puis recommencer.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.precondition_failed"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "payload_too_large : Corps au-delà de sa limite (max_bytes : la limite dépassée).",
+            "headers": {
+              "Connection": {
+                "$ref": "#/components/headers/Connection",
+                "description": "Avec payload_too_large."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.payload_too_large"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "unsupported_media_type : Corps d'un autre type que application/json (seul paramètre toléré : charset=utf-8).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.unsupported_media_type"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "precondition_required : Modification sans If-Match : l'ETag de l'objet lu est exigé (ou *).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.precondition_required"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "enclaves_unavailable : État des Enclaves absent (image sans Enclaves, ou création pas encore passée depuis le démarrage), illisible, invalide ou sans l'UUID demandé : l'API ne peut pas répondre. config_unavailable : Configuration réseau indisponible, ou non enregistrée : rien n'a été modifié. not_initialized : Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After).",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After",
+                "description": "Avec not_initialized."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.enclaves_unavailable"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.config_unavailable"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.not_initialized"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "cookie": [],
+            "csrf": []
+          }
+        ],
+        "x-cloison-max-body": 65536
+      },
+      "delete": {
+        "operationId": "deletePerimeter",
+        "summary": "Supprimer un Perimeter",
+        "description": "Ses règles, ses routes et ses connexions disparaissent dans la minute ; ses tunnels restent montés.",
+        "tags": [
+          "perimeters"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/enclave"
+          },
+          {
+            "$ref": "#/components/parameters/perimeter"
+          },
+          {
+            "$ref": "#/components/parameters/dry_run"
+          },
+          {
+            "$ref": "#/components/parameters/If-Match"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Essai (dry_run) : ce que la suppression couperait.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PerimeterDeletion"
+                }
+              }
+            }
+          },
+          "204": {
+            "description": "Perimeter supprimé."
+          },
+          "400": {
+            "description": "invalid_parameter : Paramètre de requête non admis par la route, répété, ou de valeur invalide (errors[].parameter). invalid_header : En-tête CloisonOS-* qu'un client n'a pas à envoyer, ou répété (errors[].parameter : son nom, jamais sa valeur). invalid_reference : Désignation illisible : ni nom valide, ni UUID, ni identifiant dans ses bornes (errors[].parameter). reserved_name : Mot réservé employé comme nom ou désignation (errors[].parameter).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_parameter"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_header"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_reference"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.reserved_name"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated : Aucune session présentée (WWW-Authenticate). invalid_token : Session inconnue, expirée ou fermée (WWW-Authenticate avec error=\"invalid_token\" ; par cookie : cookie effacé).",
+            "headers": {
+              "Set-Cookie": {
+                "$ref": "#/components/headers/Set-Cookie",
+                "description": "Avec invalid_token."
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate",
+                "description": "Avec invalid_token, unauthenticated."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.unauthenticated"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_token"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "csrf_failed : Écriture par cookie sans jeton anti-CSRF valable (CloisonOS-API-CSRF-Token). read_only : Objet en lecture seule : alias RFC_… ou calculé, alias de system désigné par une autre Enclave, lien entre Enclaves, Perimeter default, tout Perimeter de mgmt et de system.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.csrf_failed"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.read_only"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found : Route ou objet inconnu (générique).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.not_found"
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "precondition_failed : Objet modifié depuis sa lecture : If-Match ne porte pas son ETag. Relire, puis recommencer.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.precondition_failed"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "payload_too_large : Corps au-delà de sa limite (max_bytes : la limite dépassée).",
+            "headers": {
+              "Connection": {
+                "$ref": "#/components/headers/Connection",
+                "description": "Avec payload_too_large."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.payload_too_large"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "precondition_required : Modification sans If-Match : l'ETag de l'objet lu est exigé (ou *).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.precondition_required"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "enclaves_unavailable : État des Enclaves absent (image sans Enclaves, ou création pas encore passée depuis le démarrage), illisible, invalide ou sans l'UUID demandé : l'API ne peut pas répondre. config_unavailable : Configuration réseau indisponible, ou non enregistrée : rien n'a été modifié. not_initialized : Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After).",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After",
+                "description": "Avec not_initialized."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.enclaves_unavailable"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.config_unavailable"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.not_initialized"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "cookie": [],
+            "csrf": []
+          }
+        ]
+      },
+      "patch": {
+        "operationId": "updatePerimeter",
+        "summary": "Modifier un Perimeter",
+        "description": "Un champ absent garde sa valeur ; un tableau est remplacé en entier. Enregistré d'un bloc, puis contrôlé de nouveau et appliqué dans la minute (status.application). Un changement qui touche le trafic coupe les connexions de ce Perimeter, pas celles des autres. 400 : le corps est fautif à lui seul ; 409 : il se heurte à un autre objet. ?dry_run=true contrôle tout sans rien écrire.",
+        "tags": [
+          "perimeters"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/enclave"
+          },
+          {
+            "$ref": "#/components/parameters/perimeter"
+          },
+          {
+            "$ref": "#/components/parameters/dry_run"
+          },
+          {
+            "$ref": "#/components/parameters/If-Match"
+          }
+        ],
+        "requestBody": {
+          "description": "Objet JSON, 65536 octets au plus (413 au-delà).",
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PerimeterPatch"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Perimeter modifié.",
+            "headers": {
+              "ETag": {
+                "$ref": "#/components/headers/ETag"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Perimeter"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_body : Corps refusé par l'analyse stricte (ADR-0041) : JSON mal formé ou vide, UTF-8 invalide, octet nul, clé en double, champ inconnu ou interdit, nombre hors des entiers sûrs, racine qui n'est pas un objet, donnée après elle, profondeur ou nombre d'éléments dépassés (errors[].pointer : le champ, s'il est connu). invalid_field : Valeur d'un champ refusée par le schéma de la route : type, null, longueur, motif, énumération, borne, ou champ obligatoire absent (errors[].pointer, jamais la valeur). invalid_parameter : Paramètre de requête non admis par la route, répété, ou de valeur invalide (errors[].parameter). invalid_header : En-tête CloisonOS-* qu'un client n'a pas à envoyer, ou répété (errors[].parameter : son nom, jamais sa valeur). invalid_reference : Désignation illisible : ni nom valide, ni UUID, ni identifiant dans ses bornes (errors[].parameter). reserved_name : Mot réservé employé comme nom ou désignation (errors[].parameter).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_body"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_field"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_parameter"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_header"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_reference"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.reserved_name"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated : Aucune session présentée (WWW-Authenticate). invalid_token : Session inconnue, expirée ou fermée (WWW-Authenticate avec error=\"invalid_token\" ; par cookie : cookie effacé).",
+            "headers": {
+              "Set-Cookie": {
+                "$ref": "#/components/headers/Set-Cookie",
+                "description": "Avec invalid_token."
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate",
+                "description": "Avec invalid_token, unauthenticated."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.unauthenticated"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_token"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "csrf_failed : Écriture par cookie sans jeton anti-CSRF valable (CloisonOS-API-CSRF-Token). read_only : Objet en lecture seule : alias RFC_… ou calculé, alias de system désigné par une autre Enclave, lien entre Enclaves, Perimeter default, tout Perimeter de mgmt et de system.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.csrf_failed"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.read_only"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found : Route ou objet inconnu (générique).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.not_found"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "already_exists : Nom ou identifiant déjà pris dans l'Enclave (errors[].pointer). conflict : Recouvrement ou incompatibilité avec un autre objet, que nomme errors[].detail (errors[].pointer). limit_exceeded : Plafond d'objets ou de règles atteint.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.already_exists"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.conflict"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.limit_exceeded"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "precondition_failed : Objet modifié depuis sa lecture : If-Match ne porte pas son ETag. Relire, puis recommencer.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.precondition_failed"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "payload_too_large : Corps au-delà de sa limite (max_bytes : la limite dépassée).",
+            "headers": {
+              "Connection": {
+                "$ref": "#/components/headers/Connection",
+                "description": "Avec payload_too_large."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.payload_too_large"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "unsupported_media_type : Corps d'un autre type que application/json (seul paramètre toléré : charset=utf-8).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.unsupported_media_type"
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "precondition_required : Modification sans If-Match : l'ETag de l'objet lu est exigé (ou *).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.precondition_required"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "enclaves_unavailable : État des Enclaves absent (image sans Enclaves, ou création pas encore passée depuis le démarrage), illisible, invalide ou sans l'UUID demandé : l'API ne peut pas répondre. config_unavailable : Configuration réseau indisponible, ou non enregistrée : rien n'a été modifié. not_initialized : Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After).",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After",
+                "description": "Avec not_initialized."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.enclaves_unavailable"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.config_unavailable"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.not_initialized"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          },
+          {
+            "cookie": [],
+            "csrf": []
+          }
+        ],
+        "x-cloison-max-body": 65536
+      }
+    },
+    "/enclaves/{enclave}/perimeters/{perimeter}/automatic": {
+      "get": {
+        "operationId": "listPerimeterAutomatic",
+        "summary": "Objets automatiques d'un Perimeter",
+        "description": "Règles et routes que la plateforme en déduit, en lecture seule ; pour default, ce que le jeu de l'Enclave refuse en son nom.",
+        "tags": [
+          "automatic"
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/enclave"
+          },
+          {
+            "$ref": "#/components/parameters/perimeter"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Objets automatiques.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PerimeterAutomatic"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "invalid_parameter : Paramètre de requête non admis par la route, répété, ou de valeur invalide (errors[].parameter). invalid_header : En-tête CloisonOS-* qu'un client n'a pas à envoyer, ou répété (errors[].parameter : son nom, jamais sa valeur). invalid_reference : Désignation illisible : ni nom valide, ni UUID, ni identifiant dans ses bornes (errors[].parameter). reserved_name : Mot réservé employé comme nom ou désignation (errors[].parameter).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_parameter"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_header"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_reference"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.reserved_name"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "unauthenticated : Aucune session présentée (WWW-Authenticate). invalid_token : Session inconnue, expirée ou fermée (WWW-Authenticate avec error=\"invalid_token\" ; par cookie : cookie effacé).",
+            "headers": {
+              "Set-Cookie": {
+                "$ref": "#/components/headers/Set-Cookie",
+                "description": "Avec invalid_token."
+              },
+              "WWW-Authenticate": {
+                "$ref": "#/components/headers/WWW-Authenticate",
+                "description": "Avec invalid_token, unauthenticated."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.unauthenticated"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.invalid_token"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found : Route ou objet inconnu (générique).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.not_found"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "payload_too_large : Corps au-delà de sa limite (max_bytes : la limite dépassée).",
+            "headers": {
+              "Connection": {
+                "$ref": "#/components/headers/Connection",
+                "description": "Avec payload_too_large."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.payload_too_large"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "enclaves_unavailable : État des Enclaves absent (image sans Enclaves, ou création pas encore passée depuis le démarrage), illisible, invalide ou sans l'UUID demandé : l'API ne peut pas répondre. config_unavailable : Configuration réseau indisponible, ou non enregistrée : rien n'a été modifié. not_initialized : Appliance non initialisée : compte initial pas encore créé sur la console (Retry-After).",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/Retry-After",
+                "description": "Avec not_initialized."
+              }
+            },
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.enclaves_unavailable"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.config_unavailable"
                     },
                     {
                       "$ref": "#/components/schemas/Problem.not_initialized"
@@ -1540,7 +2854,7 @@
             }
           },
           "403": {
-            "description": "csrf_failed : Écriture par cookie sans jeton anti-CSRF valable (CloisonOS-API-CSRF-Token). read_only : Objet en lecture seule : alias RFC_… ou calculé, alias de system désigné par une autre Enclave, cases d'un lien entre Enclaves.",
+            "description": "csrf_failed : Écriture par cookie sans jeton anti-CSRF valable (CloisonOS-API-CSRF-Token). read_only : Objet en lecture seule : alias RFC_… ou calculé, alias de system désigné par une autre Enclave, lien entre Enclaves, Perimeter default, tout Perimeter de mgmt et de system.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1562,6 +2876,16 @@
               "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/Problem.not_found"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "conflict : Recouvrement ou incompatibilité avec un autre objet, que nomme errors[].detail (errors[].pointer).",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem.conflict"
                 }
               }
             }
@@ -1752,7 +3076,7 @@
             }
           },
           "403": {
-            "description": "csrf_failed : Écriture par cookie sans jeton anti-CSRF valable (CloisonOS-API-CSRF-Token). read_only : Objet en lecture seule : alias RFC_… ou calculé, alias de system désigné par une autre Enclave, cases d'un lien entre Enclaves.",
+            "description": "csrf_failed : Écriture par cookie sans jeton anti-CSRF valable (CloisonOS-API-CSRF-Token). read_only : Objet en lecture seule : alias RFC_… ou calculé, alias de system désigné par une autre Enclave, lien entre Enclaves, Perimeter default, tout Perimeter de mgmt et de system.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1779,11 +3103,18 @@
             }
           },
           "409": {
-            "description": "confirmation_refused : Rien à confirmer, délai passé, ou connexion qui n'arrive pas par la nouvelle adresse de l'interface.",
+            "description": "confirmation_refused : Rien à confirmer, délai passé, ou connexion qui n'arrive pas par la nouvelle adresse de l'interface. conflict : Recouvrement ou incompatibilité avec un autre objet, que nomme errors[].detail (errors[].pointer).",
             "content": {
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem.confirmation_refused"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/Problem.confirmation_refused"
+                    },
+                    {
+                      "$ref": "#/components/schemas/Problem.conflict"
+                    }
+                  ]
                 }
               }
             }
@@ -2584,6 +3915,78 @@
         ],
         "additionalProperties": false
       },
+      "Allow": {
+        "type": "object",
+        "description": "Autorisation.",
+        "properties": {
+          "from": {
+            "type": "string",
+            "description": "Extrémité qui ouvre la connexion ; remote : toutes les sources.",
+            "enum": [
+              "remote",
+              "exposures"
+            ]
+          },
+          "services": {
+            "type": "array",
+            "description": "Services, 1 à 16.",
+            "items": {
+              "$ref": "#/components/schemas/Service"
+            },
+            "maxItems": 16
+          },
+          "to": {
+            "type": "string",
+            "description": "L'autre extrémité.",
+            "enum": [
+              "remote",
+              "exposures"
+            ]
+          }
+        },
+        "required": [
+          "from",
+          "services",
+          "to"
+        ],
+        "additionalProperties": false
+      },
+      "AllowInput": {
+        "type": "object",
+        "description": "Autorisation.",
+        "properties": {
+          "from": {
+            "type": "string",
+            "description": "Extrémité qui ouvre la connexion ; remote : toutes les sources.",
+            "enum": [
+              "remote",
+              "exposures"
+            ]
+          },
+          "services": {
+            "type": "array",
+            "description": "Services, 1 à 16.",
+            "items": {
+              "$ref": "#/components/schemas/ServiceInput"
+            },
+            "maxItems": 16
+          },
+          "to": {
+            "type": "string",
+            "description": "L'autre extrémité.",
+            "enum": [
+              "remote",
+              "exposures"
+            ]
+          }
+        },
+        "required": [
+          "from",
+          "services",
+          "to"
+        ],
+        "additionalProperties": false
+      },
       "AnchorRef": {
         "type": "string",
         "description": "Désignation d'un objet à ancre pf (Enclave, tunnel, Perimeter) : nom, UUID ou identifiant numérique (A32.1 à A32.4). Les trois formes ne se recouvrent jamais.",
@@ -2823,6 +4226,32 @@
         ],
         "additionalProperties": false
       },
+      "AutomaticRoute": {
+        "type": "object",
+        "description": "Route vers une interface.",
+        "properties": {
+          "fib": {
+            "type": "integer",
+            "description": "Table de routage.",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "interface": {
+            "type": "string",
+            "description": "Interface de sortie."
+          },
+          "to": {
+            "type": "string",
+            "description": "Réseau de destination, en notation CIDR."
+          }
+        },
+        "required": [
+          "fib",
+          "interface",
+          "to"
+        ],
+        "additionalProperties": false
+      },
       "AutomaticRule": {
         "type": "object",
         "description": "Règle pf automatique, en lecture seule.",
@@ -2875,6 +4304,76 @@
           "reason",
           "section",
           "text"
+        ],
+        "additionalProperties": false
+      },
+      "Binding": {
+        "type": "object",
+        "description": "Source.",
+        "properties": {
+          "mode": {
+            "type": "string",
+            "description": "shared : le tunnel peut servir d'autres Perimeters.",
+            "enum": [
+              "shared"
+            ]
+          },
+          "remote_prefixes": {
+            "type": "array",
+            "description": "Réseaux distants admis par ce tunnel seul, 1 à 32 ; absent pour un tunnel nomade.",
+            "items": {
+              "type": "string",
+              "description": "Réseau, en notation CIDR canonique.",
+              "minLength": 1,
+              "maxLength": 43
+            },
+            "maxItems": 32
+          },
+          "tunnel": {
+            "type": "string",
+            "description": "Tunnel de l'Enclave.",
+            "minLength": 1,
+            "maxLength": 36
+          }
+        },
+        "required": [
+          "tunnel"
+        ],
+        "additionalProperties": false
+      },
+      "BindingInput": {
+        "type": "object",
+        "description": "Source : tunnel désigné par son nom, son UUID ou son identifiant.",
+        "properties": {
+          "mode": {
+            "type": "string",
+            "description": "shared : le tunnel peut servir d'autres Perimeters.",
+            "enum": [
+              "shared"
+            ]
+          },
+          "remote_prefixes": {
+            "type": "array",
+            "description": "Réseaux distants admis par ce tunnel seul, 1 à 32 ; absent pour un tunnel nomade.",
+            "items": {
+              "type": "string",
+              "description": "Réseau, en notation CIDR canonique.",
+              "minLength": 1,
+              "maxLength": 43,
+              "x-cloison-max-bytes": 43
+            },
+            "maxItems": 32
+          },
+          "tunnel": {
+            "type": "string",
+            "description": "Tunnel de l'Enclave.",
+            "minLength": 1,
+            "maxLength": 36,
+            "x-cloison-max-bytes": 36
+          }
+        },
+        "required": [
+          "tunnel"
         ],
         "additionalProperties": false
       },
@@ -2999,6 +4498,65 @@
         },
         "required": [
           "state"
+        ],
+        "additionalProperties": false
+      },
+      "Exposure": {
+        "type": "object",
+        "description": "Réseau exposé.",
+        "properties": {
+          "binat": {
+            "type": "string",
+            "description": "Identité vue par le pair, de même taille ; absente : local.",
+            "maxLength": 43
+          },
+          "interface": {
+            "type": "string",
+            "description": "Interface locale qui a sa table de routage.",
+            "minLength": 1,
+            "maxLength": 36
+          },
+          "local": {
+            "type": "string",
+            "description": "Réseau, en notation CIDR canonique, dans ceux de l'interface.",
+            "minLength": 1,
+            "maxLength": 43
+          }
+        },
+        "required": [
+          "interface",
+          "local"
+        ],
+        "additionalProperties": false
+      },
+      "ExposureInput": {
+        "type": "object",
+        "description": "Réseau exposé : interface désignée par son nom ou son UUID.",
+        "properties": {
+          "binat": {
+            "type": "string",
+            "description": "Identité vue par le pair, de même taille ; absente : local.",
+            "maxLength": 43,
+            "x-cloison-max-bytes": 43
+          },
+          "interface": {
+            "type": "string",
+            "description": "Interface locale qui a sa table de routage.",
+            "minLength": 1,
+            "maxLength": 36,
+            "x-cloison-max-bytes": 36
+          },
+          "local": {
+            "type": "string",
+            "description": "Réseau, en notation CIDR canonique, dans ceux de l'interface.",
+            "minLength": 1,
+            "maxLength": 43,
+            "x-cloison-max-bytes": 43
+          }
+        },
+        "required": [
+          "interface",
+          "local"
         ],
         "additionalProperties": false
       },
@@ -3510,6 +5068,12 @@
             "type": "boolean",
             "description": "Vrai pour un lien entre Enclaves, créé par la plateforme ; faux pour une interface rattachée à l'Enclave. Ne dit rien du câble."
           },
+          "fib": {
+            "type": "integer",
+            "description": "Table de routage de l'interface : 0 est celle de l'Enclave. Une interface d'edge adressée, sans DHCP ni passerelle, a la sienne : son réseau peut recouvrir celui d'une autre, et ne communique avec aucun autre. Absent comme spec.",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
           "mac": {
             "type": "string",
             "description": "Adresse MAC ; absente si l'interface n'en a pas.",
@@ -3519,6 +5083,13 @@
             "type": "string",
             "description": "Date du constat, UTC : celle du dernier relevé de l'outil de création, qui passe chaque minute.",
             "format": "date-time"
+          },
+          "perimeters": {
+            "type": "array",
+            "description": "Perimeters qui exposent un réseau de l'interface, par nom ; absent s'il n'y en a pas.",
+            "items": {
+              "type": "string"
+            }
           },
           "selector": {
             "$ref": "#/components/schemas/InterfaceSelector",
@@ -3599,6 +5170,34 @@
         ],
         "additionalProperties": false
       },
+      "ObjectMeta": {
+        "type": "object",
+        "description": "Vie d'un objet.",
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "description": "Création, UTC.",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "description": "Dernier changement, UTC.",
+            "format": "date-time"
+          },
+          "version": {
+            "type": "integer",
+            "description": "Version, augmentée à chaque changement.",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "created_at",
+          "updated_at",
+          "version"
+        ],
+        "additionalProperties": false
+      },
       "ObjectRef": {
         "type": "string",
         "description": "Désignation d'un objet sans ancre pf (interface) : nom, UUID ou identifiant numérique (A32.1 à A32.4). Les trois formes ne se recouvrent jamais.",
@@ -3645,6 +5244,342 @@
         "description": "Document OpenAPI 3.1 (https://spec.openapis.org/oas/v3.1.1).",
         "x-cloison-open": true
       },
+      "Perimeter": {
+        "type": "object",
+        "description": "Population : d'où elle vient, ce qu'elle peut joindre, par quels services (ADR-0005). Tout le reste est refusé.",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "Identifiant numérique ; 0 : default.",
+            "minimum": 0,
+            "maximum": 65535
+          },
+          "meta": {
+            "$ref": "#/components/schemas/ObjectMeta",
+            "description": "Version et dates ; absent de default."
+          },
+          "name": {
+            "type": "string",
+            "description": "Nom, unique dans l'Enclave."
+          },
+          "spec": {
+            "$ref": "#/components/schemas/PerimeterSpec",
+            "description": "Ce qui se modifie."
+          },
+          "status": {
+            "$ref": "#/components/schemas/PerimeterStatus",
+            "description": "Constat."
+          },
+          "uuid": {
+            "type": "string",
+            "description": "UUID v7 ; absent de default tant qu'il n'est pas connu.",
+            "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "spec",
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "PerimeterAutomatic": {
+        "type": "object",
+        "description": "Ce que la plateforme déduit d'un Perimeter.",
+        "properties": {
+          "routes": {
+            "type": "array",
+            "description": "Routes, dans la table de chaque interface exposée.",
+            "items": {
+              "$ref": "#/components/schemas/AutomaticRoute"
+            }
+          },
+          "rules": {
+            "type": "array",
+            "description": "Règles pf, dans l'ordre d'évaluation.",
+            "items": {
+              "$ref": "#/components/schemas/AutomaticRule"
+            },
+            "maxItems": 65536
+          }
+        },
+        "required": [
+          "routes",
+          "rules"
+        ],
+        "additionalProperties": false
+      },
+      "PerimeterCreate": {
+        "type": "object",
+        "description": "Perimeter à créer.",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "description": "Identifiant numérique ; absent : le plus petit libre.",
+            "minimum": 1,
+            "maximum": 65535
+          },
+          "name": {
+            "type": "string",
+            "description": "Nom, unique dans l'Enclave.",
+            "minLength": 1,
+            "maxLength": 31,
+            "x-cloison-max-bytes": 31
+          },
+          "spec": {
+            "$ref": "#/components/schemas/PerimeterSpecPut",
+            "description": "Déclaration, en entier."
+          }
+        },
+        "required": [
+          "name",
+          "spec"
+        ],
+        "additionalProperties": false
+      },
+      "PerimeterDeletion": {
+        "type": "object",
+        "description": "Ce que couperait la suppression.",
+        "properties": {
+          "bindings": {
+            "type": "array",
+            "description": "Tunnels cités ; ils restent montés.",
+            "items": {
+              "type": "string"
+            }
+          },
+          "connections": {
+            "type": "integer",
+            "description": "Connexions en cours au dernier relevé.",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "interfaces": {
+            "type": "array",
+            "description": "Interfaces exposées.",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "bindings",
+          "connections",
+          "interfaces"
+        ],
+        "additionalProperties": false
+      },
+      "PerimeterList": {
+        "type": "object",
+        "description": "Perimeters, triés par identifiant.",
+        "properties": {
+          "items": {
+            "type": "array",
+            "description": "Perimeters de la page.",
+            "items": {
+              "$ref": "#/components/schemas/Perimeter"
+            },
+            "maxItems": 1000
+          },
+          "next_cursor": {
+            "type": "string",
+            "description": "Curseur de la page suivante, opaque, à rendre dans cursor ; absent à la dernière page.",
+            "pattern": "^[A-Za-z0-9_-]*$",
+            "minLength": 1,
+            "maxLength": 64
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "additionalProperties": false
+      },
+      "PerimeterPatch": {
+        "type": "object",
+        "description": "Modification d'un Perimeter : un champ absent garde sa valeur.",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Nom, unique dans l'Enclave.",
+            "minLength": 1,
+            "maxLength": 31,
+            "x-cloison-max-bytes": 31
+          },
+          "spec": {
+            "$ref": "#/components/schemas/PerimeterSpecPatch",
+            "description": "Champs à modifier ; un tableau est remplacé en entier."
+          }
+        },
+        "additionalProperties": false
+      },
+      "PerimeterPut": {
+        "type": "object",
+        "description": "Remplacement d'un Perimeter.",
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Nom, unique dans l'Enclave.",
+            "minLength": 1,
+            "maxLength": 31,
+            "x-cloison-max-bytes": 31
+          },
+          "spec": {
+            "$ref": "#/components/schemas/PerimeterSpecPut",
+            "description": "Déclaration, en entier."
+          }
+        },
+        "required": [
+          "name",
+          "spec"
+        ],
+        "additionalProperties": false
+      },
+      "PerimeterSpec": {
+        "type": "object",
+        "description": "Déclaration d'un Perimeter.",
+        "properties": {
+          "bindings": {
+            "type": "array",
+            "description": "Sources de la population, 1 à 8 : un tunnel chacune.",
+            "items": {
+              "$ref": "#/components/schemas/Binding"
+            },
+            "maxItems": 8
+          },
+          "description": {
+            "type": "string",
+            "description": "Description.",
+            "maxLength": 255
+          },
+          "exposures": {
+            "type": "array",
+            "description": "Ce que la population peut joindre, 1 à 32.",
+            "items": {
+              "$ref": "#/components/schemas/Exposure"
+            },
+            "maxItems": 32
+          },
+          "policies": {
+            "type": "array",
+            "description": "Services autorisés, seuls à passer ; vide : rien ne passe.",
+            "items": {
+              "$ref": "#/components/schemas/Allow"
+            },
+            "maxItems": 16
+          }
+        },
+        "required": [
+          "bindings",
+          "exposures",
+          "policies"
+        ],
+        "additionalProperties": false
+      },
+      "PerimeterSpecPatch": {
+        "type": "object",
+        "description": "Champs à modifier.",
+        "properties": {
+          "bindings": {
+            "type": "array",
+            "description": "Sources de la population, 1 à 8 : un tunnel chacune.",
+            "items": {
+              "$ref": "#/components/schemas/BindingInput"
+            },
+            "maxItems": 8
+          },
+          "description": {
+            "type": "string",
+            "description": "Description.",
+            "maxLength": 255,
+            "x-cloison-max-bytes": 255
+          },
+          "exposures": {
+            "type": "array",
+            "description": "Ce que la population peut joindre, 1 à 32.",
+            "items": {
+              "$ref": "#/components/schemas/ExposureInput"
+            },
+            "maxItems": 32
+          },
+          "policies": {
+            "type": "array",
+            "description": "Services autorisés, seuls à passer ; vide : rien ne passe.",
+            "items": {
+              "$ref": "#/components/schemas/AllowInput"
+            },
+            "maxItems": 16
+          }
+        },
+        "additionalProperties": false
+      },
+      "PerimeterSpecPut": {
+        "type": "object",
+        "description": "Déclaration, en entier.",
+        "properties": {
+          "bindings": {
+            "type": "array",
+            "description": "Sources de la population, 1 à 8 : un tunnel chacune.",
+            "items": {
+              "$ref": "#/components/schemas/BindingInput"
+            },
+            "maxItems": 8
+          },
+          "description": {
+            "type": "string",
+            "description": "Description.",
+            "maxLength": 255,
+            "x-cloison-max-bytes": 255
+          },
+          "exposures": {
+            "type": "array",
+            "description": "Ce que la population peut joindre, 1 à 32.",
+            "items": {
+              "$ref": "#/components/schemas/ExposureInput"
+            },
+            "maxItems": 32
+          },
+          "policies": {
+            "type": "array",
+            "description": "Services autorisés, seuls à passer ; vide : rien ne passe.",
+            "items": {
+              "$ref": "#/components/schemas/AllowInput"
+            },
+            "maxItems": 16
+          }
+        },
+        "required": [
+          "bindings",
+          "exposures",
+          "policies"
+        ],
+        "additionalProperties": false
+      },
+      "PerimeterStatus": {
+        "type": "object",
+        "description": "Constat sur un Perimeter.",
+        "properties": {
+          "application": {
+            "$ref": "#/components/schemas/NetworkApplication",
+            "description": "applied : règles et routes en place ; pending : enregistré, appliqué dans la minute ; failed : rien n'en est en place (detail), rejoué chaque minute. Absent d'un essai (dry_run)."
+          },
+          "read_only": {
+            "type": "boolean",
+            "description": "Vrai pour default."
+          },
+          "refused_packets": {
+            "type": "integer",
+            "description": "Paquets refusés depuis l'application. default : paquets des tunnels et des réseaux locaux vers les adresses de l'appliance.",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "read_only",
+          "refused_packets"
+        ],
+        "additionalProperties": false
+      },
       "Problem": {
         "type": "object",
         "description": "Erreur au format RFC 9457 (application/problem+json). Les clients ne lisent que code (et le statut), jamais type ni detail.",
@@ -3667,6 +5602,9 @@
               "not_found",
               "method_not_allowed",
               "confirmation_refused",
+              "already_exists",
+              "conflict",
+              "limit_exceeded",
               "precondition_failed",
               "payload_too_large",
               "unsupported_media_type",
@@ -3720,6 +5658,27 @@
           "type"
         ],
         "additionalProperties": false
+      },
+      "Problem.already_exists": {
+        "description": "Nom ou identifiant déjà pris dans l'Enclave (errors[].pointer).",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Problem"
+          },
+          {
+            "properties": {
+              "code": {
+                "const": "already_exists"
+              },
+              "status": {
+                "const": 409
+              },
+              "type": {
+                "const": "https://cloison-os.fr/api/problemes/already_exists"
+              }
+            }
+          }
+        ]
       },
       "Problem.auth_unavailable": {
         "description": "Vérification des identifiants indisponible (cloison-authd).",
@@ -3800,6 +5759,27 @@
               },
               "type": {
                 "const": "https://cloison-os.fr/api/problemes/confirmation_refused"
+              }
+            }
+          }
+        ]
+      },
+      "Problem.conflict": {
+        "description": "Recouvrement ou incompatibilité avec un autre objet, que nomme errors[].detail (errors[].pointer).",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Problem"
+          },
+          {
+            "properties": {
+              "code": {
+                "const": "conflict"
+              },
+              "status": {
+                "const": 409
+              },
+              "type": {
+                "const": "https://cloison-os.fr/api/problemes/conflict"
               }
             }
           }
@@ -3973,6 +5953,27 @@
           }
         ]
       },
+      "Problem.limit_exceeded": {
+        "description": "Plafond d'objets ou de règles atteint.",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Problem"
+          },
+          {
+            "properties": {
+              "code": {
+                "const": "limit_exceeded"
+              },
+              "status": {
+                "const": 409
+              },
+              "type": {
+                "const": "https://cloison-os.fr/api/problemes/limit_exceeded"
+              }
+            }
+          }
+        ]
+      },
       "Problem.method_not_allowed": {
         "description": "Méthode non admise sur une route connue (générique, en-tête Allow).",
         "allOf": [
@@ -4106,7 +6107,7 @@
         ]
       },
       "Problem.read_only": {
-        "description": "Objet en lecture seule : alias RFC_… ou calculé, alias de system désigné par une autre Enclave, cases d'un lien entre Enclaves.",
+        "description": "Objet en lecture seule : alias RFC_… ou calculé, alias de system désigné par une autre Enclave, lien entre Enclaves, Perimeter default, tout Perimeter de mgmt et de system.",
         "allOf": [
           {
             "$ref": "#/components/schemas/Problem"
@@ -4209,6 +6210,69 @@
             }
           }
         ]
+      },
+      "Service": {
+        "type": "object",
+        "description": "Service.",
+        "properties": {
+          "ports": {
+            "type": "array",
+            "description": "Ports ou plages, pour tcp et udp seulement ; absent : tous.",
+            "items": {
+              "type": "string",
+              "description": "Port, ou premier et dernier.",
+              "pattern": "^[0-9]{1,5}(-[0-9]{1,5})?$",
+              "maxLength": 11
+            },
+            "maxItems": 16
+          },
+          "protocol": {
+            "type": "string",
+            "description": "icmp : demande d'écho, IPv4 et IPv6.",
+            "enum": [
+              "tcp",
+              "udp",
+              "icmp",
+              "any"
+            ]
+          }
+        },
+        "required": [
+          "protocol"
+        ],
+        "additionalProperties": false
+      },
+      "ServiceInput": {
+        "type": "object",
+        "description": "Service.",
+        "properties": {
+          "ports": {
+            "type": "array",
+            "description": "Ports ou plages, pour tcp et udp seulement ; absent : tous.",
+            "items": {
+              "type": "string",
+              "description": "Port, ou premier et dernier.",
+              "pattern": "^[0-9]{1,5}(-[0-9]{1,5})?$",
+              "maxLength": 11,
+              "x-cloison-max-bytes": 11
+            },
+            "maxItems": 16
+          },
+          "protocol": {
+            "type": "string",
+            "description": "icmp : demande d'écho, IPv4 et IPv6.",
+            "enum": [
+              "tcp",
+              "udp",
+              "icmp",
+              "any"
+            ]
+          }
+        },
+        "required": [
+          "protocol"
+        ],
+        "additionalProperties": false
       },
       "SessionRequest": {
         "type": "object",
@@ -4646,6 +6710,15 @@
           "maximum": 1000
         }
       },
+      "perimeter": {
+        "name": "perimeter",
+        "in": "path",
+        "description": "Perimeter de l'Enclave : nom, UUID (forme longue ou courte, casse indifférente) ou identifiant numérique (0 à 65 535).",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/AnchorRef"
+        }
+      },
       "tunnel": {
         "name": "tunnel",
         "in": "path",
@@ -4675,6 +6748,13 @@
         "schema": {
           "type": "string",
           "pattern": "^\"[0-9a-f]{32}\"$"
+        }
+      },
+      "Location": {
+        "description": "Chemin de l'objet créé.",
+        "schema": {
+          "type": "string",
+          "pattern": "^/api/v0/"
         }
       },
       "Retry-After": {

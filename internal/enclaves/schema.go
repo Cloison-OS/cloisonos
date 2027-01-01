@@ -86,8 +86,12 @@ func (InterfaceStatus) Schema() schema.Object {
 				"de l'outil qui l'a fait (console) ; liste ouverte. Absente comme selector.", Pattern: `^[a-z][a-z0-9_-]{0,30}$`, MaxLength: 31},
 			"observed_at": observedAt,
 			"application": {Description: "Application des cases ; absent comme spec."},
-			"addressing":  {Description: "Dernier changement d'adressage ; absent comme spec."},
-			"warnings":    {Description: "Avertissements, sans blocage ; absent s'il n'y en a pas.", MaxItems: 8},
+			"fib": {Description: "Table de routage de l'interface : 0 est celle de l'Enclave. Une interface d'edge adressée, sans DHCP " +
+				"ni passerelle, a la sienne : son réseau peut recouvrir celui d'une autre, et ne communique avec aucun autre. " +
+				"Absent comme spec."},
+			"perimeters": {Description: "Perimeters qui exposent un réseau de l'interface, par nom ; absent s'il n'y en a pas."},
+			"addressing": {Description: "Dernier changement d'adressage ; absent comme spec."},
+			"warnings":   {Description: "Avertissements, sans blocage ; absent s'il n'y en a pas.", MaxItems: 8},
 		}}
 }
 

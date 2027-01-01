@@ -176,6 +176,48 @@ func TestRoutes(t *testing.T) {
 	}
 }
 
+// Chaque réseau local d'edge a sa table, au rang de son interface, même plage et même adresse
+// comprises. Les flux de la plateforme ne passent que par les interfaces de la table commune.
+func TestPlanTables(t *testing.T) {
+	af, present := dual(), both
+	for n, name := range []string{"vtnet2", "vtnet3", "vtnet4", "vtnet5"} {
+		i := ifsel.Interface{Name: name, Driver: "vtnet", Unit: n + 2, MAC: fmt.Sprintf("52:54:00:00:00:0%d", n+3)}
+		af.Interfaces, present = append(af.Interfaces, assign(i, "edge")), append(slices.Clone(present), i)
+	}
+	af.Network = append(af.Network, cinit.InterfaceNetwork{Name: "vtnet2", Addresses: prefixes("192.168.1.1/24"),
+		Routes: []cinit.Route{{To: netip.MustParsePrefix("10.9.0.0/16"), Via: netip.MustParseAddr("192.168.1.9")}}},
+		cinit.InterfaceNetwork{Name: "vtnet3", Addresses: prefixes("192.168.1.1/24")}, cinit.InterfaceNetwork{Name: "vtnet4", DHCP4: true})
+	p := mustPlan(t, af, present)
+	var got []int
+	for _, pt := range p.Edge.Ports {
+		got = append(got, pt.FIB)
+	}
+	if fmt.Sprint(got) != "[0 2 3 0 0]" || p.Mgmt.Ports[0].FIB != 0 { // vtnet4 : bail ; vtnet5 : sans adresse
+		t.Errorf("tables : %v", got)
+	}
+	if r := p.routes(&p.Edge)[1]; strings.Join(r.args("add"), " ") != "add -fib 2 -inet 10.9.0.0/16 192.168.1.9" || strings.Join(r.args("delete"), " ") != "delete -fib 2 -inet 10.9.0.0/16" {
+		t.Errorf("route : %+v", r)
+	}
+	edge := lines(p.rules(&p.Edge))
+	for _, name := range []string{"vtnet2", "vtnet3"} {
+		if !slices.Contains(edge, "block drop quick on "+name+" all") {
+			t.Errorf("%s reste ouverte aux ancres", name)
+		}
+		for _, l := range edge {
+			if strings.HasPrefix(l, "nat on "+name+" ") || strings.HasPrefix(l, "pass out quick on "+name+" ") {
+				t.Errorf("flux de la plateforme : %s", l)
+			}
+		}
+	}
+	// Sans autre interface, rien ne sort de mgmt par edge.
+	af.Network[0] = cinit.InterfaceNetwork{Name: "vtnet0", Addresses: prefixes("192.168.1.1/24")}
+	af.Enclaves[2] = cinit.EnclaveRoute{Name: "edge", DefaultRoute: cinit.RouteNone}
+	af.Interfaces, af.Network = af.Interfaces[:3], af.Network[:3]
+	if p = mustPlan(t, af, present); len(p.routes(&p.Mgmt)) != 0 || strings.Contains(p.rules(&p.Edge), "192.0.0.2") {
+		t.Error("flux de la plateforme vers un réseau local")
+	}
+}
+
 // rules rend le jeu pf d'une Enclave, valeurs d'origine.
 func (p *plan) rules(e *enclave) string {
 	return p.ruleset(e, netclass.OriginPolicy(), 512).text(false)
@@ -254,7 +296,7 @@ block in log quick on vtnet1 from <IF_PRIVATE_EXT_vtnet1> to any label "class:vt
 	}
 }
 
-// Invariants de tout jeu, dont l'ordre décidé : refus, indispensables, classes, tunnels.
+// Invariants de tout jeu, dont l'ordre décidé : refus, indispensables, classes, Perimeters, tunnels.
 func TestPFInvariants(t *testing.T) {
 	yes := true
 	all := netclass.Blocks{Public: &yes, PublicExt: &yes, Private: &yes, PrivateExt: &yes, Bogon: &yes}
@@ -266,7 +308,7 @@ func TestPFInvariants(t *testing.T) {
 		p := mustPlan(t, af, both)
 		for _, e := range p.enclaves() {
 			r := p.ruleset(e, netclass.OriginPolicy(), 1024)
-			rank, last := map[Origin]int{OriginBase: 0, OriginClass: 2, OriginTunnels: 3}, 0
+			rank, last := map[Origin]int{OriginBase: 0, OriginClass: 2, OriginPerimeters: 3, OriginTunnels: 4}, 0
 			classes := 0
 			for _, l := range r.Rules {
 				if l.Origin == "" || l.Reason == "" {
@@ -306,7 +348,7 @@ func TestPFInvariants(t *testing.T) {
 			if !strings.Contains(r.Text(), "anchors 1024,") || strings.Contains(r.Text(), "rdr pass") {
 				t.Errorf("%s, %s :\n%s", name, e.Name, r.Text())
 			}
-			if e.Name == "edge" && last != 3 || e.Name == "mgmt" && last == 3 {
+			if (e.Name == "edge") != (last == 4) || (e.Name == "mgmt" && last > 2) {
 				t.Errorf("%s, %s : point d'appel des tunnels", name, e.Name)
 			}
 		}

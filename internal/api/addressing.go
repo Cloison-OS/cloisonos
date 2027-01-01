@@ -136,6 +136,9 @@ func addressingStatus(v *netapply.View, i *enclaves.Interface, dry bool) {
 	if !ok {
 		return
 	}
+	if n, ok := v.Net.Find(i.Name); ok {
+		i.Status.FIB, i.Status.Perimeters = &n.FIB, exposing(v, i.Name)
+	}
 	if !dry {
 		i.Status.Addressing = &enclaves.AddressingStatus{State: a.State, Detail: a.Detail, Deadline: a.Deadline}
 	}
@@ -159,11 +162,14 @@ func changeAddressing(v *netapply.View, c *netclass.Config, name string, p *inte
 		return "", nil
 	}
 	self, others := v.Neighbors(name)
-	if err := next.Check(self.Scope, others); err != nil {
+	if err := next.Check(self.Scope.Enclave, name, others); err != nil {
 		var no *netclass.AddressingRefusal
 		if errors.As(err, &no) {
 			return "", invalidField("#/spec"+no.Pointer, no.Detail)
 		}
+		return "", err
+	}
+	if err := keeps(v, c, self.Scope.Enclave, name, next); err != nil {
 		return "", err
 	}
 	var id [16]byte

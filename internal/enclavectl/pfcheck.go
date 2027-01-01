@@ -63,7 +63,7 @@ func routeIn(name string, args ...string) []string {
 func (t *Tool) pfctl(ctx context.Context, name string, args ...string) ([]byte, error) {
 	out, err := t.Exec(ctx, Command{Stdin: pfDevice,
 		Args: pfctlIn(name, append([]string{"-q", "-p", "/dev/stdin"}, args...)...)})
-	if err == nil && len(out) > maxProbe {
+	if err == nil && len(out) > maxOutput {
 		err = errors.New("pfctl : sortie trop longue")
 	}
 	return out, err
@@ -235,7 +235,7 @@ func (t *Tool) diffPF(ctx context.Context, r *Ruleset) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if len(out) > maxProbe {
+	if len(out) > maxOutput {
 		return "", errors.New("pfctl : sortie trop longue")
 	}
 	want := sections(out)

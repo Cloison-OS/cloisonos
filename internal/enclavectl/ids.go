@@ -23,7 +23,7 @@ import (
 // généralisation de l'image doit l'effacer avec interfaces.json.
 const IDsFile = "enclave-ids.json"
 
-const maxIDs = 64 << 10
+const maxIDs = 128 << 10
 
 // identities sont les UUID tirés pour cette instance.
 type identities struct {
@@ -33,6 +33,8 @@ type identities struct {
 	InstanceID string            `json:"instance_id"`
 	Enclaves   map[string]string `json:"enclaves"`
 	Interfaces map[string]string `json:"interfaces"`
+	// Perimeters : UUID du Perimeter default, par Enclave.
+	Perimeters map[string]string `json:"perimeters,omitempty"`
 }
 
 func loadIdentities(path string) (*identities, error) {
@@ -50,7 +52,7 @@ func loadIdentities(path string) (*identities, error) {
 		return nil, errors.New("fichier illisible")
 	}
 	seen := map[string]bool{}
-	for _, m := range []map[string]string{ids.Enclaves, ids.Interfaces} {
+	for _, m := range []map[string]string{ids.Enclaves, ids.Interfaces, ids.Perimeters} {
 		for _, u := range m {
 			if !enclavestate.ValidUUID(u) || seen[u] {
 				return nil, errors.New("UUID invalide ou en double")
@@ -124,6 +126,9 @@ func (t *Tool) identify(st *enclavestate.File, af *cinit.AssignmentFile) error {
 	if ids.Interfaces == nil {
 		ids.Interfaces = map[string]string{}
 	}
+	if ids.Perimeters == nil {
+		ids.Perimeters = map[string]string{}
+	}
 	drawn := false
 	get := func(m map[string]string, name string) string {
 		if m[name] == "" {
@@ -134,6 +139,7 @@ func (t *Tool) identify(st *enclavestate.File, af *cinit.AssignmentFile) error {
 	}
 	for _, e := range st.Enclaves {
 		get(ids.Enclaves, e.Name)
+		get(ids.Perimeters, e.Name)
 		for _, i := range e.Interfaces {
 			get(ids.Interfaces, i.Name)
 		}

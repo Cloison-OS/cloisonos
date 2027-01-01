@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/netip"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/Cloison-OS/cloisonos/internal/atomicfile"
@@ -19,7 +20,7 @@ import (
 // ni l'attribution des interfaces ni pf. À côté de l'état, mêmes droits.
 const NetworkPath = "/var/run/cloison/enclaves/network.json"
 
-const maxNetwork = 1 << 20
+const maxNetwork = 4 << 20
 
 // Network est le contenu de ce fichier. Il vient de l'attribution et de la configuration
 // enregistrée, jamais d'une jail.
@@ -33,11 +34,64 @@ type Network struct {
 	Interfaces []NetworkInterface `json:"interfaces"`
 	// Rules : jeu principal de chaque Enclave en place, dans l'ordre d'évaluation.
 	Rules []Rule `json:"rules"`
+	// Tunnels : ceux que les Perimeters peuvent citer.
+	Tunnels []netclass.Tunnel `json:"tunnels,omitempty"`
+	// Perimeters : ce qui est en place, default de chaque Enclave compris.
+	Perimeters []Perimeter `json:"perimeters,omitempty"`
+}
+
+// États d'un Perimeter.
+const (
+	PerimeterApplied = "applied"
+	PerimeterFailed  = "failed" // rien n'en est en place ; cause dans Detail
+)
+
+// Perimeter dit quelle version d'un Perimeter est en place.
+type Perimeter struct {
+	Enclave uint32 `json:"enclave"`
+	ID      uint32 `json:"id"`
+	UUID    string `json:"uuid,omitempty"`
+	Version int    `json:"version,omitempty"`
+	State   string `json:"state"`
+	Detail  string `json:"detail,omitempty"`
+	// Refused : paquets refusés depuis l'application ; Connections : connexions en cours.
+	Refused     uint64 `json:"refused_packets"`
+	Connections uint64 `json:"connections"`
+}
+
+// Site rend ce que l'adressage en vigueur d'une Enclave offre à ses Perimeters.
+func (n *Network) Site(enclave uint32) *netclass.Site {
+	s := &netclass.Site{Enclave: enclave}
+	for _, t := range n.Tunnels {
+		if t.Enclave == enclave {
+			s.Tunnels = append(s.Tunnels, t)
+		}
+	}
+	for _, i := range n.Interfaces {
+		if i.Enclave != enclave {
+			continue
+		}
+		l := netclass.LAN{UUID: i.UUID, Name: i.Name, FIB: i.FIB}
+		if i.Addressing != nil {
+			l.Networks = i.Addressing.InForce.Prefixes()
+			for _, p := range l.Networks {
+				s.Addresses = append(s.Addresses, p.Addr())
+			}
+		}
+		s.LANs = append(s.LANs, l)
+		for _, p := range i.Addresses {
+			if !slices.Contains(s.Addresses, p.Addr()) {
+				s.Addresses = append(s.Addresses, p.Addr())
+			}
+		}
+	}
+	return s
 }
 
 // NetworkInterface porte les cases que déclare l'attribution d'une interface, et son
 // adressage.
 type NetworkInterface struct {
+	UUID     string          `json:"uuid,omitempty"`
 	Name     string          `json:"name"`
 	Enclave  uint32          `json:"enclave"`
 	Declared netclass.Blocks `json:"declared"`

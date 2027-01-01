@@ -50,12 +50,14 @@ type bench struct {
 	limits      []string            // règles rctl ; elles survivent aux jails
 	posed       func(string) string // altère une règle posée ; vide : perdue
 	clock       time.Time
+	perims      map[string]string // règles de l'ancre de chaque Perimeter
+	routes      []string          // « table destination interface », posées vers une interface
 }
 
 func newBench(t *testing.T, af *cinit.AssignmentFile) *bench {
 	t.Helper()
 	dir := t.TempDir()
-	b := &bench{t: t, jails: map[string]bool{}, pfOff: map[string]bool{}, pf: map[string]string{}, anchors: 512, admin: "10.0.3.15/24", dhcp: true, level: "-1", wan: []string{"203.0.113.10/24", "fe80::1:2/64"},
+	b := &bench{t: t, jails: map[string]bool{}, pfOff: map[string]bool{}, pf: map[string]string{}, perims: map[string]string{}, anchors: 512, admin: "10.0.3.15/24", dhcp: true, level: "-1", wan: []string{"203.0.113.10/24", "fe80::1:2/64"},
 		clock: time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)}
 	b.Tool = &Tool{StateDir: filepath.Join(dir, "state"), StateFile: filepath.Join(dir, "run/enclaves/state.json"),
 		Roots: filepath.Join(dir, "roots"), Run: filepath.Join(dir, "run"), Anchors: filepath.Join(dir, "anchors"),
@@ -143,6 +145,20 @@ func (b *bench) exec(_ context.Context, c Command) ([]byte, error) {
 		b.jails[strings.TrimPrefix(a[2], "name=")] = true
 	case has("/jail -r"):
 		delete(b.jails, a[2])
+	case has(" -a cloison/enclaves/2/perimeters"):
+		return b.perimeter(a, string(c.Input)), nil
+	case has("-iface"): // add -fib N -inet réseau -iface interface
+		b.routes = append(b.routes, a[6]+" "+a[8]+" "+a[10])
+	case has("route -j edge -n delete -fib"):
+		b.routes = slices.DeleteFunc(b.routes, func(r string) bool { return strings.HasPrefix(r, a[6]+" "+a[8]+" ") })
+	case has("/netstat -j edge"):
+		rows := []string{`{"destination":"default","flags":"UGS","interface-name":"vtnet0"}`, `{"destination":"172.16.50.0/24","flags":"U","interface-name":"vtnet0"}`}
+		for _, r := range b.routes {
+			if f := strings.Fields(r); f[0] == a[5] {
+				rows = append(rows, fmt.Sprintf(`{"destination":%q,"flags":"US","interface-name":%q}`, strings.TrimSuffix(f[1], "/32"), f[2]))
+			}
+		}
+		return []byte(`{"statistics":{"route-information":{"route-table":{"rt-family":[{"rt-entry":[` + strings.Join(rows, ",") + `]}]}}}}`), nil
 	case has("-s info"):
 		if b.pfOff[a[1]] {
 			return []byte("Status: Disabled"), nil
@@ -212,6 +228,35 @@ func (b *bench) exec(_ context.Context, c Command) ([]byte, error) {
 	return nil, nil
 }
 
+// perimeter imite pfctl sur les ancres des Perimeters.
+func (b *bench) perimeter(a []string, input string) []byte {
+	at := a[slices.Index(a, "-a")+1]
+	has := func(s string) bool { return slices.Contains(a, s) }
+	switch {
+	case has("Anchors"):
+		var out string
+		for n, r := range b.perims {
+			if r != "" {
+				out += "  " + n + "\n"
+			}
+		}
+		return []byte(out)
+	case has("-nvf"):
+		return []byte(input)
+	case has("-F"):
+		delete(b.perims, at)
+	case has("-f"):
+		b.perims[at] = input
+	case has("rules"):
+		var out string
+		for l := range strings.Lines(b.perims[at]) {
+			out += l + "  [ Evaluations: 9         Packets: 2         Bytes: 84          States: 1     ]\n  [ Inserted: uid 0 pid 1 State Creations: 0 ]\n"
+		}
+		return []byte(out)
+	}
+	return nil
+}
+
 // normal imite la réécriture des règles par pfctl.
 func normal(text string) string {
 	_, text, _ = strings.Cut(text, "\n") // commentaire de tête
@@ -278,7 +323,7 @@ func TestHostIdentity(t *testing.T) {
 		jail := slices.Contains(f, "-j") || f[0] == "/usr/sbin/jexec"
 		want := jail
 		switch {
-		case f[0] == "/bin/pgrep", f[0] == "/bin/pkill":
+		case f[0] == "/bin/pgrep", f[0] == "/bin/pkill", f[0] == "/usr/bin/netstat":
 			want = false
 		case f[0] == "/sbin/route" && slices.Contains(f, "get"): // lecture
 			want = false

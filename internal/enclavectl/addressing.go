@@ -385,6 +385,10 @@ func (t *Tool) decide(af *cinit.AssignmentFile, old *ledger, st *enclavestate.Fi
 			t.reverted(a, e, "refusé : "+clip(err.Error(), 200))
 			continue
 		}
+		if by, err := t.breaks(pol, a, want, boot); err != nil {
+			t.reverted(a, e, "refusé : Perimeter "+by+" : "+clip(err.Error(), 200))
+			continue
+		}
 		same := want.Equal(initial(base, a.Name, a.Enclave))
 		switch {
 		case !needsTrial(a.Enclave) || same:
@@ -402,6 +406,18 @@ func (t *Tool) decide(af *cinit.AssignmentFile, old *ledger, st *enclavestate.Fi
 		fresh = append(fresh, a.Name)
 	}
 	return l, fresh
+}
+
+// breaks refuse un adressage qui ferait tomber un Perimeter en place. Au démarrage, rien n'est
+// encore publié : le Perimeter sera refusé à son tour.
+func (t *Tool) breaks(pol *netclass.Policy, a ifsel.Assignment, want netclass.Addressing, boot bool) (string, error) {
+	n, err := enclavestate.LoadNetwork(t.networkFile())
+	if err != nil || boot {
+		return "", nil
+	}
+	i, _ := n.Find(a.Name)
+	c := pol.Config()
+	return n.Site(enclaveIDs[a.Enclave]).Readdress(i.UUID, want, c.EnclavePerimeters(enclaveIDs[a.Enclave]))
 }
 
 func (t *Tool) reverted(a ifsel.Assignment, e *entry, cause string) {
@@ -558,6 +574,12 @@ func (t *Tool) apply(ctx context.Context, before, after *plan, st *enclavestate.
 // applyEnclave rend les interfaces où lancer dhclient.
 func (t *Tool) applyEnclave(ctx context.Context, before, after *plan, e *enclave, st *enclavestate.File, force bool) ([]string, error) {
 	b := before.enclave(e.Name)
+	// Les Perimeters tiennent aux adresses et aux tables : fermés, puis remis par publish.
+	if e.Name == enclavestate.Edge {
+		if err := t.closePerimeters(ctx, e, nil); err != nil {
+			return nil, err
+		}
+	}
 	// pf d'abord : ses règles ne dépendent que des familles et du DHCP de chaque interface.
 	anchors, err := t.anchorLimit(ctx, e.Name)
 	if err != nil {

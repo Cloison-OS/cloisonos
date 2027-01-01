@@ -296,7 +296,7 @@ block in log quick on vtnet1 from <IF_PRIVATE_EXT_vtnet1> to any label "class:vt
 	}
 }
 
-// Invariants de tout jeu, dont l'ordre décidé : refus, indispensables, classes, tunnels.
+// Invariants de tout jeu, dont l'ordre décidé : refus, indispensables, classes, Perimeters, tunnels.
 func TestPFInvariants(t *testing.T) {
 	yes := true
 	all := netclass.Blocks{Public: &yes, PublicExt: &yes, Private: &yes, PrivateExt: &yes, Bogon: &yes}
@@ -308,7 +308,7 @@ func TestPFInvariants(t *testing.T) {
 		p := mustPlan(t, af, both)
 		for _, e := range p.enclaves() {
 			r := p.ruleset(e, netclass.OriginPolicy(), 1024)
-			rank, last := map[Origin]int{OriginBase: 0, OriginClass: 2, OriginTunnels: 3}, 0
+			rank, last := map[Origin]int{OriginBase: 0, OriginClass: 2, OriginPerimeters: 3, OriginTunnels: 4}, 0
 			classes := 0
 			for _, l := range r.Rules {
 				if l.Origin == "" || l.Reason == "" {
@@ -348,7 +348,7 @@ func TestPFInvariants(t *testing.T) {
 			if !strings.Contains(r.Text(), "anchors 1024,") || strings.Contains(r.Text(), "rdr pass") {
 				t.Errorf("%s, %s :\n%s", name, e.Name, r.Text())
 			}
-			if e.Name == "edge" && last != 3 || e.Name == "mgmt" && last == 3 {
+			if (e.Name == "edge") != (last == 4) || (e.Name == "mgmt" && last > 2) {
 				t.Errorf("%s, %s : point d'appel des tunnels", name, e.Name)
 			}
 		}

@@ -24,6 +24,7 @@ const (
 	hdrSetCookie       = "Set-Cookie"
 	hdrConnection      = "Connection"
 	hdrETag            = "ETag"
+	hdrLocation        = "Location"
 	hdrIfMatch         = "If-Match"
 )
 
@@ -91,6 +92,7 @@ func document() (*openapi.Document, error) {
 			{Name: tagStatus, Description: "État de l'appliance."},
 			{Name: tagEnclaves, Description: "Enclaves et interfaces : lecture (ADR-0025, A46)."},
 			{Name: tagNetwork, Description: "Alias de la plateforme, cases (ADR-0037) et adressage des interfaces."},
+			{Name: tagPerimeters, Description: "Perimeters : qui joint quoi, par quel tunnel et par quels services (ADR-0005)."},
 			{Name: tagAutomatic, Description: "Objets automatiques en lecture seule (ADR-0034)."},
 			{Name: tagSpec, Description: "Cette spécification (A32.21)."},
 		},
@@ -254,6 +256,12 @@ func operation(rt route, set *schema.Set) (*openapi.Operation, error) {
 		if o.body {
 			sc = body
 		}
+		if o.response != nil {
+			var err error
+			if sc, err = set.Of(o.response, schema.Response); err != nil {
+				return nil, err
+			}
+		}
 		r := response(o.desc, sc, o.headers)
 		if e := op.Responses[strconv.Itoa(o.status)]; e != nil {
 			r.Description += " " + apiv0.ProblemType + " : " + e.Description
@@ -324,6 +332,7 @@ func headers() map[string]*openapi.Header {
 			Schema: &schema.Schema{Type: "string"}},
 		hdrETag: {Description: "Étiquette de ce qui se modifie dans l'objet, à rendre dans If-Match.",
 			Schema: &schema.Schema{Type: "string", Pattern: `^"[0-9a-f]{32}"$`}},
+		hdrLocation: {Description: "Chemin de l'objet créé.", Schema: &schema.Schema{Type: "string", Pattern: "^/api/v0/"}},
 		hdrConnection: {Description: "HTTP/1.1, 413 payload_too_large : close. La réponse part complète, puis le reste du corps " +
 			"refusé est lu et jeté (jamais au-delà du plafond absolu de 2 Mio, ni plus de 2 s) avant la fermeture : " +
 			"le client lit la réponse au lieu d'une connexion coupée en plein envoi.",

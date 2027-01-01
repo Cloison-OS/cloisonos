@@ -60,6 +60,8 @@ type otherResponse struct {
 	desc    string
 	headers []string
 	body    bool
+	// response : prototype d'un autre corps que celui de la réponse réussie.
+	response any
 }
 
 // params rend les paramètres du chemin ({enclave}…), dans l'ordre.
@@ -141,12 +143,13 @@ func safeMethod(m string) bool {
 
 // Étiquettes des opérations.
 const (
-	tagSession   = "session"
-	tagStatus    = "status"
-	tagAutomatic = "automatic"
-	tagEnclaves  = "enclaves"
-	tagNetwork   = "network"
-	tagSpec      = "openapi"
+	tagSession    = "session"
+	tagStatus     = "status"
+	tagAutomatic  = "automatic"
+	tagEnclaves   = "enclaves"
+	tagNetwork    = "network"
+	tagPerimeters = "perimeters"
+	tagSpec       = "openapi"
 )
 
 // routes : toutes les routes de l'API v0 (référentiel des routes, § 7).
@@ -223,7 +226,7 @@ var routes = []route{
 			applyDescription + " Avertissements sans blocage : status.warnings. " + addressingDescription,
 		session: (*Server).patchInterface, request: interfacePatch{}, maxBody: MaxObjectBody, conditional: true,
 		status: http.StatusOK, response: enclaves.Interface{}, okDesc: "Interface modifiée.", headers: []string{hdrETag},
-		query: []string{paramDryRun}, errors: []string{apiv0.CodeInvalidParameter, apiv0.CodeReadOnly, apiv0.CodeConfirmationRefused,
+		query: []string{paramDryRun}, errors: []string{apiv0.CodeInvalidParameter, apiv0.CodeReadOnly, apiv0.CodeConfirmationRefused, apiv0.CodeConflict,
 			apiv0.CodeEnclavesUnavailable, apiv0.CodeConfigUnavailable}},
 	{method: "PUT", path: apiv0.PathInterface, id: "replaceInterface", tag: tagNetwork,
 		summary: "Remplacer la configuration d'une interface",
@@ -231,7 +234,7 @@ var routes = []route{
 			applyDescription + " " + addressingDescription,
 		session: (*Server).putInterface, request: interfacePut{}, maxBody: MaxObjectBody, conditional: true,
 		status: http.StatusOK, response: enclaves.Interface{}, okDesc: "Interface modifiée.", headers: []string{hdrETag},
-		query: []string{paramDryRun}, errors: []string{apiv0.CodeInvalidParameter, apiv0.CodeReadOnly, apiv0.CodeEnclavesUnavailable, apiv0.CodeConfigUnavailable}},
+		query: []string{paramDryRun}, errors: []string{apiv0.CodeInvalidParameter, apiv0.CodeReadOnly, apiv0.CodeConflict, apiv0.CodeEnclavesUnavailable, apiv0.CodeConfigUnavailable}},
 	{method: "GET", path: apiv0.PathAliases, id: "listAliases", tag: tagNetwork,
 		summary: "Alias d'une Enclave",
 		description: "Alias lisibles depuis l'Enclave, triés par nom. Ceux de la plateforme (RFC_…, NET_…, SYS_…) sont à system et " +
@@ -250,6 +253,45 @@ var routes = []route{
 		session: (*Server).patchAlias, request: aliasPatch{}, maxBody: MaxObjectBody, conditional: true,
 		status: http.StatusOK, response: alias{}, okDesc: "Alias modifié.", headers: []string{hdrETag},
 		query: []string{paramDryRun}, errors: []string{apiv0.CodeInvalidParameter, apiv0.CodeReadOnly, apiv0.CodeEnclavesUnavailable, apiv0.CodeConfigUnavailable}},
+	{method: "GET", path: apiv0.PathPerimeters, id: "listPerimeters", tag: tagPerimeters,
+		summary:     "Perimeters d'une Enclave",
+		description: "Triés par identifiant. default (0) existe toujours : en lecture seule, il dit que tout est refusé.",
+		session:     (*Server).listPerimeters, status: http.StatusOK, response: perimeterList{}, okDesc: "Perimeters.",
+		query: []string{paramLimit, paramCursor}, errors: perimeterErrors},
+	{method: "POST", path: apiv0.PathPerimeters, id: "createPerimeter", tag: tagPerimeters,
+		summary:     "Créer un Perimeter",
+		description: "mgmt et system n'ont que default : 403 read_only. " + perimeterDescription,
+		session:     (*Server).createPerimeter, request: perimeterCreate{}, maxBody: MaxObjectBody,
+		status: http.StatusCreated, response: perimeter{}, okDesc: "Perimeter créé.", headers: []string{hdrETag, hdrLocation},
+		others: []otherResponse{{status: http.StatusOK, desc: "Essai (dry_run) : admis, rien n'est écrit.", headers: []string{hdrETag}, body: true}},
+		query:  []string{paramDryRun}, errors: append([]string{apiv0.CodeReadOnly, apiv0.CodeReservedName, apiv0.CodeAlreadyExists, apiv0.CodeConflict, apiv0.CodeLimitExceeded}, perimeterErrors...)},
+	{method: "GET", path: apiv0.PathPerimeter, id: "getPerimeter", tag: tagPerimeters,
+		summary: "Un Perimeter", description: "Tunnels et interfaces y sont rendus par leur nom.",
+		session: (*Server).getPerimeter, status: http.StatusOK, response: perimeter{}, okDesc: "Perimeter ; ETag, sauf pour default.",
+		headers: []string{hdrETag}, errors: perimeterErrors},
+	{method: "PATCH", path: apiv0.PathPerimeter, id: "updatePerimeter", tag: tagPerimeters,
+		summary:     "Modifier un Perimeter",
+		description: "Un champ absent garde sa valeur ; un tableau est remplacé en entier. " + perimeterDescription,
+		session:     (*Server).patchPerimeter, request: perimeterPatch{}, maxBody: MaxObjectBody, conditional: true,
+		status: http.StatusOK, response: perimeter{}, okDesc: "Perimeter modifié.", headers: []string{hdrETag},
+		query: []string{paramDryRun}, errors: append([]string{apiv0.CodeReadOnly, apiv0.CodeAlreadyExists, apiv0.CodeConflict, apiv0.CodeLimitExceeded}, perimeterErrors...)},
+	{method: "PUT", path: apiv0.PathPerimeter, id: "replacePerimeter", tag: tagPerimeters,
+		summary:     "Remplacer un Perimeter",
+		description: "Comme PATCH, avec le nom et toute la déclaration : voie des automates. Un corps identique ne change rien. " + perimeterDescription,
+		session:     (*Server).putPerimeter, request: perimeterPut{}, maxBody: MaxObjectBody, conditional: true,
+		status: http.StatusOK, response: perimeter{}, okDesc: "Perimeter modifié.", headers: []string{hdrETag},
+		query: []string{paramDryRun}, errors: append([]string{apiv0.CodeReadOnly, apiv0.CodeAlreadyExists, apiv0.CodeConflict, apiv0.CodeLimitExceeded}, perimeterErrors...)},
+	{method: "DELETE", path: apiv0.PathPerimeter, id: "deletePerimeter", tag: tagPerimeters,
+		summary:     "Supprimer un Perimeter",
+		description: "Ses règles, ses routes et ses connexions disparaissent dans la minute ; ses tunnels restent montés.",
+		session:     (*Server).deletePerimeter, conditional: true, status: http.StatusNoContent, okDesc: "Perimeter supprimé.",
+		others: []otherResponse{{status: http.StatusOK, desc: "Essai (dry_run) : ce que la suppression couperait.", response: perimeterDeletion{}}},
+		query:  []string{paramDryRun}, errors: append([]string{apiv0.CodeReadOnly}, perimeterErrors...)},
+	{method: "GET", path: apiv0.PathPerimeterAuto, id: "listPerimeterAutomatic", tag: tagAutomatic,
+		summary:     "Objets automatiques d'un Perimeter",
+		description: "Règles et routes que la plateforme en déduit, en lecture seule ; pour default, ce que le jeu de l'Enclave refuse en son nom.",
+		session:     (*Server).perimeterAutomatic, status: http.StatusOK, response: perimeterAutomatic{}, okDesc: "Objets automatiques.",
+		errors: perimeterErrors},
 	{method: "GET", path: apiv0.PathAutomatic, id: "listAutomatic", tag: tagAutomatic,
 		summary:     "Objets automatiques de toutes les Enclaves",
 		description: "Alias et règles en lecture seule, regroupés par parent (ADR-0034), et règles de chaque Enclave (rules). Aucun paramètre de requête admis.",
@@ -273,6 +315,13 @@ var routes = []route{
 		session: (*Server).spec, status: http.StatusOK, response: openAPIDocument{}, okDesc: "Spécification OpenAPI 3.1."},
 }
 
+// perimeterErrors : erreurs communes aux routes des Perimeters.
+var perimeterErrors = []string{apiv0.CodeInvalidParameter, apiv0.CodeEnclavesUnavailable, apiv0.CodeConfigUnavailable}
+
+const perimeterDescription = "Enregistré d'un bloc, puis contrôlé de nouveau et appliqué dans la minute (status.application). Un changement " +
+	"qui touche le trafic coupe les connexions de ce Perimeter, pas celles des autres. 400 : le corps est fautif à lui seul ; 409 : il se heurte à " +
+	"un autre objet. ?dry_run=true contrôle tout sans rien écrire."
+
 const applyDescription = "status.application dit où en est l'application : un échec n'annule pas la modification, il est rejoué. " +
 	"?dry_run=true contrôle tout sans rien écrire."
 
@@ -289,7 +338,8 @@ var pathParams = map[string]pathParam{
 	"alias":   {"AliasRef", "Alias : nom."},
 	"interface": {"ObjectRef", "Interface : nom, UUID (forme longue ou courte, casse indifférente) ou identifiant numérique " +
 		"(0 à 4 294 967 295)."},
-	"tunnel": {"AnchorRef", "Tunnel de l'Enclave : nom, UUID (forme longue ou courte, casse indifférente) ou identifiant numérique (0 à 65 535)."},
+	"perimeter": {"AnchorRef", "Perimeter de l'Enclave : nom, UUID (forme longue ou courte, casse indifférente) ou identifiant numérique (0 à 65 535)."},
+	"tunnel":    {"AnchorRef", "Tunnel de l'Enclave : nom, UUID (forme longue ou courte, casse indifférente) ou identifiant numérique (0 à 65 535)."},
 }
 
 // pathParam : composant du schéma d'un paramètre de chemin, et sa description.

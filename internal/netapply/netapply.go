@@ -108,7 +108,7 @@ func (m *Manager) View() (*View, error) {
 			return nil, errors.Join(ErrUnavailable, err, nerr)
 		}
 		// Absente et jamais écrite : rien à signaler.
-		if c := p.Config(); !errors.Is(err, os.ErrNotExist) || len(c.Aliases)+len(c.Interfaces) > 0 {
+		if c := p.Config(); !errors.Is(err, os.ErrNotExist) || len(c.Aliases)+len(c.Interfaces)+len(c.Perimeters) > 0 {
 			reason = err.Error()
 		}
 	}
@@ -410,6 +410,40 @@ func (v *View) Neighbors(iface string) (self netclass.Neighbor, others []netclas
 		}
 	}
 	return self, others
+}
+
+// Site rend ce qu'une Enclave offre à ses Perimeters, avec l'adressage voulu ; Net non nil.
+func (v *View) Site(enclave uint32) *netclass.Site {
+	s := v.Net.Site(enclave)
+	for n := range s.LANs {
+		l := &s.LANs[n]
+		a, ok := v.Addressing(l.Name)
+		if !ok {
+			continue
+		}
+		if l.Networks, l.FIB = a.Wanted.Prefixes(), 0; a.Wanted.OwnFIB(enclave) {
+			l.FIB = n + 1 // le rang, comme cloison-enclave
+		}
+		for _, p := range l.Networks {
+			if !slices.Contains(s.Addresses, p.Addr()) {
+				s.Addresses = append(s.Addresses, p.Addr())
+			}
+		}
+	}
+	return s
+}
+
+// Perimeter rend ce que cloison-enclave dit d'un Perimeter : sa version enregistrée, en place
+// ou en échec ; à défaut, en attente. Le constat est vide s'il n'en dit rien.
+func (v *View) Perimeter(p *netclass.Perimeter) (state, detail string, seen enclavestate.Perimeter) {
+	for _, o := range v.Net.Perimeters {
+		if o.Enclave == p.Enclave && o.ID == p.ID && o.UUID == p.UUID {
+			if seen = o; o.Version == p.Version {
+				return o.State, o.Detail, o
+			}
+		}
+	}
+	return Pending, "", seen
 }
 
 // Modified dit si des membres sont enregistrés pour un alias.

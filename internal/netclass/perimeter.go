@@ -269,6 +269,15 @@ func count(pointer string, n, low, high int) error {
 	return nil
 }
 
+// list contrôle une liste facultative : absente, ou non vide. Une liste vide de ports se lirait
+// « aucun » et voudrait dire « tous ».
+func list(pointer string, v []string, high int) error {
+	if v == nil {
+		return nil
+	}
+	return count(pointer, len(v), 1, high)
+}
+
 // Valid contrôle ce qui ne dépend que du Perimeter lui-même.
 func (p *Perimeter) Valid() error {
 	if err := count("/bindings", len(p.Bindings), 1, MaxBindings); err != nil {
@@ -286,7 +295,7 @@ func (p *Perimeter) Valid() error {
 		if b.Mode != "" && b.Mode != ModeShared {
 			return reject(RefusedField, at+"/mode", "mode inconnu")
 		}
-		if err := count(at+"/remote_prefixes", len(b.RemotePrefixes), 0, MaxRemotes); err != nil {
+		if err := list(at+"/remote_prefixes", b.RemotePrefixes, MaxRemotes); err != nil {
 			return err
 		}
 		for i, s := range b.RemotePrefixes {
@@ -364,7 +373,7 @@ func (s Service) valid(at string) error {
 	default:
 		return reject(RefusedField, at+"/protocol", "protocole inconnu")
 	}
-	if err := count(at+"/ports", len(s.Ports), 0, MaxPorts); err != nil {
+	if err := list(at+"/ports", s.Ports, MaxPorts); err != nil {
 		return err
 	}
 	for n, p := range s.Ports {

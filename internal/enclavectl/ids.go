@@ -3,20 +3,18 @@
 package enclavectl
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
-	"time"
 
 	"github.com/Cloison-OS/cloisonos/internal/atomicfile"
 	"github.com/Cloison-OS/cloisonos/internal/audit"
 	"github.com/Cloison-OS/cloisonos/internal/cinit"
 	"github.com/Cloison-OS/cloisonos/internal/cinit/ifsel"
 	"github.com/Cloison-OS/cloisonos/internal/enclavestate"
+	"github.com/Cloison-OS/cloisonos/internal/naming"
 )
 
 // IDsFile garde les UUID, dans le répertoire d'état de cloison-init (root, 0700). La
@@ -132,7 +130,7 @@ func (t *Tool) identify(st *enclavestate.File, af *cinit.AssignmentFile) error {
 	drawn := false
 	get := func(m map[string]string, name string) string {
 		if m[name] == "" {
-			m[name] = newUUID(t.now())
+			m[name] = naming.NewUUID(t.now())
 			drawn = true
 		}
 		return m[name]
@@ -161,18 +159,4 @@ func (t *Tool) identify(st *enclavestate.File, af *cinit.AssignmentFile) error {
 		}
 	}
 	return nil
-}
-
-// newUUID tire un UUID version 7 (RFC 9562, § 5.7) : 48 bits d'heure, 74 de hasard.
-func newUUID(now time.Time) string {
-	var u [16]byte
-	_, _ = rand.Read(u[:]) // n'échoue jamais (Go 1.24)
-	ms := now.UnixMilli()
-	for i := range 6 {
-		u[i] = byte(ms >> (40 - 8*i))
-	}
-	u[6] = u[6]&0x0f | 0x70
-	u[8] = u[8]&0x3f | 0x80
-	h := hex.EncodeToString(u[:])
-	return h[:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:]
 }

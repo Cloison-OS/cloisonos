@@ -43,6 +43,8 @@ type NetworkInterface struct {
 	Declared netclass.Blocks `json:"declared"`
 	// Addresses : adresses constatées, bail compris.
 	Addresses []netip.Prefix `json:"addresses,omitempty"`
+	// FIB : table de routage que lui donne l'adressage en vigueur ; 0 : celle de l'Enclave.
+	FIB int `json:"fib,omitempty"`
 	// Addressing : nil si l'outil ne sait pas le modifier (attribution d'une version
 	// antérieure).
 	Addressing *Addressing `json:"addressing,omitempty"`

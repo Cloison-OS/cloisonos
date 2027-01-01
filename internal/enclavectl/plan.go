@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/Cloison-OS/cloisonos/internal/cinit"
@@ -82,6 +83,9 @@ type port struct {
 	Addrs  []netip.Prefix
 	MTU    int
 	Routes []cinit.Route
+	// FIB : sa table de routage ; 0 : celle de l'Enclave. Le rang de l'interface dans son
+	// Enclave, à partir de 1 : l'attribution ne change qu'à l'initialisation, donc lui non plus.
+	FIB int
 	// Declared : cases de l'attribution ; la configuration enregistrée l'emporte.
 	Declared netclass.Blocks
 }
@@ -106,14 +110,17 @@ type enclave struct {
 	GatewayPort string
 }
 
-func (e *enclave) v4() bool { return slices.ContainsFunc(e.Ports, port.v4) }
-func (e *enclave) v6() bool { return slices.ContainsFunc(e.Ports, port.v6) }
-
 func (e *enclave) link() string {
 	if e.Name == enclavestate.Mgmt {
 		return linkMgmt
 	}
 	return linkEdge
+}
+
+// shared rend les interfaces qui emploient la table de routage de l'Enclave, seules à porter
+// les flux de la plateforme.
+func (e *enclave) shared() []port {
+	return slices.DeleteFunc(slices.Clone(e.Ports), func(p port) bool { return p.FIB != 0 })
 }
 
 // names rend les interfaces attendues dans l'Enclave, lien compris.
@@ -139,9 +146,9 @@ func (p *plan) single() bool { return len(p.Edge.Ports) == 0 }
 // viaLink dit si les flux de la plateforme passent par le lien pour cette famille.
 func (p *plan) viaLink(v6 bool) bool {
 	if v6 {
-		return p.Edge.v6()
+		return slices.ContainsFunc(p.Edge.shared(), port.v6)
 	}
-	return p.Edge.v4()
+	return slices.ContainsFunc(p.Edge.shared(), port.v4)
 }
 
 func (p *plan) enclaves() []*enclave { return []*enclave{&p.Edge, &p.Mgmt} }
@@ -201,6 +208,11 @@ func planOf(af *cinit.AssignmentFile) (*plan, error) {
 		}
 		pt.Declared = a.Blocks
 		e := p.enclave(a.Enclave)
+		if supported(af) && initial(af, a.Name, a.Enclave).OwnFIB(e.ID) {
+			if pt.FIB = len(e.Ports) + 1; pt.FIB >= fibs {
+				return nil, fmt.Errorf("Enclave %s : trop d'interfaces", e.Name)
+			}
+		}
 		e.Ports = append(e.Ports, pt)
 	}
 	for _, r := range af.Enclaves {
@@ -279,19 +291,39 @@ var harden = []string{
 	"net.inet6.ip6.accept_rtadv=0",
 }
 
-// sysctls rend les réglages d'une Enclave : seule edge relaie.
+// fibs : tables de routage d'une Enclave qui relaie, et de l'hôte. Le nombre se relève à
+// chaud et ne redescend pas.
+const fibs = 128
+
+// sysctls rend les réglages d'une Enclave : seule edge relaie, et a plusieurs tables de
+// routage. Une adresse n'entre que dans celle de son interface.
 func (e *enclave) sysctls() []string {
-	fwd := "0"
-	if e.Name == enclavestate.Edge {
-		fwd = "1"
+	if e.Name != enclavestate.Edge {
+		return append(slices.Clone(harden), "net.inet.ip.forwarding=0", "net.inet6.ip6.forwarding=0")
 	}
-	return append(slices.Clone(harden), "net.inet.ip.forwarding="+fwd, "net.inet6.ip6.forwarding="+fwd)
+	return append(slices.Clone(harden), "net.inet.ip.forwarding=1", "net.inet6.ip6.forwarding=1",
+		"net.add_addr_allfibs=0", "net.fibs="+strconv.Itoa(fibs))
 }
 
-// route est une route à poser : destination (« default » ou préfixe) et passerelle.
+// route est une route à poser dans une table : destination (« default » ou préfixe) et
+// passerelle.
 type route struct {
+	fib     int
 	v6      bool
 	to, via string
+}
+
+// args rend les arguments de route(8), sa table comprise.
+func (r route) args(action string) []string {
+	out := []string{action}
+	if r.fib != 0 {
+		out = append(out, "-fib", strconv.Itoa(r.fib))
+	}
+	out = append(out, family(r.v6), r.to)
+	if action == "add" {
+		out = append(out, r.via)
+	}
+	return out
 }
 
 // routes rend les routes d'une Enclave : sa passerelle, ses routes statiques et,
@@ -320,7 +352,7 @@ func (p *plan) routes(e *enclave) []route {
 			if via.Is6() && via.IsLinkLocalUnicast() {
 				via = via.WithZone(pt.Name)
 			}
-			out = append(out, route{v6: via.Is6(), to: r.To.Masked().String(), via: via.String()})
+			out = append(out, route{fib: pt.FIB, v6: via.Is6(), to: r.To.Masked().String(), via: via.String()})
 		}
 	}
 	if e.Gateway4 != "" {

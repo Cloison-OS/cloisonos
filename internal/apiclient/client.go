@@ -226,6 +226,7 @@ type Interface struct {
 			Code   string `json:"code"`
 			Detail string `json:"detail"`
 		} `json:"warnings"`
+		FIB *int `json:"fib"` // nil comme Spec
 		// Addressing : dernier changement d'adressage ; nil comme Spec.
 		Addressing *struct {
 			State    string    `json:"state"` // pending, applied, unconfirmed, reverted

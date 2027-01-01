@@ -181,6 +181,13 @@ func (p *plan) ruleset(e *enclave, pol *netclass.Policy, anchors int) *Ruleset {
 				`block in log quick on %s from <%s> to any label "class:%s:%s"`, pt.Name, t.Name, pt.Name, c)
 		}
 	}
+	// Une interface qui a sa table de routage ne porte rien d'autre : ni flux de la plateforme,
+	// ni paquet d'un tunnel.
+	for _, pt := range e.Ports {
+		if pt.FIB != 0 {
+			r.add(SectionFilter, OriginBase, pt.Name, "Réseau local : rien n'y passe sans une règle qui le nomme.", "block drop quick on %s all", pt.Name)
+		}
+	}
 	// 3. Tunnels.
 	if e.Name == enclavestate.Edge {
 		calls := tunnelrules.Enclave{ID: e.ID}.TunnelsAnchor() + "/*"
@@ -190,7 +197,7 @@ func (p *plan) ruleset(e *enclave, pol *netclass.Policy, anchors int) *Ruleset {
 		// l'interface, hors lien local ; sans lui, pf alterne entre toutes. Leur ordre est tenu
 		// par applyEnclave et restoreAddrs.
 		const nat = "Les adresses du lien entre Enclaves ne sortent jamais : la première de l'interface les remplace."
-		for _, pt := range e.Ports {
+		for _, pt := range e.shared() {
 			if pt.v4() {
 				r.add(SectionNAT, OriginLink, pt.Name, nat, "nat on %s inet from %s to any -> (%s:0)", pt.Name, linkMgmt4.Addr(), pt.Name)
 			}
@@ -307,7 +314,7 @@ func (p *plan) pfEdge(r *Ruleset, e *enclave) {
 		for _, s := range services {
 			for _, l := range s.lines(v6) {
 				r.pass(s.origin, linkEdge, s.name+" de la plateforme, reçu de mgmt.", "in quick on %s %s", linkEdge, fmt.Sprintf(l, linkSource(v6)))
-				for _, pt := range e.Ports {
+				for _, pt := range e.shared() {
 					if (v6 && pt.v6()) || (!v6 && pt.v4()) {
 						r.pass(s.origin, pt.Name, s.name+" de la plateforme, vers ses seuls serveurs.", "out quick on %s %s", pt.Name, fmt.Sprintf(l, "("+pt.Name+")"))
 					}

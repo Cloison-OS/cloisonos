@@ -193,9 +193,15 @@ func (b *bench) exec(_ context.Context, c Command) ([]byte, error) {
 	case has(" " + ProbeArg + " 1"):
 		return []byte(`[{"name":"epair0a","up":true,"addrs":[]},{"name":"vtnet0","up":true,"addrs":["` + b.admin + `"]},{"name":"vtnet1","up":true,"addrs":["` + b.admin + `"]}]`), nil
 	case has(" " + ProbeArg + " 2"):
-		return []byte(`[{"name":"epair0b","up":true,"addrs":[]},{"name":"vtnet0","up":true,"addrs":["` + strings.Join(b.wan, `","`) + `"],"refused":"` + b.refused + `"}]`), nil
+		wan, _ := json.Marshal(append([]string{}, b.wan...))
+		return []byte(`[{"name":"epair0b","up":true,"addrs":[]},{"name":"vtnet0","up":true,"addrs":` + string(wan) + `,"refused":"` + b.refused + `"}]`), nil
 	case b.noLink && strings.HasSuffix(l, "ifconfig -j mgmt vtnet1"):
 		return []byte("vtnet1: flags=...\n\tstatus: no carrier\n"), nil
+	case strings.HasSuffix(l, " -alias"):
+		b.wan = slices.DeleteFunc(slices.Clone(b.wan), func(p string) bool {
+			at, _, _ := strings.Cut(a[len(a)-2], "%")
+			return a[3] == "vtnet0" && strings.HasPrefix(p, at+"/")
+		})
 	case has("route -j edge -n get -inet default"):
 		return []byte("   route to: default\n    gateway: 192.0.2.254\n  interface: vtnet0\n"), nil
 	case has("ifconfig -j mgmt -l"):

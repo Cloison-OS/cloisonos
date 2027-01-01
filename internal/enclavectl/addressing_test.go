@@ -337,6 +337,59 @@ func TestReaddressHostile(t *testing.T) {
 	}
 }
 
+// Une interface d'edge sans passerelle a sa table de routage : elle n'en change que sans
+// adresse, lien local compris, et ne porte plus aucun flux de la plateforme.
+func TestReaddressTable(t *testing.T) {
+	af := dual()
+	af.Network[0].Addresses, af.Network[0].Routes[0].Via = prefixes("192.0.2.10/24", "2001:db8::10/64"), netip.MustParseAddr("192.0.2.9")
+	af.Enclaves[2].Gateway4 = "192.0.2.1"
+	b := newBench(t, af)
+	b.wan = []string{"192.0.2.10/24", "fe80::1:2/64"}
+	b.up()
+	b.has("/sbin/sysctl net.fibs=128", "jail -c name=edge", "sysctl -j edge", "ifconfig vtnet0 down", "ifconfig vtnet0 fib 0", "ifconfig vtnet0 vnet edge")
+	if b.at("ifconfig -j edge vtnet0 fib") >= 0 {
+		t.Error("interface à passerelle hors de la table de l'Enclave")
+	}
+	table := func(want int) {
+		t.Helper()
+		n, err := enclavestate.LoadNetwork(filepath.Join(filepath.Dir(b.StateFile), "network.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i, _ := n.Find("vtnet0"); i.FIB != want {
+			t.Errorf("table publiée %d, attendue %d", i.FIB, want)
+		}
+	}
+	table(0)
+	lan := static(change1, "", "192.0.2.10/24")
+	lan.IPv6.Addresses = []string{"2001:db8::10/64"}
+	b.save("vtnet0", lan)
+	b.refresh()
+	// Les mêmes adresses sont retirées, puis reposées dans la nouvelle table.
+	b.has("vtnet0 inet 192.0.2.10 -alias", "vtnet0 inet6 ifdisabled", "vtnet0 inet6 fe80::1:2%vtnet0 -alias", "vtnet0 fib 1",
+		"vtnet0 inet6 -ifdisabled auto_linklocal", "vtnet0 inet 192.0.2.10/24 alias", "vtnet0 inet6 2001:db8::10/64 alias",
+		"route -j edge -n add -fib 1 -inet 198.51.100.0/24 192.0.2.9")
+	table(1)
+	set := b.pf["edge"]
+	if !strings.Contains(set, "block drop quick on vtnet0 all\nanchor ") || strings.Contains(set, "nat on vtnet0") || strings.Contains(set, "port 853") {
+		t.Errorf("filtrage :\n%s", set)
+	}
+	b.reboot()
+	b.has("vtnet0 fib 0", "ifconfig -j edge vtnet0 fib 1", "vtnet0 inet6 -ifdisabled", "vtnet0 inet 192.0.2.10/24", "add -fib 1 -inet 198.51.100.0/24")
+	// Une adresse qui reste interdit le changement de table : l'ancien adressage revient.
+	b.wan = []string{"192.0.2.10/24", "192.0.2.99/24"}
+	b.save("vtnet0", static(change2, "192.0.2.1", "192.0.2.10/24"))
+	b.Refresh(t.Context())
+	if a := b.published("vtnet0"); a.State != "reverted" || a.InForce.IPv4.Gateway != "" {
+		t.Errorf("%+v", a)
+	}
+	b.wan = nil
+	b.save("vtnet0", static("33333333333333333333333333333333", "192.0.2.1", "192.0.2.10/24"))
+	b.refresh()
+	b.has("vtnet0 fib 0", "vtnet0 inet 192.0.2.10/24 alias", "add -inet default 192.0.2.1")
+	table(0)
+}
+
 // Constantes tenues à deux endroits.
 func TestSharedNetworks(t *testing.T) {
 	l := netclass.LinkNetworks()

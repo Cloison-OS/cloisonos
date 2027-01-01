@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -426,6 +427,13 @@ func (a *app) printInterface(i apiclient.Interface) error {
 	}
 	if err == nil && i.Spec != nil && i.Spec.IPv4 != nil && i.Spec.IPv6 != nil {
 		_, err = fmt.Fprintf(a.Stdout, "IPv4      : %s\nIPv6      : %s\nAdressage : %s\n", family(i.Spec.IPv4), family(i.Spec.IPv6), addressing(i))
+	}
+	if err == nil && i.Status.FIB != nil {
+		table := "celle de l'Enclave"
+		if *i.Status.FIB != 0 {
+			table = strconv.Itoa(*i.Status.FIB) + ", propre à l'interface"
+		}
+		_, err = fmt.Fprintf(a.Stdout, "Table     : %s\n", table)
 	}
 	return err
 }

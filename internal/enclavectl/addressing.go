@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -310,11 +311,6 @@ func reachable(n cinit.InterfaceNetwork, via netip.Addr) bool {
 	return (via.Is4() && n.DHCP4) || slices.ContainsFunc(n.Addresses, func(p netip.Prefix) bool { return p.Contains(via) })
 }
 
-// scopeOf rend la portée des contrôles d'une interface : son Enclave.
-func scopeOf(a ifsel.Assignment) netclass.Scope {
-	return netclass.Scope{Enclave: enclaveIDs[a.Enclave]}
-}
-
 // neighbors rend les autres interfaces, telles que les contrôles les voient. st : dernier
 // état relevé, pour les baux ; nil au démarrage.
 func neighbors(af *cinit.AssignmentFile, st *enclavestate.File, name string) []netclass.Neighbor {
@@ -324,7 +320,7 @@ func neighbors(af *cinit.AssignmentFile, st *enclavestate.File, name string) []n
 			continue
 		}
 		w := initial(af, a.Name, a.Enclave)
-		n := netclass.Neighbor{Name: a.Name, Scope: scopeOf(a), Addresses: w.Prefixes(),
+		n := netclass.Neighbor{Name: a.Name, Scope: w.Scope(enclaveIDs[a.Enclave], a.Name), Addresses: w.Prefixes(),
 			Gateway4: w.IPv4.Gateway != "", Gateway6: w.IPv6.Gateway != ""}
 		if o := observed(st, a.Enclave, a.Name); o != nil {
 			n.Addresses = append(n.Addresses, o.Addresses...)
@@ -385,7 +381,7 @@ func (t *Tool) decide(af *cinit.AssignmentFile, old *ledger, st *enclavestate.Fi
 		// qui est confirmé.
 		e.Change, e.Trial, e.Reverted = want.Change, nil, ""
 		base := overlay(af, l)
-		if err := want.Check(scopeOf(a), neighbors(base, st, a.Name)); err != nil {
+		if err := want.Check(enclaveIDs[a.Enclave], a.Name, neighbors(base, st, a.Name)); err != nil {
 			t.reverted(a, e, "refusé : "+clip(err.Error(), 200))
 			continue
 		}
@@ -600,7 +596,7 @@ func (t *Tool) applyEnclave(ctx context.Context, before, after *plan, e *enclave
 		changed = append(changed, pt)
 		drop := slices.Clone(was.Addrs)
 		o := observed(st, e.Name, pt.Name)
-		if o != nil && !force {
+		if o != nil && !force && was.FIB == pt.FIB {
 			kept[pt.Name] = inOrder(o.Addresses, pt.Addrs)
 		}
 		if o != nil && (force || relaunch || !pt.DHCP4) {
@@ -609,7 +605,7 @@ func (t *Tool) applyEnclave(ctx context.Context, before, after *plan, e *enclave
 		cut = t.dropAddrs(ctx, e.Name, pt.Name, drop, kept[pt.Name]) || cut
 	}
 	for _, pt := range changed {
-		if err := t.setIPv6(ctx, e, pt, b.port(pt.Name)); err != nil {
+		if err := t.settleTable(ctx, e, pt, b.port(pt.Name), force); err != nil {
 			return nil, err
 		}
 	}
@@ -624,7 +620,7 @@ func (t *Tool) applyEnclave(ctx context.Context, before, after *plan, e *enclave
 		if r.to == "default" && !r.v6 && e.GatewayPort != "" && e.Gateway4 == "" && len(dhcp) == 0 {
 			continue // posée par le bail, qui reste
 		}
-		_ = t.run(ctx, routeIn(e.Name, "delete", family(r.v6), r.to)...)
+		_ = t.run(ctx, routeIn(e.Name, r.args("delete")...)...)
 	}
 	for _, r := range now {
 		if err := t.addRoute(ctx, e.Name, r); err != nil {
@@ -681,17 +677,31 @@ func (t *Tool) dropAddrs(ctx context.Context, encl, name string, drop, keep []ne
 	return len(done) > 0
 }
 
-// setIPv6 ouvre ou ferme IPv6 sur une interface sans adresse. ifdisabled laisse l'adresse
-// de lien local en place, inutilisable : un service qui voudrait y écouter échouerait, le
-// relais le premier. Elle est donc retirée ; auto_linklocal la recrée au besoin.
-func (t *Tool) setIPv6(ctx context.Context, e *enclave, pt, was port) error {
-	ifc := ifconfigIn(e.Name, pt.Name, "inet6")
-	if pt.v6() {
-		return t.run(ctx, append(ifc, "-ifdisabled", "auto_linklocal")...)
+// settleTable donne à une interface sans adresse sa table de routage, puis y ouvre ou y ferme
+// IPv6. force : sa table actuelle est incertaine, sauf dans mgmt, qui n'en a qu'une.
+func (t *Tool) settleTable(ctx context.Context, e *enclave, pt, was port, force bool) error {
+	move := pt.FIB != was.FIB || (force && e.Name == enclavestate.Edge)
+	if move || (was.v6() && !pt.v6()) {
+		if err := t.closeIPv6(ctx, e, pt.Name, move); err != nil {
+			return err
+		}
 	}
-	if !was.v6() {
+	if move {
+		if err := t.run(ctx, ifconfigIn(e.Name, pt.Name, "fib", strconv.Itoa(pt.FIB))...); err != nil {
+			return err
+		}
+	}
+	if !pt.v6() {
 		return nil
 	}
+	return t.run(ctx, ifconfigIn(e.Name, pt.Name, "inet6", "-ifdisabled", "auto_linklocal")...)
+}
+
+// closeIPv6 ferme IPv6 sur une interface. ifdisabled laisse l'adresse de lien local en place,
+// inutilisable : un service qui voudrait y écouter échouerait, le relais le premier. Elle est
+// donc retirée ; auto_linklocal la recrée au besoin. bare : refuse s'il reste une adresse.
+func (t *Tool) closeIPv6(ctx context.Context, e *enclave, name string, bare bool) error {
+	ifc := ifconfigIn(e.Name, name, "inet6")
 	if err := t.run(ctx, append(ifc, "ifdisabled")...); err != nil {
 		return err
 	}
@@ -701,10 +711,16 @@ func (t *Tool) setIPv6(ctx context.Context, e *enclave, pt, was port) error {
 	}
 	for _, i := range ifs {
 		for _, a := range i.Addresses {
-			if i.Name != pt.Name || !a.Addr().Is6() || !a.Addr().IsLinkLocalUnicast() {
+			if i.Name != name {
 				continue
 			}
-			if err := t.run(ctx, append(ifc, a.Addr().WithZone(pt.Name).String(), "-alias")...); err != nil {
+			if !a.Addr().Is6() || !a.Addr().IsLinkLocalUnicast() {
+				if bare {
+					return errors.New(name + " garde l'adresse " + a.String())
+				}
+				continue
+			}
+			if err := t.run(ctx, append(ifc, a.Addr().WithZone(name).String(), "-alias")...); err != nil {
 				return err
 			}
 		}
@@ -786,7 +802,7 @@ func (t *Tool) restoreAddrs(ctx context.Context, p *plan, e *enclave) error {
 		return nil
 	}
 	for _, r := range routes {
-		_ = t.run(ctx, routeIn(e.Name, "delete", family(r.v6), r.to)...)
+		_ = t.run(ctx, routeIn(e.Name, r.args("delete")...)...)
 		if err := t.addRoute(ctx, e.Name, r); err != nil {
 			return err
 		}

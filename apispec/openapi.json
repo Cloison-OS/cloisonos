@@ -3510,6 +3510,12 @@
             "type": "boolean",
             "description": "Vrai pour un lien entre Enclaves, créé par la plateforme ; faux pour une interface rattachée à l'Enclave. Ne dit rien du câble."
           },
+          "fib": {
+            "type": "integer",
+            "description": "Table de routage de l'interface : 0 est celle de l'Enclave. Une interface d'edge adressée, sans DHCP ni passerelle, a la sienne : son réseau peut recouvrir celui d'une autre, et ne communique avec aucun autre. Absent comme spec.",
+            "minimum": -9007199254740991,
+            "maximum": 9007199254740991
+          },
           "mac": {
             "type": "string",
             "description": "Adresse MAC ; absente si l'interface n'en a pas.",

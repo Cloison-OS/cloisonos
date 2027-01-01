@@ -352,6 +352,10 @@ func (t *Tool) create(ctx context.Context) error {
 	if err := t.devfsRules(ctx); err != nil {
 		return err
 	}
+	// Une interface garde sa table en changeant de pile réseau : l'hôte en a autant que edge.
+	if err := t.run(ctx, "/sbin/sysctl", "net.fibs="+strconv.Itoa(fibs)); err != nil {
+		return err
+	}
 	for _, e := range p.enclaves() {
 		if err := t.createJail(ctx, e); err != nil {
 			return &failure{e.Name, err}
@@ -658,11 +662,14 @@ func placeholder(path string) error {
 	return l.Close()
 }
 
-// moveInterfaces donne à la jail son bout du lien et ses interfaces, non montées.
+// moveInterfaces donne à la jail son bout du lien et ses interfaces, non montées, dans la
+// première table de routage, la seule que toute Enclave possède.
 func (t *Tool) moveInterfaces(ctx context.Context, e *enclave) error {
 	for _, n := range e.names() {
-		if err := t.run(ctx, "/sbin/ifconfig", n, "down"); err != nil {
-			return err
+		for _, set := range [][]string{{"down"}, {"fib", "0"}} {
+			if err := t.run(ctx, append([]string{"/sbin/ifconfig", n}, set...)...); err != nil {
+				return err
+			}
 		}
 		if err := t.run(ctx, "/sbin/ifconfig", n, "vnet", e.Name); err != nil {
 			return err
@@ -692,6 +699,11 @@ func (t *Tool) linkUp(ctx context.Context, e *enclave) error {
 func (t *Tool) address(ctx context.Context, p *plan, e *enclave) error {
 	for _, pt := range e.Ports {
 		ifc := ifconfigIn(e.Name, pt.Name)
+		if pt.FIB != 0 {
+			if err := t.run(ctx, append(ifc, "fib", strconv.Itoa(pt.FIB))...); err != nil {
+				return err
+			}
+		}
 		if pt.MTU != 0 {
 			if err := t.run(ctx, append(ifc, "mtu", strconv.Itoa(pt.MTU))...); err != nil {
 				return err
@@ -736,7 +748,7 @@ func family(v6 bool) string {
 }
 
 func (t *Tool) addRoute(ctx context.Context, encl string, r route) error {
-	if err := t.run(ctx, routeIn(encl, "add", family(r.v6), r.to, r.via)...); err != nil {
+	if err := t.run(ctx, routeIn(encl, r.args("add")...)...); err != nil {
 		return fmt.Errorf("route %s par %s : %w", r.to, r.via, err)
 	}
 	return nil
@@ -945,7 +957,7 @@ func (t *Tool) publish(p *plan, st *enclavestate.File) error {
 		Interfaces: []enclavestate.NetworkInterface{}, Rules: []enclavestate.Rule{}}
 	for _, e := range []*enclave{&p.Mgmt, &p.Edge} {
 		for _, pt := range e.Ports {
-			i := enclavestate.NetworkInterface{Name: pt.Name, Enclave: e.ID, Declared: pt.Declared, Addressing: addressing(af, l, pt.Name, e.Name)}
+			i := enclavestate.NetworkInterface{Name: pt.Name, Enclave: e.ID, Declared: pt.Declared, FIB: pt.FIB, Addressing: addressing(af, l, pt.Name, e.Name)}
 			if o := observed(st, e.Name, pt.Name); o != nil {
 				i.Addresses = o.Addresses
 			}

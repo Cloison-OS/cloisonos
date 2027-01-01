@@ -400,6 +400,7 @@ func (v *View) Neighbors(iface string) (self netclass.Neighbor, others []netclas
 		n := netclass.Neighbor{Name: i.Name, Scope: netclass.Scope{Enclave: i.Enclave}, Addresses: slices.Clone(i.Addresses)}
 		if a, ok := v.Addressing(i.Name); ok {
 			n.Addresses = append(n.Addresses, a.Wanted.Prefixes()...)
+			n.Scope = a.Wanted.Scope(i.Enclave, i.Name)
 			n.Gateway4, n.Gateway6 = a.Wanted.IPv4.Gateway != "", a.Wanted.IPv6.Gateway != ""
 		}
 		if i.Name == iface {

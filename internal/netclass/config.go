@@ -23,7 +23,7 @@ const DefaultConfig = "/var/db/cloison-api/network.json"
 const ConfigVersion = 1
 
 // MaxConfig borne le fichier.
-const MaxConfig = 256 << 10
+const MaxConfig = 1 << 20
 
 // Config est la configuration enregistrée : ce qui diffère des valeurs d'origine. L'API,
 // sans privilège, l'écrit ; cloison-enclave, root, la lit sans lui faire confiance.
@@ -33,6 +33,8 @@ type Config struct {
 	Aliases []Change `json:"aliases,omitempty"`
 	// Interfaces : cases réglées. Elles l'emportent sur la déclaration cloison:.
 	Interfaces []InterfaceConfig `json:"interfaces,omitempty"`
+	// Perimeters : ceux de toutes les Enclaves, sans default.
+	Perimeters []Perimeter `json:"perimeters,omitempty"`
 }
 
 // InterfaceConfig porte les cases et l'adressage enregistrés d'une interface. Une interface qui n'est
@@ -45,10 +47,11 @@ type InterfaceConfig struct {
 }
 
 func (Config) Schema() schema.Object {
-	return schema.Object{Name: "NetworkConfig", Description: "Alias et cases des interfaces.", Fields: map[string]schema.Field{
+	return schema.Object{Name: "NetworkConfig", Description: "Alias, cases et adressage des interfaces, Perimeters.", Fields: map[string]schema.Field{
 		"version":    {Description: "Version du format.", Min: schema.Int(ConfigVersion), Max: schema.Int(ConfigVersion)},
 		"aliases":    {Description: "Alias modifiés.", MaxItems: 64},
 		"interfaces": {Description: "Cases réglées, par interface.", MaxItems: 64},
+		"perimeters": {Description: "Perimeters.", MaxItems: 64 * MaxPerimeters},
 	}}
 }
 
@@ -95,6 +98,7 @@ func (p *Policy) Config() Config {
 	c := p.config
 	c.Aliases = slices.Clone(c.Aliases)
 	c.Interfaces = slices.Clone(c.Interfaces)
+	c.Perimeters = slices.Clone(c.Perimeters)
 	return c
 }
 
@@ -153,6 +157,9 @@ func (c *Config) Policy() (*Policy, error) {
 			return nil, err
 		}
 		p.blocks[i.Name] = i.Blocks
+	}
+	if err := c.checkPerimeters(); err != nil {
+		return nil, err
 	}
 	return p, nil
 }

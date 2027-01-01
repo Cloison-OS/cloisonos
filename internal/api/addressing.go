@@ -23,7 +23,7 @@ import (
 )
 
 // Adressage des interfaces : l'API enregistre un changement ; cloison-enclave, root, le
-// contrôle de nouveau et l'applique dans la minute. Sur l'interface d'administration, il
+// contrôle de nouveau et l'applique aussitôt. Sur l'interface d'administration, il
 // l'annule si l'API n'a pas enregistré de confirmation avant l'échéance.
 
 // confirmMargin : l'API cesse d'accepter une confirmation un peu avant l'échéance, pour

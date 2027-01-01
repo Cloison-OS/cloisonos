@@ -283,7 +283,7 @@ var routes = []route{
 		query: []string{paramDryRun}, errors: append([]string{apiv0.CodeReadOnly, apiv0.CodeAlreadyExists, apiv0.CodeConflict, apiv0.CodeLimitExceeded}, perimeterErrors...)},
 	{method: "DELETE", path: apiv0.PathPerimeter, id: "deletePerimeter", tag: tagPerimeters,
 		summary:     "Supprimer un Perimeter",
-		description: "Ses règles, ses routes et ses connexions disparaissent dans la minute ; ses tunnels restent montés.",
+		description: "Ses règles, ses routes et ses connexions disparaissent en quelques secondes, dans la minute au plus tard ; ses tunnels restent montés.",
 		session:     (*Server).deletePerimeter, conditional: true, status: http.StatusNoContent, okDesc: "Perimeter supprimé.",
 		others: []otherResponse{{status: http.StatusOK, desc: "Essai (dry_run) : ce que la suppression couperait.", response: perimeterDeletion{}}},
 		query:  []string{paramDryRun}, errors: append([]string{apiv0.CodeReadOnly}, perimeterErrors...)},
@@ -318,14 +318,14 @@ var routes = []route{
 // perimeterErrors : erreurs communes aux routes des Perimeters.
 var perimeterErrors = []string{apiv0.CodeInvalidParameter, apiv0.CodeEnclavesUnavailable, apiv0.CodeConfigUnavailable}
 
-const perimeterDescription = "Enregistré d'un bloc, puis contrôlé de nouveau et appliqué dans la minute (status.application). Un changement " +
+const perimeterDescription = "Enregistré d'un bloc, puis contrôlé de nouveau et appliqué en quelques secondes, dans la minute au plus tard (status.application). Un changement " +
 	"qui touche le trafic coupe les connexions de ce Perimeter, pas celles des autres. 400 : le corps est fautif à lui seul ; 409 : il se heurte à " +
 	"un autre objet. ?dry_run=true contrôle tout sans rien écrire."
 
 const applyDescription = "status.application dit où en est l'application : un échec n'annule pas la modification, il est rejoué. " +
 	"?dry_run=true contrôle tout sans rien écrire."
 
-const addressingDescription = "Adressage : appliqué dans la minute (status.addressing). Sur une interface d'administration, il est à " +
+const addressingDescription = "Adressage : appliqué en quelques secondes, dans la minute au plus tard (status.addressing). Sur une interface d'administration, il est à " +
 	"l'essai : l'API redémarre avec ses nouvelles adresses, et sans confirmation (PATCH, confirm à true) par la nouvelle adresse avant " +
 	"status.addressing.deadline, ou après un redémarrage, l'adressage précédent revient de lui-même."
 

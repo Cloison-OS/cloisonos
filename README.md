@@ -175,13 +175,14 @@ Seul détenteur du cache scellé, de la clé locale, de la KEK et des clés de l
 
 ## cloison-enclave : Enclaves par défaut (#38)
 
-Outil lancé en root par rc, une fois, après `cloison-init` et avant tout réseau ; aucun processus ne reste (ADR-0025, révision du 2026-12-28). Il lit l'attribution de `cloison-init` (`interfaces.json`) et crée les jails VNET `mgmt` et `edge`. L'hôte (`system`) ne garde que `lo0`, sans adresse ni route.
+Outil lancé en root par rc, une fois, après `cloison-init` et avant tout réseau (ADR-0025, révision du 2026-12-28). Seul `watch` reste, sous `daemon(8)`. Il lit l'attribution de `cloison-init` (`interfaces.json`) et crée les jails VNET `mgmt` et `edge`. L'hôte (`system`) ne garde que `lo0`, sans adresse ni route.
 
 | Commande | Rôle |
 |---|---|
 | `up` | crée les Enclaves ; déjà en place, relève seulement leur état |
 | `down` | les défait : interfaces rendues à l'hôte, désactivées et sans adresse |
-| `refresh` | relève l'état, contrôle pf en entier et remet en place un jeu altéré, relance un `dhclient` arrêté (cron, chaque minute) ; `-restart` : services rc relancés si les adresses d'administration changent d'un relevé réussi de `mgmt` à l'autre |
+| `refresh` | relève l'état, contrôle pf en entier et remet en place un jeu altéré, relance un `dhclient` arrêté (cron, chaque minute) ; `-restart` : services rc relancés si les adresses d'administration changent d'un relevé réussi de `mgmt` à l'autre ; `-wait` : attend la fin d'une opération en cours, au lieu de lui laisser la place |
+| `watch` | lance `refresh` dès que l'API a remplacé sa configuration réseau (service `cloison_watch`) |
 | `devd` | expose à `mgmt` le socket de devd, à chaque démarrage du démon de temps (ADR-0030) |
 | `rules` | affiche les règles pf que donnent l'attribution et la configuration enregistrée, sans rien appliquer |
 
@@ -204,6 +205,11 @@ Outil lancé en root par rc, une fois, après `cloison-init` et avant tout rése
   | pf inactif, refus par défaut ou filtrage Ethernet absent | interfaces de l'Enclave coupées, sans rechargement |
 
   Le contenu des ancres de tunnel, les limites et les options ne sont pas comparés.
+- **Application immédiate** : toute la configuration réseau de l'API (adressage, alias, cases, Perimeters, suppressions comprises) tient dans un fichier, qu'elle remplace par renommage. `watch`, root dans l'hôte, surveille son répertoire (`kqueue`) et lance le même `refresh` que cron.
+  - Le remplacement est le signal : il ne porte aucune donnée, et l'API n'a rien de plus à joindre. `watch` ne lit pas le fichier ; `refresh` refait tous les contrôles.
+  - Une seconde d'attente d'abord : la réponse de l'API part avant que son adresse change, et les écritures voisines ne font qu'un relevé. Quatre secondes de repos ensuite : une rafale donne un relevé toutes les cinq secondes environ, pas plus.
+  - Un seul relevé à la fois (verrou de l'outil). Un changement fait pendant un relevé en demande un autre. Un relevé commencé va à son terme, même si `watch` s'arrête.
+  - `watch` arrêté : le relevé de chaque minute applique. À son départ, il en lance un.
 - **Lien** : `epair0`, `192.0.0.0/29` et un réseau ULA. Sans interface dans `edge` (une seule carte), les mêmes flux sortent par la passerelle de `mgmt`.
 - **Réseau piloté par l'hôte** : `pfctl`, `ifconfig`, `route`, `sysctl` et `dhclient` agissent dans une jail sous l'identité d'audit 64001, que seul l'hôte peut poser et que le module `mac_cloisonpf` exige (dépôt build). Une Enclave ne change donc ni ses règles, ni ses interfaces, adresses et routes, ni ses sysctl. Depuis l'hôte, en dépannage : `setaudit -U -a 64001 ifconfig -j edge …`.
 - **Contrôle à la création** : `filtertunnel` vaut 1 en IPv4 et en IPv6 (pf voit ce qu'IPsec a déchiffré), et `lo0` calcule ses sommes de contrôle (`-txcsum -txcsum6`). Sinon, aucune Enclave n'est gardée.
@@ -270,7 +276,7 @@ Paquet `internal/netclass` (ADR-0037, révision du 2026-12-29). Chaque interface
   | `applied` | en vigueur dans `edge`, connexions refusées coupées |
   | `pending` | en cours |
   | `failed` | enregistrée, mais `cloison-pfd` a échoué ou ne répond pas : rejouée (1 s, puis délai doublé jusqu'à 1 min) ; le contrôle de chaque minute pose le filtrage en attendant, sans couper |
-  | `periodic` | interface de `mgmt`, que `cloison-pfd` ne sert pas : contrôle de chaque minute, sans coupure |
+  | `periodic` | interface de `mgmt`, que `cloison-pfd` ne sert pas : posé par `cloison-enclave` en quelques secondes, sans coupure |
 
   Au démarrage de l'API, toutes les classes sont renvoyées : un arrêt entre l'écriture et l'application se rattrape.
 - **Avertissements** sans blocage (`status.warnings`) : `public_address_private_sources` et `public_and_private_refused`.
@@ -280,7 +286,7 @@ Paquet `internal/netclass` (ADR-0037, révision du 2026-12-29). Chaque interface
 
 ### Adressage des interfaces (J4)
 
-Les adresses, la passerelle et le DHCP d'une interface de `mgmt` ou d'`edge` se changent par l'API et la CLI. L'API enregistre un souhait dans `network.json` (`addressing`, désigné par un identifiant tiré au hasard) ; `cloison-enclave refresh`, chaque minute, le contrôle de nouveau et l'applique dans la jail.
+Les adresses, la passerelle et le DHCP d'une interface de `mgmt` ou d'`edge` se changent par l'API et la CLI. L'API enregistre un souhait dans `network.json` (`addressing`, désigné par un identifiant tiré au hasard) ; `cloison-enclave` le contrôle de nouveau et l'applique dans la jail, en quelques secondes (« Application immédiate », plus haut).
 
 - **Champs** : `spec.ipv4` (`dhcp`, `addresses`, `gateway`) et `spec.ipv6` (`addresses`, `gateway`), 16 adresses par famille au plus. `PATCH` garde les champs absents, `PUT` exige tout `spec`. MTU et routes statiques restent celles de l'initialisation ; une route dont la passerelle n'est plus joignable est écartée (`enclave.routes.dropped`).
 - **Refusés** par l'API, puis par root (`netclass.Addressing.Check`) : plages réservées, réseau de la sonde ou du lien entre Enclaves, adresse déjà portée par une autre interface, réseau en double dans une Enclave, passerelle hors réseau, seconde passerelle d'une famille ; sur `mgmt`, adresse hors des plages d'administration ou plus aucune adresse. Même réseau sur deux Enclaves : avertissement `networks_overlap`.
@@ -311,7 +317,7 @@ Un Perimeter est une population : d'où elle vient (tunnels et réseaux distants
 - **Refusés** par l'API, puis par root à chaque relevé (`Site.Check`) : tunnel ou interface inconnus, interface dans la table de l'Enclave, réseau non connecté, réseau distant qui recouvre une plage réservée, un réseau de la même interface ou un autre Perimeter, toutes les adresses, identités qui se recouvrent, ICMP avec des ports, plus de 2 000 règles. Un adressage qui casserait un Perimeter est refusé (`409 conflict`).
 - **Règles** : ancre `cloison/enclaves/2/perimeters/<id>`. Le service se contrôle à l'entrée ; la sortie n'admet que ce qui est entré par l'autre côté du même Perimeter (`received-on`). États liés à leur interface. La traduction se fait sur l'interface locale.
 - **Adresses de l'appliance** : refusées avant tout Perimeter, depuis un réseau local comme depuis un tunnel, et sous l'identité traduite aussi.
-- **Changement** : règles retirées, connexions de ce Perimeter coupées, routes, règles nouvelles. Nom et description ne coupent rien. Application dans la minute, `status.application` : `pending`, `applied`, `failed` (cause dans `detail`, réessayée).
+- **Changement** : règles retirées, connexions de ce Perimeter coupées, routes, règles nouvelles. Nom et description ne coupent rien. Application en quelques secondes, `status.application` : `pending`, `applied`, `failed` (cause dans `detail`, réessayée).
 - **Échec** : un Perimeter refusé, ou qui ne s'applique pas, est fermé ; les autres restent. Liste des tunnels illisible : tous sont fermés. Une règle ou une route en trop ou en moins est réparée dans la minute, avec l'alerte `perimeter.drift` pour les règles.
 - **CLI** : `cloison perimeter list|show|rules|create|set|delete` ; `cloison perimeter -h`.
 - **Audit** : `network.perimeter.changed`, `….refused`, `perimeter.applied`, `perimeter.closed`, alertes `perimeter.failed`, `perimeter.drift`, `perimeters.tunnels.unreadable`.

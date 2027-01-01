@@ -23,7 +23,7 @@ import (
 )
 
 // Perimeters (ADR-0005) : l'API contrôle et enregistre un Perimeter d'un bloc ; cloison-enclave,
-// root, le contrôle de nouveau et l'applique dans la minute. Un corps désigne tunnels et
+// root, le contrôle de nouveau et l'applique aussitôt. Un corps désigne tunnels et
 // interfaces par leur nom ou leur UUID ; l'enregistrement garde l'UUID, la réponse rend le nom.
 
 type perimeter struct {
@@ -613,7 +613,7 @@ func (perimeterSpec) Schema() schema.Object {
 func (perimeterStatus) Schema() schema.Object {
 	return schema.Object{Name: "PerimeterStatus", Description: "Constat sur un Perimeter.", Fields: map[string]schema.Field{
 		"read_only": {Description: "Vrai pour default."},
-		"application": {Description: "applied : règles et routes en place ; pending : enregistré, appliqué dans la minute ; failed : rien n'en est " +
+		"application": {Description: "applied : règles et routes en place ; pending : enregistré, appliqué en quelques secondes, dans la minute au plus tard ; failed : rien n'en est " +
 			"en place (detail), rejoué chaque minute. Absent d'un essai (dry_run)."},
 		"refused_packets": {Description: "Paquets refusés depuis l'application. default : paquets des tunnels et des réseaux locaux " +
 			"vers les adresses de l'appliance.", Min: schema.Int(0)},

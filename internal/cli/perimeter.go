@@ -212,7 +212,7 @@ func (a *app) perimeter(ctx context.Context, token string) error {
 		tw := tabwriter.NewWriter(a.Stdout, 0, 0, 2, ' ', 0)
 		fmt.Fprintln(tw, "ID\tNOM\tTUNNELS\tINTERFACES\tAPPLICATION\tREFUSÉS")
 		for _, p := range all {
-			fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%d\n", p.ID, clean(p.Name), names(tunnels(p)), names(exposed(p)), perimeterState(p.Status.Application), p.Status.Refused)
+			fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%d\n", p.ID, clean(p.Name), names(tunnels(p)), names(exposed(p)), application(p.Status.Application), p.Status.Refused)
 		}
 		return tw.Flush()
 	case "rules":
@@ -238,7 +238,7 @@ func (a *app) perimeter(ctx context.Context, token string) error {
 			return err
 		}
 		if !a.dry {
-			fmt.Fprintln(a.Stderr, "Supprimé ; ses connexions sont coupées dans la minute.")
+			fmt.Fprintln(a.Stderr, "Supprimé ; ses connexions sont coupées en quelques secondes.")
 			return nil
 		}
 		if a.json {
@@ -267,7 +267,7 @@ func (a *app) perimeter(ctx context.Context, token string) error {
 	case a.dry:
 		fmt.Fprintln(a.Stderr, "Essai : admis, rien n'est écrit.")
 	default:
-		fmt.Fprintln(a.Stderr, "Enregistré ; appliqué dans la minute.")
+		fmt.Fprintln(a.Stderr, "Enregistré ; appliqué en quelques secondes.")
 	}
 	return err
 }
@@ -300,19 +300,12 @@ func (a *app) printPerimeter(p apiclient.Perimeter) error {
 	if len(p.Spec.Policies) == 0 {
 		b.WriteString("Autorise    : rien\n")
 	}
-	fmt.Fprintf(&b, "Application : %s\nRefusés     : %d paquets\n", perimeterState(p.Status.Application), p.Status.Refused)
+	fmt.Fprintf(&b, "Application : %s\nRefusés     : %d paquets\n", application(p.Status.Application), p.Status.Refused)
 	_, err := fmt.Fprint(a.Stdout, b.String())
 	return err
 }
 
 var perimeterEnd = map[string]string{"remote": "réseaux distants", "exposures": "réseaux exposés"}
-
-func perimeterState(app *apiclient.Application) string {
-	if app != nil && app.State == "pending" {
-		return "dans la minute"
-	}
-	return application(app)
-}
 
 func tunnels(p apiclient.Perimeter) (out []string) {
 	for _, b := range p.Spec.Bindings {

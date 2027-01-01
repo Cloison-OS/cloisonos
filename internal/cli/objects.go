@@ -195,7 +195,7 @@ func (a *app) changed(app *apiclient.Application) error {
 	case app.State == "applied":
 		fmt.Fprintln(a.Stderr, "Enregistré et appliqué.")
 	case app.State == "periodic":
-		fmt.Fprintln(a.Stderr, "Enregistré ; appliqué au prochain contrôle, dans la minute, sans couper les connexions ouvertes.")
+		fmt.Fprintln(a.Stderr, "Enregistré ; appliqué en quelques secondes, sans couper les connexions ouvertes.")
 	default:
 		detail := ""
 		if app.Detail != "" {
@@ -207,7 +207,7 @@ func (a *app) changed(app *apiclient.Application) error {
 }
 
 var applicationState = map[string]string{"applied": "en vigueur", "pending": "en cours", "failed": "en échec, réessayée",
-	"periodic": "par le contrôle de chaque minute"}
+	"periodic": "posé par cloison-enclave, sans couper les connexions ouvertes"}
 
 func application(app *apiclient.Application) string {
 	if app == nil {
@@ -409,7 +409,7 @@ func (a *app) iface(ctx context.Context, token string) error {
 		return nil
 	}
 	if ad := i.Status.Addressing; ad != nil && ad.State == "pending" && !a.dry {
-		fmt.Fprintln(a.Stderr, "Adressage enregistré ; appliqué dans la minute.")
+		fmt.Fprintln(a.Stderr, "Adressage enregistré ; appliqué en quelques secondes.")
 		if i.Enclave.Name == "mgmt" {
 			fmt.Fprintf(a.Stderr, "Se reconnecter ensuite à la nouvelle adresse, puis « cloison interface confirm %s » dans les cinq minutes ; "+
 				"sinon l'ancienne revient seule.\n", clean(i.Name))
@@ -467,7 +467,7 @@ func addressing(i apiclient.Interface) string {
 	case ad == nil:
 		return "-"
 	case ad.State == "pending":
-		return "enregistré, appliqué dans la minute"
+		return "enregistré, appliqué en quelques secondes"
 	case ad.State == "applied":
 		return "en vigueur"
 	case ad.State == "unconfirmed":

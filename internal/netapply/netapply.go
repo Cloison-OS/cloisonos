@@ -4,8 +4,8 @@
 // (ADR-0037) et la fait appliquer à chaud par cloison-pfd.
 //
 // L'ordre ne varie pas : la configuration est écrite d'abord, appliquée ensuite. Si
-// l'application échoue, elle est rejouée ; le contrôle de cloison-enclave, chaque minute,
-// remet de son côté le filtrage en accord avec la configuration, mais seul cloison-pfd
+// l'application échoue, elle est rejouée ; le relevé de cloison-enclave, aussitôt puis chaque
+// minute, remet de son côté le filtrage en accord avec la configuration, mais seul cloison-pfd
 // coupe les connexions déjà ouvertes que la classe refuse.
 package netapply
 
@@ -302,8 +302,8 @@ func (v *View) wanted() []want {
 const (
 	Applied  = "applied"  // en vigueur, connexions refusées coupées
 	Pending  = "pending"  // en cours
-	Failed   = "failed"   // en échec, rejouée ; le contrôle de chaque minute pose le filtrage
-	Periodic = "periodic" // posée par le contrôle de chaque minute, sans coupure
+	Failed   = "failed"   // en échec, rejouée ; le relevé de cloison-enclave pose le filtrage
+	Periodic = "periodic" // posée par le relevé de cloison-enclave, sans coupure
 )
 
 // Application dit où en est l'application du relevé sur une interface, ou sur toutes si
@@ -385,7 +385,7 @@ func (v *View) Addressing(iface string) (Addressing, bool) {
 		return Addressing{Wanted: want, State: Pending}, true
 	}
 	if saved && want.Confirmed && p.State == enclavestate.AddressingUnconfirmed {
-		return Addressing{Wanted: p.InForce, State: enclavestate.AddressingApplied}, true // au prochain contrôle
+		return Addressing{Wanted: p.InForce, State: enclavestate.AddressingApplied}, true // au prochain relevé
 	}
 	return Addressing{Wanted: p.InForce, State: p.State, Detail: p.Detail, AppliedAt: p.AppliedAt, Deadline: p.Deadline}, true
 }

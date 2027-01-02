@@ -136,7 +136,7 @@ func (InterfaceIPv6) Schema() schema.Object {
 func (AddressingStatus) Schema() schema.Object {
 	return schema.Object{Name: "InterfaceAddressingStatus", Description: "Dernier changement d'adressage.",
 		Fields: map[string]schema.Field{
-			"state": {Description: "pending : enregistré, appliqué dans la minute ; applied : en vigueur ; unconfirmed : interface " +
+			"state": {Description: "pending : enregistré, appliqué en quelques secondes, dans la minute au plus tard ; applied : en vigueur ; unconfirmed : interface " +
 				"d'administration, en vigueur à l'essai jusqu'à deadline ; reverted : rejeté ou annulé (detail), l'adressage précédent " +
 				"est en vigueur.", Enum: []string{netapply.Pending, enclavestate.AddressingApplied, enclavestate.AddressingUnconfirmed, enclavestate.AddressingReverted}},
 			"detail":   {Description: "Cause du retour, pour un humain."},
@@ -149,7 +149,7 @@ func (Application) Schema() schema.Object {
 	return schema.Object{Name: "NetworkApplication", Description: "Application d'une configuration enregistrée.",
 		Fields: map[string]schema.Field{
 			"state": {Description: "applied : en vigueur dans edge, connexions refusées coupées ; pending : en cours ; failed : en échec, " +
-				"rejouée (detail) ; periodic : interface de mgmt, filtrage posé par le contrôle de chaque minute, connexions " +
+				"rejouée (detail) ; periodic : interface de mgmt, filtrage posé par cloison-enclave en quelques secondes, dans la minute au plus tard, connexions " +
 				"ouvertes non coupées.", Enum: []string{netapply.Applied, netapply.Pending, netapply.Failed, netapply.Periodic}},
 			"detail": {Description: "Interface, classe et cause de l'échec, pour un humain."},
 		}}

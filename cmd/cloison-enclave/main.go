@@ -2,11 +2,12 @@
 
 // cloison-enclave : crée les Enclaves par défaut de l'appliance, les jails VNET mgmt
 // et edge (ADR-0025, révision du 2026-12-28 ; cloisonos#38). Lancé en root par rc, une
-// fois, après cloison-init et avant le réseau ; aucun processus ne reste.
+// fois, après cloison-init et avant le réseau ; seul watch reste, sous daemon(8).
 //
 //	cloison-enclave [options] up        crée les Enclaves, ou relève leur état si elles sont en place
 //	cloison-enclave [options] down      les défait : interfaces rendues à l'hôte, désactivées
 //	cloison-enclave [options] refresh   relève leur état et contrôle pf (cron, chaque minute)
+//	cloison-enclave [options] watch     lance refresh dès que l'API change la configuration (service cloison_watch)
 //	cloison-enclave [options] devd      expose à mgmt le socket de devd (avant le démon de temps)
 //	cloison-enclave [options] rules     affiche les règles pf, sans rien appliquer
 //	cloison-enclave version
@@ -22,8 +23,10 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"os/signal"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -64,8 +67,9 @@ func run(args []string) int {
 		group    = fs.String("group", enclavectl.DefaultGroup, "groupe qui lit l'état")
 		restart  = fs.String("restart", "", "services rc relancés par refresh quand les adresses d'administration changent, séparés par des virgules")
 	)
+	wait := fs.Bool("wait", false, "refresh attend la fin d'une opération en cours, au lieu de lui laisser la place")
 	fs.Usage = func() {
-		fmt.Fprintln(fs.Output(), "usage : cloison-enclave [options] up | down | refresh | devd | rules | version")
+		fmt.Fprintln(fs.Output(), "usage : cloison-enclave [options] up | down | refresh | watch | devd | rules | version")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -98,6 +102,24 @@ func run(args []string) int {
 			return 2
 		}
 		services = append(services, s)
+	}
+	if fs.Arg(0) == "watch" {
+		// Un processus par relevé, le même que celui de cron. Il survit à l'arrêt de watch : une
+		// application commencée va à son terme.
+		refresh := append(slices.Clone(args[:len(args)-1]), "-wait", "refresh")
+		exe, err := os.Executable() // une fois : le chemin reste bon si le binaire est remplacé
+		if err == nil {
+			err = enclavectl.Watch(*config, func() {
+				cmd := exec.Command(exe, refresh...)
+				cmd.Stderr = os.Stderr
+				// Un relevé en échec a dit pourquoi lui-même.
+				if err := cmd.Run(); err != nil && cmd.ProcessState == nil {
+					fmt.Fprintln(os.Stderr, "cloison-enclave: relevé :", err)
+				}
+			})
+		}
+		fmt.Fprintln(os.Stderr, "cloison-enclave: surveillance :", err)
+		return 1
 	}
 	// Au démarrage, syslogd ne tourne pas encore : les événements attendent dans le
 	// journal de cloison-init, que son étape finale rejoue.
@@ -134,7 +156,7 @@ func run(args []string) int {
 		return 2
 	}
 	if cmd != "rules" {
-		unlock, ok, err := t.Lock(cmd != "refresh")
+		unlock, ok, err := t.Lock(cmd != "refresh" || *wait)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "cloison-enclave: verrou :", err)
 			return 1

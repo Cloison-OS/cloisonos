@@ -41,7 +41,7 @@ func TestPerimeter(t *testing.T) {
 	run(ExitOK, "Perimeter   : agences", "Essai : admis", append(create, "-dry-run")...)
 	run(ExitFailure, "", "Perimeter inconnu", "show", "agences")
 	run(ExitOK, "Tunnel      : lyon, 10.1.0.0/16\nExpose      : vtnet2, 172.16.50.0/24, vu 10.184.201.0/24\n"+
-		"Autorise    : réseaux distants vers réseaux exposés, tcp/443, tcp/8000-8010, icmp\nApplication : dans la minute\n", "appliqué dans la minute", create...)
+		"Autorise    : réseaux distants vers réseaux exposés, tcp/443, tcp/8000-8010, icmp\nApplication : en cours\n", "appliqué en quelques secondes", create...)
 	run(ExitFailure, "", "Déjà pris", create...)
 	run(ExitOK, "Route : table 1, 10.1.0.0/16 par ipsec1", "", "rules", "1")
 	run(ExitOK, "Autorise    : rien", "Enregistré", "set", "agences", "allow=", "name=sites")
